@@ -17,11 +17,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Per writing volume, in addition to allocation-unit rounding.
 pub const MARGIN: u64 = 64 * 1024 * 1024;
 
 /// One file or a bounded temporary allocation. Use a known upper bound,
-/// never a guess or zero as a placeholder for an unknown size.
+/// never a guess or zero as a placeholder for an unknown size. A zero-byte
+/// allocation means a new, empty file and reserves one allocation unit.
 #[derive(Clone, Debug)]
 pub struct Allocation {
     /// Existing directory on the actual destination filesystem.
@@ -89,18 +93,39 @@ fn volume_id(directory: &Path) -> Option<u64> {
     Some(fs::metadata(directory).ok()?.dev())
 }
 
-fn probe(directory: &Path) -> Result<Volume> {
+fn check_directory(meta: &fs::Metadata) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        ensure!(
+            meta.file_attributes() & REPARSE_POINT == 0,
+            "Refusing a linked or redirected directory"
+        );
+    }
     ensure!(
-        directory.is_dir(),
-        "space check requires an existing directory"
+        meta.is_dir() && !meta.is_symlink(),
+        "Expected an existing directory without links"
     );
+    Ok(())
+}
+
+fn existing_directory(directory: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(directory)?;
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        check_directory(&fs::symlink_metadata(ancestor)?)?;
+    }
+    Ok(path)
+}
+
+fn probe(directory: &Path) -> Result<Volume> {
+    let directory = &existing_directory(directory)?;
     let available = fs2::available_space(directory).context("available space is unknown")?;
     let unit = fs2::allocation_granularity(directory).context("allocation size is unknown")?;
-    ensure!(unit > 0, "allocation size is unknown");
     Ok(Volume {
         id: volume_id(directory),
         available,
-        unit: unit.max(4096),
+        unit,
     })
 }
 
@@ -173,18 +198,29 @@ fn check_with(
             file.present <= file.bytes,
             "resumed bytes exceed planned size"
         );
-        if file.bytes > file.present
+        if (file.bytes == 0 || file.bytes > file.present)
             && let std::collections::btree_map::Entry::Vacant(entry) =
                 volumes.entry(file.directory.as_path())
         {
-            entry.insert(query(&file.directory)?);
+            let volume = query(&file.directory).with_context(|| {
+                format!(
+                    "Cannot determine available space for {}.",
+                    file.directory.display()
+                )
+            })?;
+            ensure!(
+                volume.unit > 0,
+                "Unknown disk allocation unit for {}",
+                file.directory.display()
+            );
+            entry.insert(volume);
         }
     }
     let uncertain = volumes.values().any(|v| v.id.is_none());
     let mut totals = BTreeMap::new();
     for (items, bucket) in groups {
         for file in items {
-            let remaining = file.bytes - file.present;
+            let remaining = file.bytes.max(1) - file.present;
             if remaining == 0 {
                 continue;
             }
@@ -199,8 +235,8 @@ fn check_with(
                 *available = volume.available;
             }
             let rounded = remaining
-                .div_ceil(volume.unit)
-                .checked_mul(volume.unit)
+                .div_ceil(volume.unit.max(4096))
+                .checked_mul(volume.unit.max(4096))
                 .context("rounded file size overflows u64 bytes")?;
             let field = bucket(costs);
             *field = add(*field, rounded)?;
@@ -215,10 +251,22 @@ fn check_with(
             Stage::Install => "installing files",
         };
         ensure!(available >= required,
-            "Insufficient disk space for {stage_name}. Space required {required} bytes, available {available} bytes, shortfall {} bytes.",
-            required - available);
+            "Insufficient disk space for {stage_name} in {}. Space required {}, available {}, shortfall {}.",
+            directory.display(), amount(required), amount(available), amount(required - available));
         Ok(VolumeBudget { directory: directory.clone(), required, available, stage })
     }).collect()
+}
+
+fn amount(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = MIB * 1024;
+    let (unit, name) = if bytes >= GIB {
+        (GIB, "GiB")
+    } else {
+        (MIB, "MiB")
+    };
+    // Format only. All budgeting and comparisons use checked integer bytes.
+    format!("{:.2} {name} ({bytes} bytes)", bytes as f64 / unit as f64)
 }
 
 /// Budget a local no-clobber repair. Group files by destination parent so
@@ -228,6 +276,8 @@ pub fn check_additions(root: &Path, files: &[Entry]) -> Result<Vec<VolumeBudget>
     if files.is_empty() {
         return Ok(Vec::new());
     }
+    let root = existing_directory(root)
+        .context("Cannot check the installation folder. Choose a directory without links.")?;
     let mut parents = BTreeMap::new();
     let mut plan = Plan::default();
     for file in files {
@@ -236,11 +286,11 @@ pub fn check_additions(root: &Path, files: &[Entry]) -> Result<Vec<VolumeBudget>
             .parent()
             .context("missing destination parent")?;
         if let std::collections::btree_map::Entry::Vacant(entry) = parents.entry(relative) {
-            let mut existing = root.to_path_buf();
+            let mut existing = root.clone();
             for part in relative.components() {
                 let child = existing.join(part);
-                match fs::metadata(&child) {
-                    Ok(meta) => ensure!(meta.is_dir(), "destination parent is not a directory"),
+                match fs::symlink_metadata(&child) {
+                    Ok(meta) => check_directory(&meta)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                     Err(e) => return Err(e).context("cannot check destination volume"),
                 }
