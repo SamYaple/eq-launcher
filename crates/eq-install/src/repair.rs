@@ -93,10 +93,6 @@ impl Root {
         }
         anyhow::bail!("empty path")
     }
-
-    fn matches(&self, entry: &Entry, len: u64, control: &Control<'_>) -> Result<bool> {
-        Ok(len == entry.size && hash_file(&self.path.join(&entry.path), control)? == entry.sha256)
-    }
 }
 
 fn check_dir(path: &Path) -> Result<()> {
@@ -272,46 +268,74 @@ enum Action {
     Skip(&'static str),
 }
 
-fn decide(
-    plan: &Plan,
-    entry: &Entry,
-    control: &Control<'_>,
-    rules: Option<&Rules>,
-) -> Result<Action> {
-    if let Some(size) = plan.target.size(entry, false)? {
-        if size == entry.size || rules.is_some() {
-            let actual = crate::fingerprint(&plan.target.path.join(&entry.path), control)?;
-            if actual.size == entry.size && actual.sha256 == entry.sha256 {
-                return Ok(Action::Keep);
-            }
-            let difference = Finding {
-                path: entry.path.clone(),
-                state: if actual.size == entry.size {
-                    State::HashMismatch
-                } else {
-                    State::SizeMismatch
-                },
-                actual: Some(actual),
-            };
-            if rules.is_some_and(|r| r.allows(&difference)) {
-                return Ok(Action::Keep);
-            }
+fn decide(plan: &Plan, entry: &Entry, control: &Control<'_>, rules: Option<&Rules>) -> Action {
+    // Report only manifest-relative paths. OS errors may expose private paths.
+    let installed = match plan.target.size(entry, false) {
+        Ok(size) => size,
+        Err(e) if e.is::<std::io::Error>() => {
+            return Action::Skip("installation path is unreadable");
         }
-        return Ok(Action::Skip("existing file differs, preserved"));
+        Err(_) => {
+            return Action::Skip("installation path contains a link or conflicting file type");
+        }
+    };
+    if let Some(size) = installed {
+        const SIZE: &str = "installed size differs, file preserved";
+        if size != entry.size && rules.is_none() {
+            return Action::Skip(SIZE);
+        }
+        let Ok(actual) = crate::fingerprint(&plan.target.path.join(&entry.path), control) else {
+            return Action::Skip("installed file is unreadable, file preserved");
+        };
+        if actual.size == entry.size && actual.sha256 == entry.sha256 {
+            return Action::Keep;
+        }
+        let (state, reason) = if actual.size == entry.size {
+            (
+                State::HashMismatch,
+                "installed SHA-256 differs, file preserved",
+            )
+        } else {
+            (State::SizeMismatch, SIZE)
+        };
+        if rules.is_some_and(|r| {
+            r.allows(&Finding {
+                path: entry.path.clone(),
+                state,
+                actual: Some(actual),
+            })
+        }) {
+            return Action::Keep;
+        }
+        return Action::Skip(reason);
     }
     if protected(&entry.path) {
-        return Ok(Action::Skip("protected or unsupported file type"));
+        return Action::Skip("missing, protected path or unsupported file type");
     }
-    let Some(size) = plan.donor.size(entry, false)? else {
-        return Ok(Action::Skip("absent from donor"));
+    let size = match plan.donor.size(entry, false) {
+        Ok(Some(size)) => size,
+        Ok(None) => return Action::Skip("missing from both installation and source"),
+        Err(e) if e.is::<std::io::Error>() => {
+            return Action::Skip("missing, source path is unreadable");
+        }
+        Err(_) => {
+            return Action::Skip("missing, source path contains a link or conflicting file type");
+        }
     };
-    Ok(if check_mounts(&plan.target, entry).is_err() {
-        Action::Skip("mount boundary or unverified destination")
-    } else if plan.donor.matches(entry, size, control)? {
-        Action::Add
-    } else {
-        Action::Skip("donor does not match manifest")
-    })
+    if check_mounts(&plan.target, entry).is_err() {
+        return Action::Skip("missing, mount boundary or unverified destination");
+    }
+    if size != entry.size {
+        return Action::Skip("missing, source size differs");
+    }
+    match crate::fingerprint(&plan.donor.path.join(&entry.path), control) {
+        Err(_) => Action::Skip("missing, source file is unreadable"),
+        Ok(actual) if actual.size != entry.size => Action::Skip("missing, source size differs"),
+        Ok(actual) if actual.sha256 != entry.sha256 => {
+            Action::Skip("missing, source SHA-256 differs")
+        }
+        Ok(_) => Action::Add,
+    }
 }
 
 /// Inspect two existing directories without writing. An empty target is valid.
@@ -367,8 +391,7 @@ pub fn preview_with_exceptions(
         );
         let decision = decide(&plan, entry, control, rules.as_ref());
         check_cancel(control)?;
-        // Keep the report shareable. OS errors can include private absolute paths.
-        match decision.unwrap_or(Action::Skip("unreadable or unsafe path")) {
+        match decision {
             Action::Add => {
                 plan.bytes = plan
                     .bytes

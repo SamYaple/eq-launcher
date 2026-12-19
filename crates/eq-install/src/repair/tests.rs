@@ -128,6 +128,41 @@ fn empty_install_is_selective_and_idempotent() {
 }
 
 #[test]
+fn unresolved_rows_distinguish_installed_files_from_source_failures() {
+    let f = Fixture::new();
+    fs::write(f.target.join("short.dat"), b"a").unwrap();
+    fs::write(f.target.join("different.dat"), b"xyz").unwrap();
+    fs::write(f.donor.join("small.dat"), b"ab").unwrap();
+    fs::write(f.donor.join("wrong.dat"), b"xyz").unwrap();
+    fs::create_dir(f.donor.join("directory.dat")).unwrap();
+    fs::create_dir(f.target.join("folder.dat")).unwrap();
+    let plan = f.plan(&[
+        "short.dat",
+        "different.dat",
+        "small.dat",
+        "wrong.dat",
+        "absent.dat",
+        "private.ini",
+        "directory.dat",
+        "folder.dat",
+    ]);
+    assert!(plan.additions().is_empty());
+    assert_eq!(
+        plan.unresolved(),
+        [
+            "short.dat: installed size differs, file preserved",
+            "different.dat: installed SHA-256 differs, file preserved",
+            "small.dat: missing, source size differs",
+            "wrong.dat: missing, source SHA-256 differs",
+            "absent.dat: missing from both installation and source",
+            "private.ini: missing, protected path or unsupported file type",
+            "directory.dat: missing, source path contains a link or conflicting file type",
+            "folder.dat: installation path contains a link or conflicting file type",
+        ]
+    );
+}
+
+#[test]
 fn partial_donor_preserves_maps_and_existing_corrupt_files() {
     let f = Fixture::new();
     fs::create_dir(f.target.join("maps")).unwrap();
@@ -265,7 +300,7 @@ fn exclusive_lock_is_reported_without_publishing() {
     fs::write(&a, b"abc").unwrap();
     let plan = f.plan(&["a.dat"]);
     let _lock = File::options().read(true).share_mode(0).open(a).unwrap();
-    assert_eq!(f.plan(&["a.dat"]).unresolved().len(), 1);
+    assert!(f.plan(&["a.dat"]).unresolved()[0].contains("source file is unreadable"));
     assert!(apply(&plan, &control()).is_err());
     f.assert_empty();
 }
