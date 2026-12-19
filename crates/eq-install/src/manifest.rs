@@ -32,10 +32,47 @@ struct Profile {
 #[serde(deny_unknown_fields)]
 struct Component {
     id: String,
+    label: Option<String>,
     #[serde(default)]
     requires: Vec<String>,
     #[serde(default)]
     overrides: Vec<String>,
+}
+
+impl Component {
+    fn name(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.id)
+    }
+}
+
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+    pub kind: Kind,
+}
+
+/// A mixed component stays in the general content list. Installing a skin
+/// does not select it as the active UI.
+pub fn choices(json: &[u8], profile: &str) -> Result<Vec<Choice>> {
+    let doc = Manifest::parse(json)?;
+    let mut kinds = BTreeMap::new();
+    for file in &doc.files {
+        let kind = kinds.entry(&file.component).or_insert(&file.kind);
+        if *kind != &file.kind {
+            *kind = &Kind::Required;
+        }
+    }
+    let index: BTreeMap<_, _> = doc.components.iter().map(|c| (&c.id, c)).collect();
+    Ok(doc
+        .profile(profile)?
+        .optional
+        .iter()
+        .map(|id| Choice {
+            id: id.clone(),
+            label: index[id].name().to_owned(),
+            kind: kinds.get(id).copied().unwrap_or(&Kind::Required).clone(),
+        })
+        .collect())
 }
 
 /// Return profile IDs in declaration order after validating the manifest.
@@ -90,13 +127,35 @@ pub fn resolve(json: &[u8], profile: &str, extras: &[String]) -> Result<Selectio
     }
     let mut files = Vec::new();
     let mut excluded = Vec::new();
-    for (path, owners) in paths {
+    for (path, mut owners) in paths {
         if owners.is_empty() {
             excluded.push(path.clone());
             continue;
         }
         // Only an explicit override can displace a selected owner. A fork
         // produces competing winners, so never pick whichever was listed last.
+        owners.sort_by_key(|owner| &owner.component);
+        let conflict = |a: &Entry, b: &Entry| {
+            anyhow::anyhow!(
+                "{} and {} both supply different versions of {path}. Select only one.",
+                index[a.component.as_str()].name(),
+                index[b.component.as_str()].name()
+            )
+        };
+        // A dependency can supply a default layer. Two packs explicitly
+        // requested by the user must agree even when one overrides the other.
+        if owners[0].kind != Kind::Required {
+            let mut explicit = owners
+                .iter()
+                .filter(|entry| extras.contains(&entry.component));
+            if let Some(first) = explicit.next() {
+                for other in explicit {
+                    if first.sha256 != other.sha256 || first.size != other.size {
+                        return Err(conflict(first, other));
+                    }
+                }
+            }
+        }
         let mut winners = owners.iter().filter(|owner| {
             !owners.iter().any(|other| {
                 index[other.component.as_str()]
@@ -105,7 +164,11 @@ pub fn resolve(json: &[u8], profile: &str, extras: &[String]) -> Result<Selectio
             })
         });
         let winner = winners.next().context("no winning layer")?;
-        ensure!(winners.next().is_none(), "conflicting layers for {path}");
+        for other in winners {
+            if winner.sha256 != other.sha256 || winner.size != other.size {
+                return Err(conflict(winner, other));
+            }
+        }
         files.push((*winner).clone());
     }
     ensure!(
@@ -149,6 +212,14 @@ impl Manifest {
         );
         let mut ids = BTreeSet::new();
         for component in &doc.components {
+            if let Some(label) = &component.label {
+                ensure!(
+                    !label.trim().is_empty()
+                        && label.len() <= 100
+                        && !label.chars().any(char::is_control),
+                    "invalid component label"
+                );
+            }
             ensure!(
                 valid_id(&component.id) && ids.insert(&component.id),
                 "invalid or duplicate component {:?}",
@@ -394,11 +465,11 @@ mod tests {
         assert_eq!(profiles(DEMO).unwrap(), ["classic"]);
         assert_eq!(
             options(DEMO, "classic").unwrap(),
-            ["luclin", "maps", "skins"]
+            ["luclin", "maps", "maps-labels", "skin-amber", "skin-slate"]
         );
         let classic = check(&demo(), &[]).unwrap();
         assert_eq!(classic.generation, "titanium");
-        assert_eq!(classic.revision, "demo-1");
+        assert_eq!(classic.revision, "demo-2");
         assert_eq!(
             classic
                 .files
@@ -412,8 +483,10 @@ mod tests {
             [
                 "luclin.dat",
                 "maps/demo.txt",
+                "maps/demo_1.txt",
                 "shared.dat",
-                "uifiles/demo.xml"
+                "uifiles/amber/demo.xml",
+                "uifiles/slate/demo.xml"
             ]
         );
         let expanded = check(&demo(), &["luclin"]).unwrap();
@@ -425,17 +498,52 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["classic.dat", "core.dat", "luclin.dat", "shared.dat"]
         );
-        assert_eq!(expanded.excluded, ["maps/demo.txt", "uifiles/demo.xml"]);
+        assert_eq!(
+            expanded.excluded,
+            [
+                "maps/demo.txt",
+                "maps/demo_1.txt",
+                "uifiles/amber/demo.xml",
+                "uifiles/slate/demo.xml"
+            ]
+        );
     }
 
     #[test]
-    fn demo_contents_and_both_optional_layers() {
-        let all = check(&demo(), &["maps", "skins", "luclin"]).unwrap();
+    fn map_packs_and_skins_can_be_selected_independently() {
+        for (id, path, kind) in [
+            ("maps", "maps/demo.txt", Kind::Map),
+            ("maps-labels", "maps/demo_1.txt", Kind::Map),
+            ("skin-amber", "uifiles/amber/demo.xml", Kind::Skin),
+            ("skin-slate", "uifiles/slate/demo.xml", Kind::Skin),
+        ] {
+            let selected = check(&demo(), &[id]).unwrap();
+            assert_eq!(selected.files.len(), 3);
+            assert_eq!(selected.files[2].component, id);
+            assert_eq!(selected.files[2].path, path);
+            assert_eq!(selected.files[2].kind, kind);
+        }
+        let pair = check(&demo(), &["maps-labels", "skin-slate"]).unwrap();
+        assert_eq!(pair.files.len(), 4);
         assert_eq!(
-            all,
-            check(&demo(), &["luclin", "skins", "maps", "luclin"]).unwrap()
+            pair.excluded,
+            [
+                "luclin.dat",
+                "maps/demo.txt",
+                "shared.dat",
+                "uifiles/amber/demo.xml"
+            ]
         );
-        assert_eq!(all.files.len(), 6);
+    }
+
+    #[test]
+    fn demo_contents_with_all_optional_layers() {
+        let mut extras = vec!["luclin", "maps", "maps-labels", "skin-amber", "skin-slate"];
+        let all = check(&demo(), &extras).unwrap();
+        extras.reverse();
+        extras.push("luclin");
+        assert_eq!(all, check(&demo(), &extras).unwrap());
+        assert_eq!(all.files.len(), 8);
         assert!(all.excluded.is_empty());
         assert!(all.files.iter().any(|f| f.kind == Kind::Map));
         assert!(all.files.iter().any(|f| f.kind == Kind::Skin));
@@ -476,7 +584,13 @@ mod tests {
         doc["files"].as_array_mut().unwrap().reverse();
         assert!(check(&doc, &["b", "a"]).is_err());
         assert_eq!(single, check(&doc, &["a"]).unwrap());
-        doc["components"][6]["overrides"] = json!([]);
+        let layer = doc["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["id"] == "a")
+            .unwrap();
+        layer["overrides"] = json!([]);
         assert!(check(&doc, &["a"]).is_err());
     }
 
@@ -511,7 +625,7 @@ mod tests {
             ("/files/5/path", json!("MAPS/alt.txt")),
             ("/files/5/path", json!("maps")),
             ("/files/5/path", json!("core.dat/a")),
-            ("/files/5/path", json!("maps/demo.txt")),
+            ("/files/6/path", json!("maps/demo.txt")),
         ] {
             let mut doc = demo();
             *doc.pointer_mut(pointer).unwrap() = value;

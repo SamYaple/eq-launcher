@@ -28,11 +28,21 @@ $target
 ```
 
 Select `demo.json` and profile `classic`. The target has both required Classic
-files. Adding `luclin` requires two more files, `shared.dat` and `luclin.dat`.
-Adding `maps` exposes the customized map. Adding `skins` requires
-`uifiles/demo.xml`. When testing repair, check that the customized map is
-preserved. Each donor file's payload is the exact ASCII spelling of its
-manifest path, with forward slashes and no final newline.
+files. Each optional component in revision `demo-2` can be selected independently.
+
+| Choice | Component ID | Additional paths |
+| --- | --- | --- |
+| Luclin | `luclin` | `shared.dat`, `luclin.dat` |
+| Atlas map pack | `maps` | `maps/demo.txt` |
+| Landmarks map pack | `maps-labels` | `maps/demo_1.txt` |
+| Amber skin | `skin-amber` | `uifiles/amber/demo.xml` |
+| Slate skin | `skin-slate` | `uifiles/slate/demo.xml` |
+
+Try selecting Landmarks and Slate. Only those two additional files should be
+missing. Add Atlas to see the customized map, then check that repair preserves
+it. Selecting both skins and both packs with Luclin includes all eight files.
+Each donor file's payload is the exact ASCII spelling of its manifest path,
+with forward slashes and no final newline.
 
 ## Schema 1
 
@@ -49,12 +59,18 @@ schema versions fail validation.
   required `components` and an optional list named `optional` of user-selectable
   component IDs. Dependencies may also select components indirectly. A profile
   cannot supply an arbitrary executable path.
-- Each component has an `id` and optional `requires` and `overrides` arrays.
+- Each component has an `id`, an optional display `label` and optional
+  `requires` and `overrides` arrays. Give each selectable map pack or skin
+  its own component and use the ID in CLI arguments and dependencies.
   Dependencies must form an acyclic graph. Put shared assets in a dependency
   and list each file once. An overriding component must directly require the
   owner it overrides. For example,
   `{"id":"new-maps","requires":["maps"],"overrides":["maps"]}` can replace
-  selected map entries at the same paths. Competing winners fail resolution.
+  default map entries at the same paths. If two explicitly selected map
+  packs or skins request different bytes at one destination, selection
+  fails and identifies both choices. Identical shared files are listed once.
+  Separate pack directories can contain the same zone filename. Only use
+  such a layout with a client that understands those directories.
 - Each file specifies `path`, byte `size`, lowercase hexadecimal `sha256`,
   owning `component` and `kind` (`required`, `map` or `skin`). Overrides
   must preserve the original path spelling and kind. Paths use printable

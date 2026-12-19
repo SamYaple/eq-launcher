@@ -14,14 +14,16 @@ command line, which can run without the GUI dependencies.
 cargo run --locked -p eq-launcher
 ```
 
-The built-in inventory contains six synthetic files. It cannot establish
+The built-in inventory contains eight synthetic files. It cannot establish
 whether a real EQ installation is complete. Follow the
 [demo instructions](manifests/README.md) to create two disposable folders.
 
 1. Choose the installation folder. To start from scratch, pick an existing
    empty directory. Select a profile and optional components.
 2. Choose **Verify files** for a read-only check. Add Luclin in the demo to
-   see a missing zone and its shared dependency.
+   see a missing zone and its shared dependency. Choose any combination of
+   compatible map packs and UI skins. Skin selection controls installation
+   only. Conflicting files must be resolved by deselecting a pack.
 3. Pick a separate source folder and choose **Preview repair**. Inspect the
    additions, space estimate and unresolved items. A partial donor is fine.
 4. Choose **Add verified files** to copy the listed missing files. The app

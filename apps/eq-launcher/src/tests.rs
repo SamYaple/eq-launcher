@@ -34,6 +34,8 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
     let source = temp.path().join("EQ donor");
     let target = temp.path().join("EQ target");
     fs::create_dir_all(source.join("maps"))?;
+    fs::create_dir_all(source.join("uifiles/amber"))?;
+    fs::create_dir_all(source.join("uifiles/slate"))?;
     fs::create_dir_all(target.join("maps"))?;
     for path in [
         "core.dat",
@@ -41,6 +43,9 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
         "luclin.dat",
         "shared.dat",
         "maps/demo.txt",
+        "maps/demo_1.txt",
+        "uifiles/amber/demo.xml",
+        "uifiles/slate/demo.xml",
     ] {
         fs::write(source.join(path), path)?;
     }
@@ -48,7 +53,9 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
     fs::write(target.join("local.ini"), "preserve me")?;
     let mut app = Launcher::new()?;
     render(&mut app);
-    app.catalog.extras.extend(["luclin".into(), "maps".into()]);
+    for option in &app.catalog.options {
+        app.catalog.extras.insert(option.id.clone());
+    }
     app.target = Some(target.clone());
     app.donor = Some(source.clone());
     app.start(Request::Scan);
@@ -61,16 +68,16 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
             .iter()
             .filter(|f| f.state == State::Missing)
             .count(),
-        4
+        7
     );
     app.start(Request::Preview(source.clone()));
     let Outcome::Preview(plan) = finish(&mut app) else {
         panic!("expected preview")
     };
-    assert_eq!(plan.additions().len(), 4);
+    assert_eq!(plan.additions().len(), 7);
     assert!(!target.join("core.dat").exists());
     app.start(Request::Apply(plan));
-    let Outcome::Scanned(report, 4) = finish(&mut app) else {
+    let Outcome::Scanned(report, 7) = finish(&mut app) else {
         panic!("expected verified additions")
     };
     assert_eq!(
@@ -79,7 +86,7 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
             .iter()
             .filter(|f| f.state == State::Verified)
             .count(),
-        4
+        7
     );
     assert!(report.findings.iter().any(|f| f.state == State::Customized));
     assert_eq!(
@@ -92,6 +99,33 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
         panic!("expected repeat preview")
     };
     assert!(plan.additions().is_empty());
+    Ok(())
+}
+
+#[test]
+fn map_conflicts_are_named_and_identical_content_is_shared() -> Result<()> {
+    let mut app = Launcher::new()?;
+    let mut doc: serde_json::Value = serde_json::from_slice(&app.catalog.bytes)?;
+    let atlas = doc["files"][4].clone();
+    doc["files"][5]["path"] = atlas["path"].clone();
+    app.catalog.bytes = serde_json::to_vec(&doc)?;
+    app.catalog
+        .extras
+        .extend(["maps".into(), "maps-labels".into()]);
+    let error = app.catalog.selection().unwrap_err().to_string();
+    assert!(
+        ["Atlas", "Landmarks", "maps/demo.txt"]
+            .iter()
+            .all(|name| error.contains(name))
+    );
+    doc["files"][5]["size"] = atlas["size"].clone();
+    doc["files"][5]["sha256"] = atlas["sha256"].clone();
+    app.catalog.bytes = serde_json::to_vec(&doc)?;
+    let shared = app.catalog.selection()?;
+    assert_eq!(
+        shared.files.iter().filter(|e| e.kind == Kind::Map).count(),
+        1
+    );
     Ok(())
 }
 

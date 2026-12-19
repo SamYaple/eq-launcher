@@ -8,7 +8,7 @@ mod tests;
 
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, RichText, Ui};
-use eq_install::manifest;
+use eq_install::{Kind, Selection, manifest};
 use job::{Job, Outcome, Request};
 use std::{collections::BTreeSet, path::PathBuf, sync::mpsc::TryRecvError, time::Duration};
 use view::*;
@@ -35,15 +35,19 @@ struct Catalog {
     name: String,
     profiles: Vec<String>,
     profile: String,
-    options: Vec<String>,
+    options: Vec<manifest::Choice>,
     extras: BTreeSet<String>,
+    conflict: Option<String>,
 }
 
 impl Catalog {
     fn load(bytes: Vec<u8>, name: String) -> Result<Self> {
         let profiles = manifest::profiles(&bytes)?;
         let profile = profiles.first().context("No profiles available")?.clone();
-        let options = manifest::options(&bytes, &profile)?;
+        let options = manifest::choices(&bytes, &profile)?;
+        let conflict = manifest::resolve(&bytes, &profile, &[])
+            .err()
+            .map(|e| e.to_string());
         Ok(Self {
             bytes,
             name,
@@ -51,6 +55,7 @@ impl Catalog {
             profile,
             options,
             extras: BTreeSet::new(),
+            conflict,
         })
     }
 
@@ -69,6 +74,11 @@ impl Catalog {
                 .to_string_lossy()
                 .into_owned(),
         )
+    }
+
+    fn selection(&self) -> Result<Selection> {
+        let extras: Vec<_> = self.extras.iter().cloned().collect();
+        manifest::resolve(&self.bytes, &self.profile, &extras)
     }
 
     fn controls(&mut self, ui: &mut Ui) -> Result<bool> {
@@ -98,25 +108,55 @@ impl Catalog {
                     }
                 });
             if profile != self.profile {
-                self.options = manifest::options(&self.bytes, &profile)?;
+                self.options = manifest::choices(&self.bytes, &profile)?;
                 self.profile = profile;
                 self.extras.clear();
                 changed = true;
             }
-            for option in &self.options {
-                let mut enabled = self.extras.contains(option);
-                if ui.checkbox(&mut enabled, option).changed() {
-                    if enabled {
-                        self.extras.insert(option.clone());
-                    } else {
-                        self.extras.remove(option);
-                    }
-                    changed = true;
-                }
-            }
             Ok::<_, anyhow::Error>(())
         })
         .inner?;
+        for (kind, label) in [
+            (Kind::Required, "Content"),
+            (Kind::Map, "Map packs"),
+            (Kind::Skin, "UI skins"),
+        ] {
+            let mut options = self
+                .options
+                .iter()
+                .filter(|item| item.kind == kind)
+                .peekable();
+            if options.peek().is_none() {
+                continue;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(label);
+                for item in options {
+                    let mut enabled = self.extras.contains(&item.id);
+                    if ui
+                        .push_id(&item.id, |ui| {
+                            ui.checkbox(&mut enabled, &item.label)
+                                .on_hover_text(&item.id)
+                        })
+                        .inner
+                        .changed()
+                    {
+                        if enabled {
+                            self.extras.insert(item.id.clone());
+                        } else {
+                            self.extras.remove(&item.id);
+                        }
+                        changed = true;
+                    }
+                }
+            });
+        }
+        if changed {
+            self.conflict = self.selection().err().map(|e| e.to_string());
+        }
+        if let Some(conflict) = &self.conflict {
+            ui.colored_label(GOLD, conflict);
+        }
         Ok(changed)
     }
 }
@@ -151,8 +191,7 @@ impl Launcher {
         let Some(target) = self.target.clone() else {
             return;
         };
-        let extras: Vec<_> = self.catalog.extras.iter().cloned().collect();
-        match manifest::resolve(&self.catalog.bytes, &self.catalog.profile, &extras) {
+        match self.catalog.selection() {
             Ok(selection) => self.job = Some(Job::start(request, target, selection)),
             Err(e) => self.error = Some(format!("{e:#}")),
         }
@@ -203,12 +242,13 @@ impl Launcher {
         });
         ui.add_space(8.);
         ui.horizontal(|ui| {
-            if primary(ui, "Verify files", self.target.is_some()) {
+            let ready = self.target.is_some() && self.catalog.conflict.is_none();
+            if primary(ui, "Verify files", ready) {
                 self.start(Request::Scan);
             }
             if ui
                 .add_enabled(
-                    self.target.is_some() && self.donor.is_some(),
+                    ready && self.donor.is_some(),
                     egui::Button::new("Preview repair").min_size(egui::vec2(132., 34.)),
                 )
                 .clicked()
