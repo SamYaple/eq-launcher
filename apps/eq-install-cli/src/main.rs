@@ -52,12 +52,17 @@ fn render(selected: &Selection, report: &Report, machine: bool) -> (String, bool
         };
         attention |= !matches!(f.state, State::Verified | State::Customized);
         if machine {
-            files.push(json!({
+            let mut file = json!({
                 "component": entry.component,
                 "kind": entry.kind,
                 "path": entry.path,
                 "state": f.state,
-            }));
+            });
+            if let Some(actual) = &f.actual {
+                file["actual"] = json!(actual);
+                file["expected"] = json!({"size": entry.size, "sha256": entry.sha256});
+            }
+            files.push(file);
         } else {
             lines.push(format!(
                 "{:?}\t{}\t{:?}\t{}",
@@ -192,14 +197,17 @@ mod tests {
             findings: vec![
                 Finding {
                     path: "zone".into(),
+                    actual: None,
                     state: State::HashMismatch,
                 },
                 Finding {
                     path: "logs/private.log".into(),
+                    actual: None,
                     state: State::Unexpected,
                 },
                 Finding {
                     path: "private.ini".into(),
+                    actual: None,
                     state: State::Excluded,
                 },
             ],

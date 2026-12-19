@@ -49,9 +49,18 @@ pub enum State {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fingerprint {
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub path: String,
     pub state: State,
+    /// Observed bytes for a readable mismatch, including a customized map or skin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<Fingerprint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,9 +75,16 @@ pub struct Control<'a> {
 }
 
 pub fn hash_file(path: &Path, control: &Control<'_>) -> Result<String> {
+    Ok(fingerprint(path, control)?.sha256)
+}
+
+// Count the same bytes we hash so a stale metadata length can't become part
+// of an exception for a different file.
+fn fingerprint(path: &Path, control: &Control<'_>) -> Result<Fingerprint> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
+    let mut size = 0;
     let mut hash = Sha256::new();
     let mut buf = vec![0; 128 * 1024];
     loop {
@@ -80,6 +96,7 @@ pub fn hash_file(path: &Path, control: &Control<'_>) -> Result<String> {
         if n == 0 {
             break;
         }
+        size += n as u64;
         hash.update(&buf[..n]);
     }
     use std::fmt::Write;
@@ -87,5 +104,5 @@ pub fn hash_file(path: &Path, control: &Control<'_>) -> Result<String> {
     for byte in hash.finalize() {
         write!(hex, "{byte:02x}")?;
     }
-    Ok(hex)
+    Ok(Fingerprint { size, sha256: hex })
 }

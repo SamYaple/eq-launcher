@@ -1,6 +1,6 @@
 //! Read-only inspection. Match directory entries against the selection without
 //! constructing filesystem paths from manifest strings.
-use crate::{Control, Entry, Finding, Kind, Report, Selection, State, hash_file};
+use crate::{Control, Entry, Finding, Fingerprint, Kind, Report, Selection, State, fingerprint};
 use anyhow::{Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,24 +61,28 @@ fn checked_key(path: &str) -> Result<String> {
     Ok(key(path))
 }
 
-fn classify(path: &Path, entry: &Entry, meta: &Metadata, control: &Control<'_>) -> Result<State> {
-    let mismatch = if meta.len() != entry.size {
-        State::SizeMismatch
-    } else {
-        let result = hash_file(path, control);
-        check(control)?;
-        let Ok(hash) = result else {
-            return Ok(State::Unreadable);
-        };
-        if hash.eq_ignore_ascii_case(&entry.sha256) {
-            return Ok(State::Verified);
-        }
-        State::HashMismatch
+fn classify(
+    path: &Path,
+    entry: &Entry,
+    control: &Control<'_>,
+) -> Result<(State, Option<Fingerprint>)> {
+    let result = fingerprint(path, control);
+    check(control)?;
+    let Ok(actual) = result else {
+        return Ok((State::Unreadable, None));
     };
-    Ok(match entry.kind {
+    let mismatch = if actual.size != entry.size {
+        State::SizeMismatch
+    } else if !actual.sha256.eq_ignore_ascii_case(&entry.sha256) {
+        State::HashMismatch
+    } else {
+        return Ok((State::Verified, None));
+    };
+    let state = match entry.kind {
         Kind::Required => mismatch,
         Kind::Map | Kind::Skin => State::Customized,
-    })
+    };
+    Ok((state, Some(actual)))
 }
 
 /// Inspect an existing directory without following links or opening unselected files.
@@ -127,6 +131,7 @@ pub fn inspect(root: &Path, selected: &Selection, control: &Control<'_>) -> Resu
             blocked.insert(key(&prefix));
             findings.push(Finding {
                 path: prefix,
+                actual: None,
                 state: State::Unreadable,
             });
             continue;
@@ -144,7 +149,7 @@ pub fn inspect(root: &Path, selected: &Selection, control: &Control<'_>) -> Resu
             let disk_path = child.path();
             let meta = metadata(&disk_path);
             let expected = pending.remove(&name);
-            let state = match meta {
+            let (state, actual) = match meta {
                 Some(m) if m.is_dir() && expected.is_none() && filename.to_str().is_some() => {
                     dirs.push((disk_path, path));
                     continue;
@@ -152,23 +157,27 @@ pub fn inspect(root: &Path, selected: &Selection, control: &Control<'_>) -> Resu
                 Some(m) if m.is_file() && filename.to_str().is_some() => {
                     blocked.insert(name.clone());
                     if let Some(entry) = expected {
-                        classify(&disk_path, entry, &m, control)?
+                        classify(&disk_path, entry, control)?
                     } else if excluded.contains(&name) {
-                        State::Excluded
+                        (State::Excluded, None)
                     } else {
-                        State::Unexpected
+                        (State::Unexpected, None)
                     }
                 }
                 _ => {
                     blocked.insert(name);
-                    State::Unreadable
+                    (State::Unreadable, None)
                 }
             };
             if let Some(entry) = expected {
                 path.clone_from(&entry.path);
                 (control.progress)(total - pending.len(), total);
             }
-            findings.push(Finding { path, state });
+            findings.push(Finding {
+                path,
+                state,
+                actual,
+            });
         }
     }
 
@@ -179,6 +188,7 @@ pub fn inspect(root: &Path, selected: &Selection, control: &Control<'_>) -> Resu
             .any(|(end, _)| blocked.contains(&name[..end]));
         findings.push(Finding {
             path: entry.path.clone(),
+            actual: None,
             state: if inaccessible {
                 State::Unreadable
             } else {
@@ -357,6 +367,7 @@ mod tests {
             scan(&root, &["zone"]).unwrap().findings,
             [Finding {
                 path: "zone".into(),
+                actual: None,
                 state: State::Unreadable
             }]
         );
@@ -365,6 +376,7 @@ mod tests {
             scan(&root, &["zone"]).unwrap().findings,
             [Finding {
                 path: "zone".into(),
+                actual: None,
                 state: State::Verified
             }]
         );
@@ -383,6 +395,7 @@ mod tests {
             scan(&root, &["file"]).unwrap().findings,
             [Finding {
                 path: "file".into(),
+                actual: None,
                 state: State::Unreadable
             }]
         );
