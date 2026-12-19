@@ -65,6 +65,31 @@ impl Fixture {
 }
 
 #[test]
+fn reject_mounts_on_the_destination_chain_even_on_the_same_device() {
+    let f = Fixture::new();
+    let target = Root::open(&f.target).unwrap();
+    let maps = f.target.join("maps");
+    fs::create_dir_all(maps.join("custom")).unwrap();
+    let binding = Handle::from_path(&maps).unwrap();
+    let id = |dir: &Handle| {
+        // The synthetic mount shares the same filesystem as its parent.
+        parse_mount_id(if dir == &binding {
+            "pos:\t0\nflags:\t0100000\nmnt_id:\t86\nino:\t34\n"
+        } else {
+            "mnt_id:\t85\n"
+        })
+    };
+    let files = selection(&["maps/custom/demo.txt", "other/demo.txt", "root.dat"]);
+    assert!(check_mounts_with(&target, &files.files[0], id).is_err());
+    assert!(check_mounts_with(&target, &files.files[1], id).is_ok());
+    assert!(check_mounts_with(&target, &files.files[2], id).is_ok());
+    assert!(check_mounts_with(&target, &files.files[0], |_| Ok(85)).is_ok());
+    assert!(check_mounts_with(&target, &files.files[0], |_| parse_mount_id("ino: 4")).is_err());
+    assert!(parse_mount_id("mnt_id: unknown").is_err());
+    assert!(!f.target.join("other").exists());
+}
+
+#[test]
 fn insufficient_space_prevents_even_the_first_addition() {
     let f = Fixture::new();
     fs::write(f.donor.join("one.dat"), b"abc").unwrap();

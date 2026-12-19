@@ -133,6 +133,62 @@ fn check_cancel(control: &Control<'_>) -> Result<()> {
     Ok(())
 }
 
+// A bind mount need not change st_dev. On Linux compare mount identities
+// of opened directories, including the root handle retained from preview.
+// Missing or unreadable mount IDs must not authorize a write.
+#[cfg(any(target_os = "linux", test))]
+fn parse_mount_id(info: &str) -> Result<u64> {
+    let id = info
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .context("missing Linux mount ID")?;
+    id.trim().parse().context("invalid Linux mount ID")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn check_mounts_with(
+    target: &Root,
+    entry: &Entry,
+    mut identify: impl FnMut(&Handle) -> Result<u64>,
+) -> Result<()> {
+    let expected = identify(&target.identity)?;
+    let mut path = target.path.clone();
+    let mut parts = entry.path.split('/');
+    parts.next_back(); // Only directories can receive new files.
+    for part in std::iter::once("").chain(parts) {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => ensure!(
+                meta.is_dir() && !linked(&meta),
+                "unsafe destination directory"
+            ),
+            Err(e) if e.kind() == ErrorKind::NotFound && !part.is_empty() => break,
+            Err(e) => return Err(e.into()),
+        }
+        ensure!(
+            identify(&Handle::from_path(&path)?)? == expected,
+            "installation path crosses a mount boundary"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_mounts(target: &Root, entry: &Entry) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    check_mounts_with(target, entry, |handle| {
+        let fd = handle.as_file().as_raw_fd();
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+            .context("cannot verify Linux mount identity")?;
+        parse_mount_id(&info)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_mounts(_: &Root, _: &Entry) -> Result<()> {
+    Ok(())
+}
+
 /// Immutable, process-local result of a preview, bound to both directories.
 #[derive(Clone, Debug)]
 pub struct Plan {
@@ -249,7 +305,9 @@ fn decide(
     let Some(size) = plan.donor.size(entry, false)? else {
         return Ok(Action::Skip("absent from donor"));
     };
-    Ok(if plan.donor.matches(entry, size, control)? {
+    Ok(if check_mounts(&plan.target, entry).is_err() {
+        Action::Skip("mount boundary or unverified destination")
+    } else if plan.donor.matches(entry, size, control)? {
         Action::Add
     } else {
         Action::Skip("donor does not match manifest")
@@ -362,6 +420,7 @@ fn install(plan: &Plan, entry: &Entry, control: &Control<'_>) -> Result<()> {
         "donor changed since preview"
     );
     let input = File::open(plan.donor.path.join(&entry.path))?;
+    check_mounts(&plan.target, entry)?;
     ensure!(
         plan.target.size(entry, true)?.is_none(),
         "target changed since preview"
@@ -379,6 +438,7 @@ fn install(plan: &Plan, entry: &Entry, control: &Control<'_>) -> Result<()> {
         "staged checksum mismatch"
     );
     plan.target.check()?;
+    check_mounts(&plan.target, entry)?;
     ensure!(
         plan.target.size(entry, false)?.is_none(),
         "target changed during staging"
@@ -398,6 +458,10 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
         anyhow::bail!("{error}. Preview again after freeing space.");
     }
     plan.target.check()?;
+    for entry in &plan.additions {
+        check_cancel(control)?;
+        check_mounts(&plan.target, entry)?;
+    }
     crate::space::check_additions(&plan.target.path, &plan.additions)?;
     for (i, entry) in plan.additions.iter().enumerate() {
         install(plan, entry, control)
