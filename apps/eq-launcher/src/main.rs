@@ -1,3 +1,310 @@
-fn main() {
-    println!("EQ Launcher development build");
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod job;
+mod view;
+
+#[cfg(test)]
+mod tests;
+
+use anyhow::{Context, Result, ensure};
+use eframe::egui::{self, RichText, Ui};
+use eq_install::manifest;
+use job::{Job, Outcome, Request};
+use std::{collections::BTreeSet, path::PathBuf, sync::mpsc::TryRecvError, time::Duration};
+use view::*;
+
+fn main() -> eframe::Result {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([800., 785.])
+            .with_min_inner_size([610., 525.]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "EQ Launcher",
+        opts,
+        Box::new(|cc| {
+            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            Ok(Box::new(Launcher::new()?))
+        }),
+    )
+}
+
+struct Catalog {
+    bytes: Vec<u8>,
+    name: String,
+    profiles: Vec<String>,
+    profile: String,
+    options: Vec<String>,
+    extras: BTreeSet<String>,
+}
+
+impl Catalog {
+    fn load(bytes: Vec<u8>, name: String) -> Result<Self> {
+        let profiles = manifest::profiles(&bytes)?;
+        let profile = profiles.first().context("No profiles available")?.clone();
+        let options = manifest::options(&bytes, &profile)?;
+        Ok(Self {
+            bytes,
+            name,
+            profiles,
+            profile,
+            options,
+            extras: BTreeSet::new(),
+        })
+    }
+
+    fn open(path: PathBuf) -> Result<Self> {
+        use std::io::Read;
+        let file = std::fs::File::open(&path)?;
+        ensure!(file.metadata()?.is_file(), "Choose a regular manifest file");
+        let mut bytes = vec![];
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= LIMIT, "Manifest exceeds 16 MiB");
+        Self::load(
+            bytes,
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    fn controls(&mut self, ui: &mut Ui) -> Result<bool> {
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| -> Result<()> {
+            ui.strong("Inventory");
+            ui.colored_label(MUTED, &self.name);
+            if ui.button("Open JSON…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Manifest", &["json"])
+                    .pick_file()
+            {
+                *self = Self::open(path)?;
+                changed = true;
+            }
+            Ok(())
+        })
+        .inner?;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Profile");
+            let mut profile = self.profile.clone();
+            egui::ComboBox::from_id_salt("profile")
+                .selected_text(&profile)
+                .show_ui(ui, |ui| {
+                    for name in &self.profiles {
+                        ui.selectable_value(&mut profile, name.clone(), name);
+                    }
+                });
+            if profile != self.profile {
+                self.options = manifest::options(&self.bytes, &profile)?;
+                self.profile = profile;
+                self.extras.clear();
+                changed = true;
+            }
+            for option in &self.options {
+                let mut enabled = self.extras.contains(option);
+                if ui.checkbox(&mut enabled, option).changed() {
+                    if enabled {
+                        self.extras.insert(option.clone());
+                    } else {
+                        self.extras.remove(option);
+                    }
+                    changed = true;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .inner?;
+        Ok(changed)
+    }
+}
+
+struct Launcher {
+    catalog: Catalog,
+    target: Option<PathBuf>,
+    donor: Option<PathBuf>,
+    job: Option<Job>,
+    output: Option<Outcome>,
+    error: Option<String>,
+}
+
+impl Launcher {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            catalog: Catalog::load(
+                include_bytes!("../../../manifests/demo.json").to_vec(),
+                "Demo · synthetic files".into(),
+            )?,
+            target: None,
+            donor: None,
+            job: None,
+            output: None,
+            error: None,
+        })
+    }
+
+    fn start(&mut self, request: Request) {
+        self.output = None;
+        self.error = None;
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let extras: Vec<_> = self.catalog.extras.iter().cloned().collect();
+        match manifest::resolve(&self.catalog.bytes, &self.catalog.profile, &extras) {
+            Ok(selection) => self.job = Some(Job::start(request, target, selection)),
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    fn poll(&mut self) {
+        let Some(job) = self.job.as_ref() else { return };
+        match job.result.try_recv() {
+            Ok(Ok(result)) => self.output = Some(result),
+            Ok(Err(e)) => {
+                self.error = Some(format!(
+                    "{e:#}. Check the folders and preview again before retrying."
+                ))
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.error =
+                    Some("The operation stopped. Scan again to check the current files.".into())
+            }
+            Err(TryRecvError::Empty) => return,
+        }
+        self.job = None;
+    }
+
+    fn settings(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            let mut changed = folder(ui, "Installation", &mut self.target);
+            changed |= folder(ui, "Source folder", &mut self.donor);
+            ui.label(
+                RichText::new(
+                    "The source is optional for a scan. Choose a second EQ folder for repair.",
+                )
+                .color(MUTED),
+            );
+            ui.add_space(4.);
+            ui.separator();
+            match self.catalog.controls(ui) {
+                Ok(c) => changed |= c,
+                Err(e) => {
+                    self.output = None;
+                    self.error = Some(format!("Could not load inventory. {e:#}"));
+                    return;
+                }
+            }
+            if changed {
+                self.output = None;
+                self.error = None;
+            }
+        });
+        ui.add_space(8.);
+        ui.horizontal(|ui| {
+            if primary(ui, "Verify files", self.target.is_some()) {
+                self.start(Request::Scan);
+            }
+            if ui
+                .add_enabled(
+                    self.target.is_some() && self.donor.is_some(),
+                    egui::Button::new("Preview repair").min_size(egui::vec2(132., 34.)),
+                )
+                .clicked()
+                && let Some(donor) = self.donor.clone()
+            {
+                self.start(Request::Preview(donor));
+            }
+        });
+    }
+
+    fn results(&mut self, ui: &mut Ui) {
+        if let Some(job) = &self.job {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.strong(job.label);
+                if ui.button("Cancel").clicked() {
+                    job.cancel();
+                }
+            });
+            let (done, total) = job.progress();
+            if total > 0 {
+                ui.add(egui::ProgressBar::new(done as f32 / total as f32).show_percentage());
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(80));
+        } else if let Some(error) = &self.error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        } else {
+            match &self.output {
+                None => {
+                    ui.strong("Ready for a local check");
+                    ui.label("Choose an existing installation or an empty folder. Verification and preview are read-only.");
+                }
+                Some(Outcome::Scanned(result, added)) => {
+                    ui.strong(format!("Scan results   /   {}", result.revision));
+                    report(ui, result, *added);
+                }
+                Some(Outcome::Preview(plan)) => {
+                    ui.strong(format!(
+                        "{} additions   /   {} bytes   /   {} unresolved",
+                        plan.additions().len(),
+                        plan.bytes(),
+                        plan.unresolved().len()
+                    ));
+                    ui.label("Existing files will stay in place. Review the additions before continuing.");
+                    let count = plan.additions().len();
+                    egui::ScrollArea::vertical().max_height(180.).show_rows(
+                        ui,
+                        22.,
+                        count + plan.unresolved().len(),
+                        |ui, range| {
+                            for i in range {
+                                let text = if i < count {
+                                    RichText::new(format!("+  {}", plan.additions()[i].path))
+                                        .color(MINT)
+                                } else {
+                                    RichText::new(&plan.unresolved()[i - count]).color(GOLD)
+                                };
+                                ui.add(egui::Label::new(text.clone()).truncate())
+                                    .on_hover_text(text);
+                            }
+                        },
+                    );
+                    if primary(ui, "Add verified files", count > 0) {
+                        self.start(Request::Apply(plan.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw(&mut self, ui: &mut Ui) {
+        self.poll();
+        ui.spacing_mut().item_spacing = egui::vec2(10., 8.);
+        ui.spacing_mut().button_padding = egui::vec2(13., 6.);
+        ui.visuals_mut().override_text_color = Some(egui::Color32::from_rgb(224, 231, 240));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(INK).inner_margin(26)).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("EQ   /   LAUNCHER").color(GOLD).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("LOCAL PREVIEW").color(MUTED).small());
+                    });
+                });
+                ui.label(RichText::new("Installation health").size(29.).strong());
+                ui.label(RichText::new("Use trusted local manifests only. This build adds missing files and preserves existing ones.").color(MUTED));
+                ui.add_space(6.);
+                ui.add_enabled_ui(self.job.is_none(), |ui| self.settings(ui));
+                ui.add_space(6.);
+                card(ui, |ui| self.results(ui));
+            });
+        });
+    }
+}
+
+impl eframe::App for Launcher {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.draw(ui);
+    }
 }

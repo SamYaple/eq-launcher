@@ -13,3 +13,6 @@ anyhow.workspace = true
 serde_json.workspace = true
 eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "accesskit"] }
 rfd = "0.17"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1042,6 +1042,7 @@ name = "eq-install"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
@@ -1069,6 +1070,7 @@ dependencies = [
  "eq-install",
  "rfd",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

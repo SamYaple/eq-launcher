@@ -1,0 +1,95 @@
+use anyhow::Result;
+use eq_install::{Control, Report, Selection, repair, scan};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+};
+
+pub enum Request {
+    Scan,
+    Preview(PathBuf),
+    Apply(repair::Plan),
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    Scanned(Report, usize),
+    Preview(repair::Plan),
+}
+
+impl Request {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Scan => "Checking installation",
+            Self::Preview(_) => "Checking source files",
+            Self::Apply(_) => "Adding files and checking installation",
+        }
+    }
+
+    fn run(self, root: PathBuf, selection: Selection, control: &Control<'_>) -> Result<Outcome> {
+        let added = match self {
+            Self::Preview(source) => {
+                return Ok(Outcome::Preview(repair::preview(
+                    &root, &source, &selection, control,
+                )?));
+            }
+            Self::Apply(plan) => repair::apply(&plan, control)?,
+            Self::Scan => 0,
+        };
+        Ok(Outcome::Scanned(
+            scan::inspect(&root, &selection, control)?,
+            added,
+        ))
+    }
+}
+
+pub struct Job {
+    pub label: &'static str,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<std::sync::Mutex<(usize, usize)>>,
+    pub result: mpsc::Receiver<Result<Outcome>>,
+}
+
+impl Job {
+    pub fn start(request: Request, root: PathBuf, selection: Selection) -> Self {
+        let label = request.label();
+        let (tx, result) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(std::sync::Mutex::new((0, 0)));
+        let state = progress.clone();
+        let flag = cancel.clone();
+        thread::spawn(move || {
+            let control = Control {
+                cancel: &flag,
+                progress: &|n, total| {
+                    *state.lock().unwrap() = (n, total);
+                },
+            };
+            let _ = tx.send(request.run(root, selection, &control));
+        });
+        Self {
+            label,
+            cancel,
+            progress,
+            result,
+        }
+    }
+
+    pub fn progress(&self) -> (usize, usize) {
+        *self.progress.lock().unwrap()
+    }
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
