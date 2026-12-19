@@ -1,0 +1,13 @@
+[package]
+name = "eq-launcher"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+eq-install.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
