@@ -70,9 +70,13 @@ pub struct Plan {
     destination: PathBuf,
     source: Source,
     budget: VolumeBudget,
+    settings: crate::transfers::Settings,
 }
 
 impl Plan {
+    pub fn settings(&self) -> crate::transfers::Settings {
+        self.settings
+    }
     pub fn destination(&self) -> &Path {
         &self.destination
     }
@@ -180,6 +184,15 @@ fn image_sizes(paths: &[PathBuf]) -> Result<Vec<u64>> {
 
 /// No network or writes. All temporary data will be placed on the target volume.
 pub fn preview(destination: &Path, source: Source) -> Result<Plan> {
+    preview_with_settings(destination, source, crate::transfers::Settings::default())
+}
+
+pub fn preview_with_settings(
+    destination: &Path,
+    source: Source,
+    settings: crate::transfers::Settings,
+) -> Result<Plan> {
+    settings.validate()?;
     let name = destination
         .file_name()
         .and_then(|n| n.to_str())
@@ -207,6 +220,7 @@ pub fn preview(destination: &Path, source: Source) -> Result<Plan> {
         Source::Archive => Remaining::All,
     };
     Ok(Plan {
+        settings,
         identity: Handle::from_path(&parent)?,
         budget: budget(&parent, remaining)?,
         parent,
@@ -280,7 +294,7 @@ fn read_images(
         }
         Source::Archive => {
             stage("Downloading Titanium from Internet Archive");
-            fetch::download(&zip, control)?;
+            fetch::download(&zip, control, plan.settings.bytes_per_second())?;
         }
     }
     active(control)?;

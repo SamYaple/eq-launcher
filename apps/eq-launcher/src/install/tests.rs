@@ -47,6 +47,28 @@ fn opening_setup_and_choosing_a_parent_never_starts_a_download() -> Result<()> {
 }
 
 #[test]
+fn download_limit_is_frozen_at_review_and_unreadable_preferences_block_network() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut wizard = Wizard {
+        parent: Some(temp.path().canonicalize()?),
+        saved: None,
+        ..Default::default()
+    };
+    assert!(wizard.preview().is_err());
+    wizard.saved = Some(Settings::default());
+    wizard.limits.max_download_mb_per_sec = 60;
+    let plan = match wizard.preview() {
+        Ok(plan) => plan,
+        Err(e) if e.to_string().contains("Insufficient disk space") => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    wizard.limits.max_download_mb_per_sec = 0;
+    assert_eq!(plan.settings().bytes_per_second(), Some(60_000_000));
+    assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn invalid_names_never_reach_confirmation() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut wizard = Wizard {

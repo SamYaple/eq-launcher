@@ -267,6 +267,25 @@ mod tests {
     }
 
     #[test]
+    fn configured_decimal_rate_bounds_a_fast_synthetic_source() -> Result<()> {
+        let prefs = crate::transfers::Settings {
+            max_download_mb_per_sec: 60,
+            ..Default::default()
+        };
+        let bytes = 12_000_000;
+        let start = Instant::now();
+        transfer(
+            std::io::sink(),
+            &control(),
+            bytes,
+            Pace::new(prefs.bytes_per_second())?,
+            |offset| Ok(std::io::repeat(0).take(bytes - offset)),
+        )?;
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        Ok(())
+    }
+
+    #[test]
     fn unlimited_is_unpaced_and_zero_is_invalid() {
         let mut unlimited = Pace::new(None).unwrap();
         assert_eq!(

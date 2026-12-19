@@ -18,6 +18,9 @@ enum Command {
         /// Use local discs instead. Repeat once for each of the five ISO files.
         #[arg(long)]
         iso: Vec<PathBuf>,
+        /// Override the saved download limit in decimal MB/s for this run. Zero means unlimited.
+        #[arg(long, conflicts_with_all = ["zip","iso"])]
+        max_download_mb_per_sec: Option<u32>,
         /// Approve the indicated source and new destination. Without this, only preview.
         #[arg(long)]
         confirm: bool,
@@ -156,6 +159,7 @@ fn run(command: Command) -> Result<(String, bool)> {
         target,
         zip,
         iso,
+        max_download_mb_per_sec,
         confirm,
     } = command
     {
@@ -164,10 +168,28 @@ fn run(command: Command) -> Result<(String, bool)> {
             None if !iso.is_empty() => titanium::Source::Isos(iso),
             None => titanium::Source::Archive,
         };
-        let plan = titanium::preview(&target, source)?;
+        let settings = match max_download_mb_per_sec {
+            Some(rate) => eq_install::transfers::Settings {
+                max_download_mb_per_sec: rate,
+                ..Default::default()
+            },
+            None if matches!(source, titanium::Source::Archive) => {
+                eq_install::transfers::load(&eq_install::transfer_settings_path()?)?
+            }
+            None => Default::default(),
+        };
+        let plan = titanium::preview_with_settings(&target, source, settings)?;
         let info = match plan.source() {
             titanium::Source::Archive => {
-                format!("{} ({} bytes)", titanium::URL, titanium::ZIP_SIZE)
+                let speed = match settings.max_download_mb_per_sec {
+                    0 => "Unlimited".to_owned(),
+                    limit => format!("{limit} MB/s"),
+                };
+                format!(
+                    "{} ({} bytes)\nDownload limit  {speed}",
+                    titanium::URL,
+                    titanium::ZIP_SIZE
+                )
             }
             titanium::Source::Zip(path) => format!("Local ZIP {}", path.display()),
             titanium::Source::Isos(_) => "Five local ISO images".to_owned(),

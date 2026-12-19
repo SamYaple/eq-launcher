@@ -12,6 +12,27 @@ pub mod repair;
 pub mod scan;
 pub mod space;
 pub mod titanium;
+pub mod transfers;
+
+/// Per-user settings shared by the desktop and command-line tools.
+pub fn config_dir() -> Result<std::path::PathBuf> {
+    use std::path::PathBuf;
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|p| p.join(".config")));
+    Ok(base
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| anyhow::anyhow!("No user settings directory"))?
+        .join("eq-launcher"))
+}
+
+pub fn transfer_settings_path() -> Result<std::path::PathBuf> {
+    Ok(config_dir()?.join("transfers.json"))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

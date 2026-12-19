@@ -38,6 +38,8 @@ fn run(target: &str, args: &[&str]) -> (i32, String, String) {
     let before = snapshot(&dir);
     let output = Command::new(env!("CARGO_BIN_EXE_eq-install-cli"))
         .current_dir(&dir)
+        .env("LOCALAPPDATA", &dir)
+        .env("XDG_CONFIG_HOME", &dir)
         .args(["install-titanium", "--target", target])
         .args(args)
         .output()
@@ -71,11 +73,25 @@ fn archive_source_requires_explicit_confirmation() {
         "4867",
         "executables",
         "Peak space required",
+        "Download limit  Unlimited",
         "Preview only",
         "--confirm",
     ] {
         assert!(out.contains(detail), "missing preview detail {detail}");
     }
+}
+
+#[test]
+fn rate_override_is_previewed_without_downloading_or_persisting() {
+    let (code, out, err) = run("fresh", &["--max-download-mb-per-sec", "60"]);
+    if code == 2 && err.contains("Insufficient disk space") {
+        return;
+    }
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Download limit  60 MB/s"));
+    let (code, _, err) = run("fresh", &["--max-download-mb-per-sec", "10001"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("Download limit"));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Local overrides change the review list, never the scanner's evidence.
 use crate::view::{GOLD, MINT, MUTED, state};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use eframe::egui::{self, RichText, Ui};
 use eq_install::{Entry, Finding, Report, Selection, State, allow::Rules};
 use std::{
@@ -12,18 +12,7 @@ use std::{
 mod tests;
 
 pub fn config_path() -> Result<PathBuf> {
-    #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::home_dir().map(|p| p.join(".config")));
-    Ok(base
-        .filter(|p| p.is_absolute())
-        .context("No user settings directory")?
-        .join("eq-launcher")
-        .join("allowed-files.json"))
+    Ok(eq_install::config_dir()?.join("allowed-files.json"))
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]

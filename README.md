@@ -45,6 +45,19 @@ If cleanup fails or a process is killed, a private `.eq-launcher-install-*`
 folder may remain. Interrupted network reads can retry within a job.
 Restarting setup starts a fresh transfer.
 
+### Transfer limits
+
+Under **Internet Archive**, enter a download limit in decimal megabytes per
+second. Zero means unlimited and is the default. Choose **Save limits** to
+remember the values for this user on this computer. Unsaved edits apply to
+the current download. The limit paces the application’s data reads. Short
+bursts, protocol overhead and traffic from other apps can still affect
+the speed measured at your router. Local media extraction is unaffected.
+
+The torrent connection setting defaults to 50 simultaneous peers. It is
+stored for future torrent support. This build does not connect to a swarm.
+Saving these settings never enables uploads.
+
 This is file installation only. Setup does not patch for a server, install
 system prerequisites, configure the registry, launch the game or verify
 that a particular server accepts the client. Partial media installs and
@@ -98,6 +111,9 @@ Settings are stored under `%LOCALAPPDATA%\eq-launcher` on Windows and
 Preview the exact new directory, then repeat with explicit approval.
 To stay offline, supply `--zip PATH` or five `--iso PATH` arguments in
 both commands. Ctrl+C requests cancellation.
+Archive downloads use the desktop's saved speed limit unless overridden
+for this run with `--max-download-mb-per-sec N`. This option does not
+modify the saved preferences.
 
 ```console
 eq-install-cli install-titanium --target "path/to/new EQ folder"

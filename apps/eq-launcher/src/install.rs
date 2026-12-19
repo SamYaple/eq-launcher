@@ -8,6 +8,7 @@ use eframe::egui::{self, Ui};
 use eq_install::{
     Control,
     titanium::{self, Plan, Source},
+    transfers::{self, Settings},
 };
 use std::{
     path::PathBuf,
@@ -93,11 +94,22 @@ pub struct Wizard {
     message: Option<String>,
     worker: Option<Worker>,
     installed: Option<PathBuf>,
+    limits: Settings,
+    saved: Option<Settings>,
+    settings_error: Option<String>,
 }
 
 impl Default for Wizard {
     fn default() -> Self {
+        let stored = eq_install::transfer_settings_path().and_then(|path| transfers::load(&path));
+        let (saved, settings_error) = match stored {
+            Ok(settings) => (Some(settings), None),
+            Err(e) => (None, Some(format!("Cannot read transfer limits. {e:#}"))),
+        };
         Self {
+            limits: saved.unwrap_or_default(),
+            saved,
+            settings_error,
             parent: None,
             name: "EverQuest Titanium".into(),
             source: Source::Archive,
@@ -120,7 +132,59 @@ impl Wizard {
             "Enter one new folder name"
         );
         eq_install::manifest::validate_path(&self.name)?;
-        titanium::preview(&parent.join(&self.name), self.source.clone())
+        ensure!(
+            self.saved.is_some() || !matches!(self.source, Source::Archive),
+            "Unable to read the saved download limit. Resolve the settings error before downloading."
+        );
+        titanium::preview_with_settings(&parent.join(&self.name), self.source.clone(), self.limits)
+    }
+
+    fn limits_ui(&mut self, ui: &mut Ui) {
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Download limit");
+            let rate = &mut self.limits.max_download_mb_per_sec;
+            ui.add(
+                egui::DragValue::new(rate)
+                    .range(0..=transfers::MAX_MB_PER_SEC)
+                    .suffix(" MB/s"),
+            )
+            .on_hover_text("Click to enter a speed in megabytes per second. Zero means unlimited.");
+            ui.colored_label(MUTED, "0 means unlimited");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Max torrent connections");
+            ui.add(
+                egui::DragValue::new(&mut self.limits.max_torrent_connections)
+                    .range(1..=transfers::MAX_CONNECTIONS),
+            );
+            ui.colored_label(MUTED, "Saved for future torrent support");
+        });
+        let dirty = self.saved != Some(self.limits);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(dirty, egui::Button::new("Save limits"))
+                .clicked()
+            {
+                match eq_install::transfer_settings_path()
+                    .and_then(|p| transfers::save(&p, self.limits))
+                {
+                    Ok(()) => {
+                        self.saved = Some(self.limits);
+                        self.settings_error = None;
+                    }
+                    Err(e) => self.settings_error = Some(format!("Could not save limits. {e:#}")),
+                }
+            }
+            if self.saved == Some(self.limits) {
+                ui.colored_label(MUTED, "Applies to future downloads on this computer");
+            } else if self.saved.is_some() {
+                ui.colored_label(MUTED, "Unsaved changes apply to this download only");
+            }
+        });
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(GOLD, error);
+        }
     }
 
     fn settings(&mut self, ui: &mut Ui) {
@@ -156,6 +220,7 @@ impl Wizard {
                 Source::Archive => {
                     ui.label("EverQuest Titanium CDs  ·  3.38 GiB download");
                     ui.colored_label(MUTED,"Downloads the five-disc ZIP from archive.org after confirmation. Temporary media are removed when setup finishes.").on_hover_text(titanium::URL);
+                    self.limits_ui(ui);
                 }
                 Source::Zip(path) => {
                     ui.label(path.display().to_string());
@@ -199,7 +264,13 @@ impl Wizard {
             ui.heading("Install EverQuest Titanium?");
             egui::ScrollArea::vertical().max_height(305.).show(ui,|ui|{
                 match plan.source() {
-                    Source::Archive=>{ui.label("Download 3.38 GiB from Internet Archive over HTTPS.");}
+                    Source::Archive=>{
+                        ui.label("Download 3.38 GiB from Internet Archive over HTTPS.");
+                        match plan.settings().max_download_mb_per_sec {
+                            0=>ui.strong("Unlimited download speed"),
+                            limit=>ui.strong(format!("Download limit  {limit} MB/s")),
+                        };
+                    }
                     Source::Zip(p)=>{ui.label(format!("Read local ZIP  {}",p.display()));}
                     Source::Isos(_)=>{ui.label("Read five local disc images.");}
                 }
