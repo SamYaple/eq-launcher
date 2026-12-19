@@ -5,7 +5,9 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+pub mod allow;
 pub mod manifest;
+pub mod packs;
 pub mod repair;
 pub mod scan;
 

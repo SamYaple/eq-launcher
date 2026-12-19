@@ -175,12 +175,30 @@ pub fn resolve(json: &[u8], profile: &str, extras: &[String]) -> Result<Selectio
         files.iter().any(|e| e.kind == Kind::Required),
         "profile {profile} contains no required files"
     );
-    Ok(Selection {
+    let native = preset.executable == "native";
+    let selection = Selection {
         revision: manifest.revision,
         generation: manifest.generation,
         files,
         excluded,
-    })
+    };
+    if selection
+        .files
+        .iter()
+        .any(|f| f.path.to_ascii_lowercase().starts_with("maps/packs/"))
+    {
+        ensure!(native, "Named pack folders require the native client");
+        ensure!(
+            selection
+                .files
+                .iter()
+                .all(|f| !f.path.to_ascii_lowercase().starts_with("maps/packs/")
+                    || f.kind == Kind::Map),
+            "Named pack folders may only contain maps"
+        );
+        crate::packs::inventory(&selection)?;
+    }
+    Ok(selection)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -458,6 +476,24 @@ mod tests {
     fn check(doc: &Value, extras: &[&str]) -> Result<Selection> {
         let extras = extras.iter().map(|id| id.to_string()).collect::<Vec<_>>();
         resolve(&serde_json::to_vec(doc)?, "classic", &extras)
+    }
+
+    #[test]
+    fn overlapping_pack_layers_are_native_only() {
+        let mut doc = demo();
+        doc["files"][4]["path"] = json!("maps/packs/atlas/demo_4.txt");
+        doc["files"][5]["path"] = json!("maps/packs/landmarks/demo_4.txt");
+        let selected = check(&doc, &["maps", "maps-labels"]).unwrap();
+        assert_eq!(
+            crate::packs::inventory(&selected)
+                .unwrap()
+                .layers("demo")
+                .len(),
+            2
+        );
+        doc["profiles"][0]["executable"] = json!("original");
+        assert!(check(&doc, &["maps"]).is_err());
+        assert!(check(&doc, &[]).is_ok());
     }
 
     #[test]

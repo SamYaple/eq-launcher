@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod job;
+mod review;
 mod view;
 
 #[cfg(test)]
@@ -167,6 +168,7 @@ struct Launcher {
     donor: Option<PathBuf>,
     job: Option<Job>,
     output: Option<Outcome>,
+    review: Option<review::Review>,
     error: Option<String>,
 }
 
@@ -181,18 +183,27 @@ impl Launcher {
             donor: None,
             job: None,
             output: None,
+            review: None,
             error: None,
         })
     }
 
     fn start(&mut self, request: Request) {
         self.output = None;
+        self.review = None;
         self.error = None;
         let Some(target) = self.target.clone() else {
             return;
         };
         match self.catalog.selection() {
-            Ok(selection) => self.job = Some(Job::start(request, target, selection)),
+            Ok(selection) => {
+                self.review = Some(review::Review::load(
+                    review::config_path(),
+                    &target,
+                    selection.clone(),
+                ));
+                self.job = Some(Job::start(request, target, selection));
+            }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
     }
@@ -283,7 +294,9 @@ impl Launcher {
                 }
                 Some(Outcome::Scanned(result, added)) => {
                     ui.strong(format!("Scan results   /   {}", result.revision));
-                    report(ui, result, *added);
+                    if let Some(review) = &mut self.review {
+                        review.draw(ui, result, *added);
+                    }
                 }
                 Some(Outcome::Preview(plan)) => {
                     ui.strong(format!(

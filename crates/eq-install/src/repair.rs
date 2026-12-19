@@ -9,7 +9,9 @@
 //! and ordinary concurrent changes, but cannot sandbox a hostile process
 //! racing to rename parent directories during filesystem operations.
 
-use crate::{Control, Entry, Selection, hash_file, manifest::validate_path};
+use crate::{
+    Control, Entry, Finding, Selection, State, allow::Rules, hash_file, manifest::validate_path,
+};
 use anyhow::{Context, Result, ensure};
 use same_file::Handle;
 use std::{
@@ -202,13 +204,32 @@ enum Action {
     Skip(&'static str),
 }
 
-fn decide(plan: &Plan, entry: &Entry, control: &Control<'_>) -> Result<Action> {
+fn decide(
+    plan: &Plan,
+    entry: &Entry,
+    control: &Control<'_>,
+    rules: Option<&Rules>,
+) -> Result<Action> {
     if let Some(size) = plan.target.size(entry, false)? {
-        return Ok(if plan.target.matches(entry, size, control)? {
-            Action::Keep
-        } else {
-            Action::Skip("existing file differs, preserved")
-        });
+        if size == entry.size || rules.is_some() {
+            let actual = crate::fingerprint(&plan.target.path.join(&entry.path), control)?;
+            if actual.size == entry.size && actual.sha256 == entry.sha256 {
+                return Ok(Action::Keep);
+            }
+            let difference = Finding {
+                path: entry.path.clone(),
+                state: if actual.size == entry.size {
+                    State::HashMismatch
+                } else {
+                    State::SizeMismatch
+                },
+                actual: Some(actual),
+            };
+            if rules.is_some_and(|r| r.allows(&difference)) {
+                return Ok(Action::Keep);
+            }
+        }
+        return Ok(Action::Skip("existing file differs, preserved"));
     }
     if protected(&entry.path) {
         return Ok(Action::Skip("protected or unsupported file type"));
@@ -231,6 +252,18 @@ pub fn preview(
     selected: &Selection,
     control: &Control<'_>,
 ) -> Result<Plan> {
+    preview_with_exceptions(target, donor, selected, control, None)
+}
+
+/// Suppress only explicitly allowed target differences. Never accept
+/// exceptions when checking donors or verifying staged bytes.
+pub fn preview_with_exceptions(
+    target: &Path,
+    donor: &Path,
+    selected: &Selection,
+    control: &Control<'_>,
+    config: Option<&Path>,
+) -> Result<Plan> {
     check_cancel(control)?;
     ensure!(
         !selected.revision.trim().is_empty()
@@ -239,6 +272,7 @@ pub fn preview(
         "incomplete selection"
     );
     let target = Root::open(target).context("cannot open target")?;
+    let rules = config.and_then(|p| Rules::load(p, &target.path, selected).ok());
     let donor = Root::open(donor).context("cannot open donor")?;
     ensure!(
         !target.contains(&donor)? && !donor.contains(&target)?,
@@ -259,7 +293,7 @@ pub fn preview(
             paths.insert(entry.path.to_ascii_lowercase()),
             "duplicate selection path"
         );
-        let decision = decide(&plan, entry, control);
+        let decision = decide(&plan, entry, control, rules.as_ref());
         check_cancel(control)?;
         // Keep the report shareable. OS errors can include private absolute paths.
         match decision.unwrap_or(Action::Skip("unreadable or unsafe path")) {

@@ -34,8 +34,13 @@ impl Request {
     fn run(self, root: PathBuf, selection: Selection, control: &Control<'_>) -> Result<Outcome> {
         let added = match self {
             Self::Preview(source) => {
-                return Ok(Outcome::Preview(repair::preview(
-                    &root, &source, &selection, control,
+                let path = crate::review::config_path().ok();
+                return Ok(Outcome::Preview(repair::preview_with_exceptions(
+                    &root,
+                    &source,
+                    &selection,
+                    control,
+                    path.as_deref(),
                 )?));
             }
             Self::Apply(plan) => repair::apply(&plan, control)?,

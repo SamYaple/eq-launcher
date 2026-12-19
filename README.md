@@ -38,6 +38,20 @@ making changes. Use stable, trusted directories without links or concurrent
 writers. Ensure there is enough free space. A crash can leave a temporary
 `.eq-launcher-*.part` file in the installation.
 
+## Reviewing local overrides
+
+After verification, compare expected and installed sizes in **Differences**.
+Hover over a file to see both SHA-256 values. Check one or more files and
+choose **Allow selected**, or use **Allow all** for all readable differences
+in this scan. Review or revoke current matches in **Allowed**. Missing or
+unreadable files remain visible.
+
+Allowances affect the desktop review and repair preview for this installation.
+They never change files, the inventory, the raw CLI report or source checks.
+Changing the local bytes or the expected bytes reopens the difference.
+Settings are stored under `%LOCALAPPDATA%\eq-launcher` on Windows and
+`$XDG_CONFIG_HOME/eq-launcher` (normally `~/.config/eq-launcher`) on Linux.
+
 ## Diagnostic CLI
 
 ```console
