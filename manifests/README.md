@@ -44,6 +44,46 @@ it. Selecting both skins and both packs with Luclin includes all eight files.
 Each donor file's payload is the exact ASCII spelling of its manifest path,
 with forward slashes and no final newline.
 
+## Map inventory
+
+Use `kind` of `map` for zone files. Keep conventional maps directly under
+`maps/`. To distribute overlapping packs for a compatible native client,
+give each pack a stable subdirectory and keep the normal zone filenames.
+
+```text
+maps/demo.txt
+maps/demo_4.txt
+maps/packs/atlas/demo.txt
+maps/packs/atlas/demo_4.txt
+maps/packs/atlas/demo_10.txt
+maps/packs/landmarks/demo.txt
+maps/packs/landmarks/demo_4.txt
+```
+
+The pack ID is the directory name immediately under `maps/packs/`. Start with
+an ASCII letter or digit and use only ASCII letters, digits, periods, hyphens
+and underscores. Portable path restrictions below also apply. Use one spelling
+per ID. A component's display label can change without renaming the pack.
+The checked-in demo uses conventional paths and supplies no named pack IDs.
+
+`eq_install::packs::inventory(&selection)` indexes selected entries without
+accessing the filesystem. `pack_ids()` gives unique named pack IDs in stable
+lexical order. `layers("demo")` matches the exact zone, ignoring ASCII case,
+and retains the path and pack ID of each file. The unnumbered file comes
+first in each directory, followed by positive decimal suffixes in numeric
+order. A pack can supply only numbered layers. Gaps are allowed. Within a
+single directory, `demo_04.txt` and `demo_4.txt` are ambiguous and rejected.
+
+### Proposed native launch behavior
+
+Native launch integration is pending. The launcher will pass repeated
+`--map-pack <pack-id>` arguments in the user's explicit draw order, independent
+of inventory sorting. For example, `--map-pack landmarks --map-pack atlas`
+would draw Landmarks first, then Atlas. Without a selection, read conventional
+`maps/` files. With selected packs, fall back to conventional files only when
+none of those packs provides the zone. Keep the supplied map files read-only.
+Store user edits and visibility preferences separately.
+
 ## Schema 1
 
 Each document covers one installation generation. The revision is an inventory
