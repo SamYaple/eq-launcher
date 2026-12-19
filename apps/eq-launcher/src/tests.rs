@@ -16,7 +16,7 @@ fn render(app: &mut Launcher) {
     assert!(!out.shapes.is_empty());
 }
 
-fn finish(app: &mut Launcher) -> Outcome {
+fn finish(app: &mut Launcher) -> &Outcome {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while app.job.is_some() {
         app.poll();
@@ -25,7 +25,7 @@ fn finish(app: &mut Launcher) -> Outcome {
     }
     assert!(app.error.is_none(), "{:?}", app.error);
     render(app);
-    app.output.take().unwrap()
+    app.output.as_ref().unwrap()
 }
 
 #[test]
@@ -79,7 +79,17 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
     assert_eq!(plan.budgets().len(), 1);
     assert!(plan.budgets()[0].required >= plan.bytes());
     assert!(!target.join("core.dat").exists());
-    app.start(Request::Apply(plan));
+    app.request_confirmation();
+    assert!(app.confirming);
+    render(&mut app);
+    assert!(app.job.is_none());
+    assert!(!target.join("core.dat").exists());
+    app.answer_confirmation(true);
+    assert!(!app.confirming);
+    assert!(app.output.is_none());
+    assert!(app.job.is_some());
+    // A repeated answer must not consume or restart the in-flight repair.
+    app.answer_confirmation(true);
     let Outcome::Scanned(report, 7) = finish(&mut app) else {
         panic!("expected verified additions")
     };
@@ -102,6 +112,64 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
         panic!("expected repeat preview")
     };
     assert!(plan.additions().is_empty());
+    app.request_confirmation();
+    assert!(!app.confirming);
+    app.answer_confirmation(true);
+    assert!(app.job.is_none());
+    assert!(matches!(app.output, Some(Outcome::Preview(_))));
+    Ok(())
+}
+
+#[test]
+fn cancellation_keeps_the_preview_but_a_new_scan_invalidates_confirmation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    fs::create_dir(&source)?;
+    fs::create_dir(&target)?;
+    for name in ["core.dat", "classic.dat"] {
+        fs::write(source.join(name), name)?;
+    }
+    let mut app = Launcher::new()?;
+    app.target = Some(target.clone());
+    app.donor = Some(source.clone());
+    app.request_confirmation();
+    assert!(!app.confirming);
+
+    app.start(Request::Preview(source));
+    let Outcome::Preview(plan) = finish(&mut app) else {
+        panic!("expected a preview");
+    };
+    let additions = plan.additions().to_vec();
+    assert_eq!(additions.len(), 2);
+
+    // A positive answer without a pending question is never an approval.
+    app.answer_confirmation(true);
+    assert!(app.job.is_none());
+    app.request_confirmation();
+    assert!(app.confirming);
+    app.answer_confirmation(false);
+    assert!(!app.confirming);
+    assert!(app.job.is_none());
+    render(&mut app);
+    let Some(Outcome::Preview(plan)) = &app.output else {
+        panic!("cancel should return to the preview");
+    };
+    assert_eq!(plan.additions(), additions);
+    assert_eq!(fs::read_dir(&target)?.count(), 0);
+
+    app.request_confirmation();
+    assert!(app.confirming);
+    app.start(Request::Scan);
+    assert!(!app.confirming);
+    assert!(app.output.is_none());
+    assert!(matches!(finish(&mut app), Outcome::Scanned(_, 0)));
+    app.request_confirmation();
+    assert!(!app.confirming);
+    app.answer_confirmation(true);
+    assert!(app.job.is_none());
+    assert!(matches!(app.output, Some(Outcome::Scanned(_, 0))));
+    assert_eq!(fs::read_dir(&target)?.count(), 0);
     Ok(())
 }
 
