@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "revision": "demo-1",
+  "generation": "titanium",
+  "profiles": [
+    {
+      "id": "classic",
+      "server": "eqemu",
+      "executable": "native",
+      "components": [
+        "classic"
+      ],
+      "optional": [
+        "luclin",
+        "maps",
+        "skins"
+      ]
+    }
+  ],
+  "components": [
+    {
+      "id": "core"
+    },
+    {
+      "id": "classic",
+      "requires": [
+        "core"
+      ]
+    },
+    {
+      "id": "shared",
+      "requires": [
+        "core"
+      ]
+    },
+    {
+      "id": "luclin",
+      "requires": [
+        "shared"
+      ]
+    },
+    {
+      "id": "maps"
+    },
+    {
+      "id": "skins"
+    }
+  ],
+  "files": [
+    {
+      "path": "core.dat",
+      "component": "core",
+      "kind": "required",
+      "size": 8,
+      "sha256": "0981eb6d71eeb17c559cdeffa9fc8a585bb7b3a9ee13ff90011d4eca92c049ae"
+    },
+    {
+      "path": "classic.dat",
+      "component": "classic",
+      "kind": "required",
+      "size": 11,
+      "sha256": "518e652f2e96cb49796457ebc8cfdc9e4f1fff2790162684c6d53465498dc1cd"
+    },
+    {
+      "path": "shared.dat",
+      "component": "shared",
+      "kind": "required",
+      "size": 10,
+      "sha256": "4e6f8757f9bf33431512a6c6ffd610045189550152255b1a4bcef22911594362"
+    },
+    {
+      "path": "luclin.dat",
+      "component": "luclin",
+      "kind": "required",
+      "size": 10,
+      "sha256": "33925dbdbfb7a3544673b02f23bc35de065e63982549e2c684f378d89867f189"
+    },
+    {
+      "path": "maps/demo.txt",
+      "component": "maps",
+      "kind": "map",
+      "size": 13,
+      "sha256": "14031b6cb4a0eb807c22ec2a1d4d09ee9f83b0355ad467ffeaa9b16939408138"
+    },
+    {
+      "path": "uifiles/demo.xml",
+      "component": "skins",
+      "kind": "skin",
+      "size": 16,
+      "sha256": "adb790ed0d511c34e51ff04f93d43b6afbb46d229a01f0b7341768985a0dd8e3"
+    }
+  ]
+}

@@ -1,9 +1,285 @@
 //! Resolve a profile and optional components into a validated file list.
-use crate::Selection;
-use anyhow::Result;
+//! Schema 1 is documented alongside the synthetic inventory in manifests/.
+use std::collections::{BTreeMap, BTreeSet};
 
-pub fn resolve(_json: &[u8], _profile: &str, _extras: &[String]) -> Result<Selection> {
-    anyhow::bail!("manifest resolution is unavailable")
+use crate::{Entry, Kind, Selection};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    schema: u32,
+    revision: String,
+    generation: String,
+    profiles: Vec<Profile>,
+    components: Vec<Component>,
+    files: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    id: String,
+    server: String,
+    executable: String,
+    components: Vec<String>,
+    #[serde(default)]
+    optional: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Component {
+    id: String,
+    #[serde(default)]
+    requires: Vec<String>,
+    #[serde(default)]
+    overrides: Vec<String>,
+}
+
+/// Return profile IDs in declaration order after validating the manifest.
+pub fn profiles(json: &[u8]) -> Result<Vec<String>> {
+    Ok(Manifest::parse(json)?
+        .profiles
+        .into_iter()
+        .map(|p| p.id)
+        .collect())
+}
+
+/// Return selectable extras in declaration order for this profile.
+pub fn options(json: &[u8], profile: &str) -> Result<Vec<String>> {
+    Ok(Manifest::parse(json)?.profile(profile)?.optional.clone())
+}
+
+/// Resolve required dependencies and selected extras, independent of input order.
+/// A deselected path remains listed as excluded. No deletion is implied.
+pub fn resolve(json: &[u8], profile: &str, extras: &[String]) -> Result<Selection> {
+    let manifest = Manifest::parse(json)?;
+    let preset = manifest.profile(profile)?;
+    for extra in extras {
+        ensure!(
+            preset.optional.contains(extra),
+            "component {extra:?} is unavailable for profile {profile:?}"
+        );
+    }
+    let index = manifest
+        .components
+        .iter()
+        .map(|c| (c.id.as_str(), c))
+        .collect::<BTreeMap<_, _>>();
+    let mut pending: Vec<_> = preset
+        .components
+        .iter()
+        .chain(extras)
+        .map(String::as_str)
+        .collect();
+    let mut selected = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if selected.insert(id) {
+            pending.extend(index[id].requires.iter().map(String::as_str));
+        }
+    }
+
+    let mut paths = BTreeMap::new();
+    for file in &manifest.files {
+        let owners = paths.entry(&file.path).or_insert_with(Vec::new);
+        if selected.contains(file.component.as_str()) {
+            owners.push(file);
+        }
+    }
+    let mut files = Vec::new();
+    let mut excluded = Vec::new();
+    for (path, owners) in paths {
+        if owners.is_empty() {
+            excluded.push(path.clone());
+            continue;
+        }
+        // Only an explicit override can displace a selected owner. A fork
+        // produces competing winners, so never pick whichever was listed last.
+        let mut winners = owners.iter().filter(|owner| {
+            !owners.iter().any(|other| {
+                index[other.component.as_str()]
+                    .overrides
+                    .contains(&owner.component)
+            })
+        });
+        let winner = winners.next().context("no winning layer")?;
+        ensure!(winners.next().is_none(), "conflicting layers for {path}");
+        files.push((*winner).clone());
+    }
+    ensure!(
+        files.iter().any(|e| e.kind == Kind::Required),
+        "profile {profile} contains no required files"
+    );
+    Ok(Selection {
+        revision: manifest.revision,
+        generation: manifest.generation,
+        files,
+        excluded,
+    })
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+impl Manifest {
+    fn profile(&self, id: &str) -> Result<&Profile> {
+        self.profiles
+            .iter()
+            .find(|p| p.id == id)
+            .with_context(|| format!("unknown profile {id:?}"))
+    }
+
+    fn parse(json: &[u8]) -> Result<Self> {
+        let doc: Self = serde_json::from_slice(json).context("invalid manifest JSON")?;
+        ensure!(
+            doc.schema == 1,
+            "unsupported manifest schema {}",
+            doc.schema
+        );
+        ensure!(valid_id(&doc.revision), "invalid revision");
+        ensure!(
+            matches!(doc.generation.as_str(), "titanium" | "takp" | "rof2"),
+            "unsupported installation generation"
+        );
+        let mut ids = BTreeSet::new();
+        for component in &doc.components {
+            ensure!(
+                valid_id(&component.id) && ids.insert(&component.id),
+                "invalid or duplicate component {:?}",
+                component.id
+            );
+        }
+        doc.validate_graph(&ids)?;
+        ensure!(!doc.profiles.is_empty(), "no profiles");
+        let mut names = BTreeSet::new();
+        for p in &doc.profiles {
+            ensure!(
+                valid_id(&p.id) && names.insert(&p.id),
+                "invalid or duplicate profile {:?}",
+                p.id
+            );
+            ensure!(
+                matches!(p.executable.as_str(), "native" | "original"),
+                "unsupported executable"
+            );
+            let compatible = match p.server.as_str() {
+                "p99" => doc.generation == "titanium",
+                "quarm" | "takp" => doc.generation == "takp",
+                "eqemu" => matches!(doc.generation.as_str(), "titanium" | "rof2"),
+                _ => false,
+            };
+            ensure!(
+                compatible,
+                "incompatible server {} for generation {}",
+                p.server,
+                doc.generation
+            );
+            ensure!(!p.components.is_empty(), "empty profile {}", p.id);
+            let mut seen = BTreeSet::new();
+            for id in p.components.iter().chain(&p.optional) {
+                ensure!(
+                    ids.contains(id) && seen.insert(id),
+                    "unknown or duplicate component {id} in profile {}",
+                    p.id
+                );
+            }
+        }
+        doc.validate_files(&ids)?;
+        Ok(doc)
+    }
+
+    // Process leaves before dependants. Neither graph checking nor resolution
+    // depends on the call stack, even for deeply nested expansion dependencies.
+    fn validate_graph(&self, ids: &BTreeSet<&String>) -> Result<()> {
+        let mut remaining = BTreeMap::new();
+        let mut dependants: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut ready = Vec::new();
+        for component in &self.components {
+            let mut seen = BTreeSet::new();
+            for required in &component.requires {
+                ensure!(
+                    ids.contains(required) && seen.insert(required),
+                    "unknown or duplicate dependency {required}"
+                );
+                dependants.entry(required).or_default().push(&component.id);
+            }
+            ensure!(
+                component.overrides.iter().all(|id| seen.contains(id)),
+                "overrides must be direct dependencies of {}",
+                component.id
+            );
+            if seen.is_empty() {
+                ready.push(&component.id);
+            } else {
+                remaining.insert(&component.id, seen.len());
+            }
+        }
+        let mut processed = 0;
+        while let Some(id) = ready.pop() {
+            processed += 1;
+            for child in dependants.remove(id).unwrap_or_default() {
+                let count = remaining
+                    .get_mut(child)
+                    .context("invalid dependency count")?;
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(child);
+                }
+            }
+        }
+        ensure!(processed == ids.len(), "cycle in component dependencies");
+        Ok(())
+    }
+
+    fn validate_files(&self, ids: &BTreeSet<&String>) -> Result<()> {
+        let mut owners = BTreeSet::new();
+        let mut paths = BTreeMap::new();
+        ensure!(!self.files.is_empty(), "empty inventory");
+        for file in &self.files {
+            validate_path(&file.path)?;
+            ensure!(
+                ids.contains(&file.component),
+                "unknown owner {}",
+                file.component
+            );
+            ensure!(
+                file.sha256.len() == 64
+                    && file
+                        .sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "invalid SHA-256 for {}",
+                file.path
+            );
+            ensure!(
+                owners.insert((&file.path, &file.component)),
+                "duplicate file {} in {}",
+                file.path,
+                file.component
+            );
+            // Record directories too, catching both "maps" vs "maps/x" and
+            // conflicting spellings such as "MAPS/a" and "maps/b".
+            for (end, _) in file.path.match_indices('/') {
+                let dir = &file.path[..end];
+                let entry = paths.entry(dir.to_ascii_lowercase()).or_insert((dir, None));
+                ensure!(*entry == (dir, None), "path collision at {dir}");
+            }
+            let key = (file.path.as_str(), Some(&file.kind));
+            let entry = paths.entry(file.path.to_ascii_lowercase()).or_insert(key);
+            ensure!(
+                *entry == key,
+                "path or ownership kind collision at {}",
+                file.path
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Validate a portable manifest path lexically. Callers must still check the
@@ -94,5 +370,155 @@ mod path_tests {
             assert!(validate_path(path).is_err(), "accepted {path:?}");
         }
         assert!(validate_path(&"a".repeat(256)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const DEMO: &[u8] = include_bytes!("../../../manifests/demo.json");
+
+    fn demo() -> Value {
+        serde_json::from_slice(DEMO).unwrap()
+    }
+
+    fn check(doc: &Value, extras: &[&str]) -> Result<Selection> {
+        let extras = extras.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        resolve(&serde_json::to_vec(doc)?, "classic", &extras)
+    }
+
+    #[test]
+    fn classic_only_and_luclin() {
+        assert_eq!(profiles(DEMO).unwrap(), ["classic"]);
+        assert_eq!(
+            options(DEMO, "classic").unwrap(),
+            ["luclin", "maps", "skins"]
+        );
+        let classic = check(&demo(), &[]).unwrap();
+        assert_eq!(classic.generation, "titanium");
+        assert_eq!(classic.revision, "demo-1");
+        assert_eq!(
+            classic
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            ["classic.dat", "core.dat"]
+        );
+        assert_eq!(
+            classic.excluded,
+            [
+                "luclin.dat",
+                "maps/demo.txt",
+                "shared.dat",
+                "uifiles/demo.xml"
+            ]
+        );
+        let expanded = check(&demo(), &["luclin"]).unwrap();
+        assert_eq!(
+            expanded
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            ["classic.dat", "core.dat", "luclin.dat", "shared.dat"]
+        );
+        assert_eq!(expanded.excluded, ["maps/demo.txt", "uifiles/demo.xml"]);
+    }
+
+    #[test]
+    fn demo_contents_and_both_optional_layers() {
+        let all = check(&demo(), &["maps", "skins", "luclin"]).unwrap();
+        assert_eq!(
+            all,
+            check(&demo(), &["luclin", "skins", "maps", "luclin"]).unwrap()
+        );
+        assert_eq!(all.files.len(), 6);
+        assert!(all.excluded.is_empty());
+        assert!(all.files.iter().any(|f| f.kind == Kind::Map));
+        assert!(all.files.iter().any(|f| f.kind == Kind::Skin));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("payload");
+        let control = crate::Control {
+            cancel: &false.into(),
+            progress: &|_, _| {},
+        };
+        for f in all.files {
+            std::fs::write(&path, &f.path).unwrap();
+            assert_eq!(f.size, f.path.len() as u64);
+            assert_eq!(f.sha256, crate::hash_file(&path, &control).unwrap());
+        }
+    }
+
+    #[test]
+    fn explicit_overrides_and_forks() {
+        let mut doc = demo();
+        for id in ["a", "b"] {
+            doc["components"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":id,"requires":["maps"],"overrides":["maps"]}));
+            doc["profiles"][0]["optional"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(id));
+            let mut file = doc["files"][4].clone();
+            file["component"] = json!(id);
+            file["sha256"] = json!(id.repeat(64));
+            doc["files"].as_array_mut().unwrap().push(file);
+        }
+        let single = check(&doc, &["a"]).unwrap();
+        assert_eq!(single.files.len(), 3);
+        assert_eq!(single.files[2].sha256, "a".repeat(64));
+        assert!(check(&doc, &["a", "b"]).is_err());
+        doc["files"].as_array_mut().unwrap().reverse();
+        assert!(check(&doc, &["b", "a"]).is_err());
+        assert_eq!(single, check(&doc, &["a"]).unwrap());
+        doc["components"][6]["overrides"] = json!([]);
+        assert!(check(&doc, &["a"]).is_err());
+    }
+
+    #[test]
+    fn reject_incompatible_choices() {
+        assert!(resolve(DEMO, "unknown", &[]).is_err());
+        assert!(check(&demo(), &["shared"]).is_err());
+        assert!(check(&demo(), &["unknown"]).is_err());
+        let mut doc = demo();
+        doc["profiles"][0]["server"] = json!("quarm");
+        assert!(check(&doc, &[]).is_err());
+        doc["generation"] = json!("takp");
+        assert!(check(&doc, &[]).is_ok());
+        doc["profiles"][0]["executable"] = json!("../../evil");
+        assert!(check(&doc, &[]).is_err());
+    }
+
+    #[test]
+    fn reject_invalid_metadata_even_in_deselected_layers() {
+        for (pointer, value) in [
+            ("/schema", json!(2)),
+            ("/revision", json!("")),
+            ("/components/0/id", json!("maps")),
+            ("/components/1/requires", json!(["classic"])),
+            ("/components/1/requires", json!(["missing"])),
+            ("/components/2/requires", json!(["luclin"])),
+            ("/files/5/sha256", json!("ff")),
+            ("/files/5/sha256", json!("z".repeat(64))),
+            ("/files/5/component", json!("missing")),
+            ("/files/5/path", json!("../x")),
+            ("/files/5/path", json!("CORE.dat")),
+            ("/files/5/path", json!("MAPS/alt.txt")),
+            ("/files/5/path", json!("maps")),
+            ("/files/5/path", json!("core.dat/a")),
+            ("/files/5/path", json!("maps/demo.txt")),
+        ] {
+            let mut doc = demo();
+            *doc.pointer_mut(pointer).unwrap() = value;
+            assert!(check(&doc, &[]).is_err(), "accepted {pointer}");
+        }
+        let mut doc = demo();
+        doc["unknown"] = json!(1);
+        assert!(check(&doc, &[]).is_err());
     }
 }
