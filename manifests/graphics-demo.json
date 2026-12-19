@@ -1,0 +1,112 @@
+{
+  "schema": 1,
+  "revision": "graphics-demo-1",
+  "generation": "titanium",
+  "profiles": [
+    {
+      "id": "native",
+      "server": "eqemu",
+      "executable": "native",
+      "components": [
+        "base"
+      ],
+      "optional": [
+        "bright",
+        "dark"
+      ]
+    },
+    {
+      "id": "legacy",
+      "server": "eqemu",
+      "executable": "original",
+      "components": [
+        "base"
+      ],
+      "optional": [
+        "legacy-bright",
+        "legacy-dark"
+      ]
+    }
+  ],
+  "components": [
+    {
+      "id": "base"
+    },
+    {
+      "id": "bright",
+      "label": "Bright",
+      "graphics": true
+    },
+    {
+      "id": "dark",
+      "label": "Dark",
+      "graphics": true
+    },
+    {
+      "id": "legacy-bright",
+      "label": "Bright",
+      "graphics": true,
+      "requires": [
+        "base"
+      ],
+      "overrides": [
+        "base"
+      ]
+    },
+    {
+      "id": "legacy-dark",
+      "label": "Dark",
+      "graphics": true,
+      "requires": [
+        "base"
+      ],
+      "overrides": [
+        "base"
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "example.dds",
+      "component": "base",
+      "kind": "required",
+      "size": 11,
+      "sha256": "92ef4104af12d47a9cb26581d237244294969cead3f2afa4c67df7b28a786dab"
+    },
+    {
+      "path": "example.dds",
+      "component": "legacy-bright",
+      "kind": "required",
+      "size": 33,
+      "sha256": "47ad13f280dc733cff1a1b5a1552c82a0c083f7242f8076603970808aba0c907"
+    },
+    {
+      "path": "example.dds",
+      "component": "legacy-dark",
+      "kind": "required",
+      "size": 31,
+      "sha256": "7276d73c1347d1d48b760769cc4aba6f0bc597dee9fcd979e65ea08969751b1f"
+    },
+    {
+      "path": "graphics/packs/bright/example.dds",
+      "component": "bright",
+      "kind": "skin",
+      "size": 33,
+      "sha256": "47ad13f280dc733cff1a1b5a1552c82a0c083f7242f8076603970808aba0c907"
+    },
+    {
+      "path": "graphics/packs/bright/forest.s3d/tree.bmp",
+      "component": "bright",
+      "kind": "skin",
+      "size": 41,
+      "sha256": "b58acc3170e994ee0f52c6fa4ad563a8f0367f86ebc9690d99eb9e371884587a"
+    },
+    {
+      "path": "graphics/packs/dark/example.dds",
+      "component": "dark",
+      "kind": "skin",
+      "size": 31,
+      "sha256": "7276d73c1347d1d48b760769cc4aba6f0bc597dee9fcd979e65ea08969751b1f"
+    }
+  ]
+}
