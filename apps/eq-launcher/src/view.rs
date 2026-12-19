@@ -1,6 +1,6 @@
 use eframe::egui::{self, Color32, RichText, Ui};
-use eq_install::State;
-use std::path::PathBuf;
+use eq_install::{State, repair::Plan};
+use std::path::{Path, PathBuf};
 
 pub const GOLD: Color32 = Color32::from_rgb(240, 201, 130);
 pub const MINT: Color32 = Color32::from_rgb(129, 220, 191);
@@ -55,6 +55,105 @@ fn display_path(path: &str) -> String {
     match path.strip_prefix(r"\\?\UNC\") {
         Some(share) => format!(r"\\{share}"),
         None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    }
+}
+
+pub fn repair_issues(ui: &mut Ui, plan: &Plan) {
+    let missing = plan.additions();
+    let skipped = plan.unresolved();
+    ui.strong("Repair preview");
+    ui.label("No changes yet. Existing files will stay in place.");
+    if missing.is_empty() && skipped.is_empty() {
+        ui.colored_label(MINT, "No repairs needed for this selection.");
+        return;
+    }
+    if !skipped.is_empty() {
+        ui.colored_label(GOLD, format!("Cannot repair ({})", skipped.len()));
+        egui::ScrollArea::vertical()
+            .id_salt("unresolved")
+            .max_height(115.)
+            .show_rows(ui, 22., skipped.len(), |ui, range| {
+                for reason in &skipped[range] {
+                    ui.add(egui::Label::new(reason).truncate())
+                        .on_hover_text(reason);
+                }
+            });
+    }
+    if !missing.is_empty() {
+        ui.colored_label(
+            MINT,
+            format!("Missing files ready to add ({})", missing.len()),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("missing")
+            .max_height(150.)
+            .show_rows(ui, 22., missing.len(), |ui, range| {
+                for file in &missing[range] {
+                    let line = format!("{}    {} bytes", file.path, file.size);
+                    ui.add(egui::Label::new(&line).truncate())
+                        .on_hover_text(line);
+                }
+            });
+        storage(ui, plan.budgets(), plan.space_error());
+    }
+}
+
+pub fn confirm_repair(
+    ctx: &egui::Context,
+    plan: &Plan,
+    target: &Path,
+    donor: &Path,
+) -> Option<bool> {
+    let id = egui::Id::new("repair confirmation");
+    let opening = ctx.memory(|mem| mem.top_modal_layer().is_none());
+    let modal = egui::Modal::new(id).show(ctx, |ui| {
+        ui.set_width(430.);
+        ui.heading("Add the missing files?");
+        ui.label(format!(
+            "Copy {} verified files ({} bytes). Existing files will not be replaced or deleted.",
+            plan.additions().len(),
+            plan.bytes()
+        ));
+        egui::ScrollArea::vertical()
+            .max_height(150.)
+            .show(ui, |ui| {
+                for (label, path) in [("From", donor), ("To", target)] {
+                    ui.strong(label);
+                    ui.label(display_path(&path.display().to_string()));
+                }
+            });
+        if !plan.unresolved().is_empty() {
+            ui.colored_label(
+                GOLD,
+                format!(
+                    "Issues that will remain unresolved: {}",
+                    plan.unresolved().len()
+                ),
+            );
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            let cancel = ui.button("Cancel");
+            if opening {
+                cancel.request_focus();
+            }
+            let add = ui.button("Add verified files");
+            if cancel.clicked() {
+                Some(false)
+            } else if add.clicked() && !add.double_clicked() && !add.triple_clicked() {
+                Some(true)
+            } else {
+                None
+            }
+        })
+        .inner
+    });
+    if modal.should_close() {
+        Some(false)
+    } else if modal.is_top_modal && !modal.any_popup_open {
+        modal.inner
+    } else {
+        None
     }
 }
 

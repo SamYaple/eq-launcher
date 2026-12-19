@@ -28,7 +28,9 @@ whether a real EQ installation is complete. Follow the
    additions, peak space needed on each drive and unresolved items. If there
    is too little space, free space or change the destination and preview again.
    A partial donor is fine.
-4. Choose **Add verified files** to copy the listed missing files. The app
+4. Choose **Review repair…** to check the source, destination, file count,
+   bytes and unresolved issues. **Cancel** or Escape returns to the preview
+   without writing. Only **Add verified files** starts the copy. The app
    checks each staged file and scans the destination again. Repeat the preview
    after interruption. Files already added remain in place.
 

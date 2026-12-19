@@ -175,6 +175,7 @@ struct Launcher {
     donor: Option<PathBuf>,
     job: Option<Job>,
     output: Option<Outcome>,
+    confirming: bool,
     review: Option<review::Review>,
     error: Option<String>,
 }
@@ -190,12 +191,14 @@ impl Launcher {
             donor: None,
             job: None,
             output: None,
+            confirming: false,
             review: None,
             error: None,
         })
     }
 
     fn start(&mut self, request: Request) {
+        self.confirming = false;
         self.output = None;
         self.review = None;
         self.error = None;
@@ -212,6 +215,33 @@ impl Launcher {
                 self.job = Some(Job::start(request, target, selection));
             }
             Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    fn ready_plan(&self) -> Option<&eq_install::repair::Plan> {
+        let Outcome::Preview(plan) = self.output.as_ref()? else {
+            return None;
+        };
+        (self.target.is_some()
+            && self.donor.is_some()
+            && self.job.is_none()
+            && self.error.is_none()
+            && !plan.additions().is_empty()
+            && !plan.budgets().is_empty()
+            && plan.space_error().is_none())
+        .then_some(plan)
+    }
+
+    fn request_confirmation(&mut self) {
+        self.confirming = self.ready_plan().is_some();
+    }
+
+    fn answer_confirmation(&mut self, approved: bool) {
+        if !std::mem::take(&mut self.confirming) || !approved || self.ready_plan().is_none() {
+            return;
+        }
+        if let Some(Outcome::Preview(plan)) = self.output.take() {
+            self.start(Request::Apply(plan));
         }
     }
 
@@ -248,12 +278,14 @@ impl Launcher {
             match self.catalog.controls(ui) {
                 Ok(c) => changed |= c,
                 Err(e) => {
+                    self.confirming = false;
                     self.output = None;
                     self.error = Some(format!("Could not load inventory. {e:#}"));
                     return;
                 }
             }
             if changed {
+                self.confirming = false;
                 self.output = None;
                 self.error = None;
             }
@@ -306,34 +338,9 @@ impl Launcher {
                     }
                 }
                 Some(Outcome::Preview(plan)) => {
-                    ui.strong(format!(
-                        "{} additions   /   {} bytes   /   {} unresolved",
-                        plan.additions().len(),
-                        plan.bytes(),
-                        plan.unresolved().len()
-                    ));
-                    ui.label("Existing files will stay in place. Review the additions before continuing.");
-                    let count = plan.additions().len();
-                    let fits = storage(ui, plan.budgets(), plan.space_error());
-                    egui::ScrollArea::vertical().max_height(180.).show_rows(
-                        ui,
-                        22.,
-                        count + plan.unresolved().len(),
-                        |ui, range| {
-                            for i in range {
-                                let text = if i < count {
-                                    RichText::new(format!("+  {}", plan.additions()[i].path))
-                                        .color(MINT)
-                                } else {
-                                    RichText::new(&plan.unresolved()[i - count]).color(GOLD)
-                                };
-                                ui.add(egui::Label::new(text.clone()).truncate())
-                                    .on_hover_text(text);
-                            }
-                        },
-                    );
-                    if primary(ui, "Add verified files", count > 0 && fits) {
-                        self.start(Request::Apply(plan.clone()));
+                    repair_issues(ui, plan);
+                    if primary(ui, "Review repair…", self.ready_plan().is_some()) {
+                        self.request_confirmation();
                     }
                 }
             }
@@ -356,11 +363,22 @@ impl Launcher {
                 ui.label(RichText::new("Installation health").size(29.).strong());
                 ui.label(RichText::new("Use trusted local manifests only. This build adds missing files and preserves existing ones.").color(MUTED));
                 ui.add_space(6.);
-                ui.add_enabled_ui(self.job.is_none(), |ui| self.settings(ui));
+                ui.add_enabled_ui(self.job.is_none() && !self.confirming, |ui| self.settings(ui));
                 ui.add_space(6.);
-                card(ui, |ui| self.results(ui));
+                ui.add_enabled_ui(!self.confirming, |ui| card(ui, |ui| self.results(ui)));
             });
         });
+        if self.confirming {
+            let answer = match (self.ready_plan(), &self.target, &self.donor) {
+                (Some(plan), Some(target), Some(donor)) => {
+                    confirm_repair(ui.ctx(), plan, target, donor)
+                }
+                _ => Some(false),
+            };
+            if let Some(approved) = answer {
+                self.answer_confirmation(approved);
+            }
+        }
     }
 }
 

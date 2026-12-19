@@ -174,6 +174,64 @@ fn cancellation_keeps_the_preview_but_a_new_scan_invalidates_confirmation() -> R
 }
 
 #[test]
+fn repair_dialog_escapes_safely_and_requires_moving_focus_to_approve() -> Result<()> {
+    use egui::Key::{Enter, Escape, Tab};
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    fs::create_dir(&source)?;
+    fs::create_dir(&target)?;
+    fs::write(source.join("core.dat"), "core.dat")?;
+    let mut app = Launcher::new()?;
+    app.target = Some(target.clone());
+    app.donor = Some(source.clone());
+    app.start(Request::Preview(source));
+    let Outcome::Preview(plan) = finish(&mut app) else {
+        panic!("expected preview")
+    };
+    assert_eq!(plan.unresolved().len(), 1);
+    assert_eq!(plan.additions().len(), 1);
+    let ctx = egui::Context::default();
+    let frame = |app: &mut Launcher, key: Option<egui::Key>| {
+        let mut input = egui::RawInput::default();
+        if let Some(key) = key {
+            for pressed in [true, false] {
+                input.events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        ctx.run_ui(input, |ui| app.draw(ui)).textures_delta.clear();
+    };
+    for key in [Escape, Enter] {
+        app.request_confirmation();
+        frame(&mut app, None);
+        frame(&mut app, None);
+        assert!(app.confirming);
+        frame(&mut app, Some(key));
+        assert!(!app.confirming, "{key:?} should dismiss the dialog");
+        assert!(app.job.is_none());
+        assert_eq!(fs::read_dir(&target)?.count(), 0);
+        frame(&mut app, None);
+    }
+    app.request_confirmation();
+    frame(&mut app, None);
+    frame(&mut app, None);
+    frame(&mut app, Some(Tab));
+    frame(&mut app, None);
+    assert!(app.confirming && app.job.is_none());
+    frame(&mut app, Some(Enter));
+    assert!(matches!(finish(&mut app), Outcome::Scanned(_, 1)));
+    assert_eq!(fs::read(target.join("core.dat"))?, b"core.dat");
+    assert!(!target.join("classic.dat").exists());
+    Ok(())
+}
+
+#[test]
 fn installer_blocks_unaffordable_or_unknown_transfers_before_start() -> Result<()> {
     use eq_install::space::{self, Allocation, Plan};
     let volume = tempfile::tempdir()?;
