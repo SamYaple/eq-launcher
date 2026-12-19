@@ -12,7 +12,7 @@
 use crate::{Entry, manifest::validate_path};
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -279,6 +279,7 @@ pub fn check_additions(root: &Path, files: &[Entry]) -> Result<Vec<VolumeBudget>
     let root = existing_directory(root)
         .context("Cannot check the installation folder. Choose a directory without links.")?;
     let mut parents = BTreeMap::new();
+    let mut missing = BTreeSet::new();
     let mut plan = Plan::default();
     for file in files {
         validate_path(&file.path)?;
@@ -291,7 +292,21 @@ pub fn check_additions(root: &Path, files: &[Entry]) -> Result<Vec<VolumeBudget>
                 let child = existing.join(part);
                 match fs::symlink_metadata(&child) {
                     Ok(meta) => check_directory(&meta)?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // Charge one allocation unit per new directory on the
+                        // closest existing parent's volume, once per plan.
+                        for dir in root.join(relative).ancestors() {
+                            if dir == existing || !missing.insert(dir.to_owned()) {
+                                break;
+                            }
+                            plan.additions.push(Allocation {
+                                directory: existing.clone(),
+                                bytes: 0,
+                                present: 0,
+                            });
+                        }
+                        break;
+                    }
                     Err(e) => return Err(e).context("cannot check destination volume"),
                 }
                 existing = child;

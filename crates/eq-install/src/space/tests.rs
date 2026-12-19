@@ -201,7 +201,10 @@ fn local_preflight_does_not_create_or_modify_files() {
     )
     .unwrap();
     assert_eq!(budgets.len(), 1);
-    assert!(budgets[0].required >= MARGIN + 3 * BLOCK);
+    let unit = probe(&root).unwrap().unit.max(BLOCK);
+    assert_eq!(budgets[0].required, MARGIN + 5 * unit);
+    let shared = check_additions(&root, &[entry("a/b/c"), entry("a/d/e"), entry("a/b/f")]).unwrap();
+    assert_eq!(shared[0].required, MARGIN + 6 * unit);
     assert!(!root.join("nested/new").exists());
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
 }
