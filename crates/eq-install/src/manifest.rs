@@ -34,6 +34,8 @@ struct Component {
     id: String,
     label: Option<String>,
     #[serde(default)]
+    graphics: bool,
+    #[serde(default)]
     requires: Vec<String>,
     #[serde(default)]
     overrides: Vec<String>,
@@ -49,6 +51,7 @@ pub struct Choice {
     pub id: String,
     pub label: String,
     pub kind: Kind,
+    pub graphics: bool,
 }
 
 /// A mixed component stays in the general content list. Installing a skin
@@ -70,6 +73,7 @@ pub fn choices(json: &[u8], profile: &str) -> Result<Vec<Choice>> {
         .map(|id| Choice {
             id: id.clone(),
             label: index[id].name().to_owned(),
+            graphics: index[id].graphics,
             kind: kinds.get(id).copied().unwrap_or(&Kind::Required).clone(),
         })
         .collect())
@@ -132,6 +136,23 @@ pub fn resolve(json: &[u8], profile: &str, extras: &[String]) -> Result<Selectio
             excluded.push(path.clone());
             continue;
         }
+        for file in &owners {
+            let component = index[file.component.as_str()];
+            let named = path.to_ascii_lowercase().starts_with("graphics/packs/");
+            if named || component.graphics {
+                ensure!(component.graphics, "Unmarked graphics pack file {path}");
+                validate_texture(file, component, preset)?;
+                if preset.executable == "original" {
+                    ensure!(
+                        owners.iter().any(|base| {
+                            component.overrides.contains(&base.component)
+                                && !index[base.component.as_str()].graphics
+                        }),
+                        "Graphics replacement has no original asset at {path}"
+                    );
+                }
+            }
+        }
         // Only an explicit override can displace a selected owner. A fork
         // produces competing winners, so never pick whichever was listed last.
         owners.sort_by_key(|owner| &owner.component);
@@ -144,7 +165,9 @@ pub fn resolve(json: &[u8], profile: &str, extras: &[String]) -> Result<Selectio
         };
         // A dependency can supply a default layer. Two packs explicitly
         // requested by the user must agree even when one overrides the other.
-        if owners[0].kind != Kind::Required {
+        if owners[0].kind != Kind::Required
+            || owners.iter().any(|f| index[f.component.as_str()].graphics)
+        {
             let mut explicit = owners
                 .iter()
                 .filter(|entry| extras.contains(&entry.component));
@@ -199,6 +222,37 @@ pub fn resolve(json: &[u8], profile: &str, extras: &[String]) -> Result<Selectio
         crate::packs::inventory(&selection)?;
     }
     Ok(selection)
+}
+
+fn validate_texture(file: &Entry, component: &Component, profile: &Profile) -> Result<()> {
+    crate::packs::validate_pack_id(&component.id)?;
+    let relative = if profile.executable == "native" {
+        ensure!(
+            file.kind == Kind::Skin,
+            "Native graphics pack entries must be skin assets"
+        );
+        file.path
+            .strip_prefix(&format!("graphics/packs/{}/", component.id))
+            .context("Native graphics assets must stay under their own pack ID")?
+    } else {
+        ensure!(
+            file.kind == Kind::Required && !component.overrides.is_empty(),
+            "Original-client graphics replacements must declare the original component"
+        );
+        file.path.as_str()
+    };
+    let lower = relative.to_ascii_lowercase();
+    ensure!(
+        !lower.starts_with("graphics/")
+            && !lower.starts_with("maps/")
+            && !lower.starts_with("uifiles/"),
+        "Graphics packs cannot replace maps, UI skins or other packs"
+    );
+    ensure!(
+        matches!(lower.rsplit_once('.'), Some((_, "bmp" | "dds" | "png"))),
+        "Expected a texture, got {relative}"
+    );
+    Ok(())
 }
 
 fn valid_id(id: &str) -> bool {
@@ -494,6 +548,45 @@ mod tests {
         doc["profiles"][0]["executable"] = json!("original");
         assert!(check(&doc, &["maps"]).is_err());
         assert!(check(&doc, &[]).is_ok());
+    }
+
+    #[test]
+    fn graphics_layers_are_confined_to_texture_paths() {
+        let mut doc = demo();
+        let id = "skin-amber";
+        let e = doc["files"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["component"] == id)
+            .unwrap();
+        e["path"] = json!("graphics/packs/skin-amber/example.s3d/stone.bmp");
+        assert!(check(&doc, &[id]).is_err());
+        let c = doc["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["id"] == id)
+            .unwrap();
+        c["graphics"] = json!(true);
+        assert!(check(&doc, &[id]).is_ok());
+        for path in [
+            "graphics/packs/skin-amber/zone.s3d",
+            "graphics/packs/skin-amber/map.wld",
+            "graphics/packs/skin-amber/uifiles/default/skin.dds",
+            "graphics/packs/skin-amber/eqgame.exe",
+            "graphics/packs/other-pack/stone.bmp",
+            "stone.bmp",
+        ] {
+            let e = doc["files"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|f| f["component"] == id)
+                .unwrap();
+            e["path"] = json!(path);
+            assert!(check(&doc, &[id]).is_err(), "{path} should be refused");
+        }
     }
 
     #[test]

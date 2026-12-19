@@ -36,8 +36,8 @@ pub fn storage(
             Stage::Install => "installation",
         };
         let path = volume.directory.display().to_string();
-        let label = path.strip_prefix(r"\\?\").unwrap_or(&path);
-        ui.add(egui::Label::new(RichText::new(label).color(MUTED)).truncate())
+        let label = display_path(&path);
+        ui.add(egui::Label::new(RichText::new(&label).color(MUTED)).truncate())
             .on_hover_text(label);
         ui.colored_label(
             MINT,
@@ -49,6 +49,19 @@ pub fn storage(
         );
     }
     !volumes.is_empty()
+}
+
+fn display_path(path: &str) -> String {
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    }
+}
+
+#[test]
+fn unc_volume_keeps_its_network_prefix() {
+    assert_eq!(display_path(r"\\?\UNC\host\share\EQ"), r"\\host\share\EQ");
+    assert_eq!(display_path(r"\\?\C:\EQ"), r"C:\EQ");
 }
 
 pub fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {

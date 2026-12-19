@@ -118,14 +118,21 @@ impl Catalog {
         })
         .inner?;
         for (kind, label) in [
-            (Kind::Required, "Content"),
-            (Kind::Map, "Map packs"),
-            (Kind::Skin, "UI skins"),
+            (Some(Kind::Required), "Content"),
+            (Some(Kind::Map), "Map packs"),
+            (Some(Kind::Skin), "UI skins"),
+            (None, "Graphics packs"),
         ] {
             let mut options = self
                 .options
                 .iter()
-                .filter(|item| item.kind == kind)
+                .filter(|item| {
+                    if item.graphics {
+                        kind.is_none()
+                    } else {
+                        kind.as_ref() == Some(&item.kind)
+                    }
+                })
                 .peekable();
             if options.peek().is_none() {
                 continue;

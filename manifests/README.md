@@ -84,6 +84,27 @@ would draw Landmarks first, then Atlas. Without a selection, read conventional
 none of those packs provides the zone. Keep the supplied map files read-only.
 Store user edits and visibility preferences separately.
 
+## Graphics packs
+
+Open `graphics-demo.json` to test texture packs separately from UI skins.
+Mark a component with `"graphics": true` to display it under **Graphics
+packs**. The examples are synthetic byte strings for verification only.
+
+For a native profile, use kind `skin` and put each BMP, DDS or PNG under
+`graphics/packs/<component-id>/`. Preserve the original relative path,
+including the archive name when addressing a texture inside an archive.
+For example, `graphics/packs/bright/forest.s3d/tree.bmp` refers to a texture
+in one particular archive. A pack cannot replace a whole archive, geometry
+or a UI skin through this mechanism. The planned native client will resolve
+ordered pack selections at texture load time. Runtime activation is pending.
+
+For an original-client profile, use kind `required` at the existing asset
+path and explicitly require and override its base component. The selected
+overlay determines what a scan expects. The launcher refuses conflicting
+replacement bytes and preserves any existing files. Applying in-place
+replacements and restoring the prior versions require a future backup and
+recovery workflow. Allowing a difference never approves an overwrite.
+
 ## Schema 1
 
 Each document covers one installation generation. The revision is an inventory
