@@ -197,7 +197,10 @@ mod tests {
             findings: vec![
                 Finding {
                     path: "zone".into(),
-                    actual: None,
+                    actual: Some(eq_install::Fingerprint {
+                        size: 3,
+                        sha256: "b".repeat(64),
+                    }),
                     state: State::HashMismatch,
                 },
                 Finding {
@@ -221,10 +224,24 @@ mod tests {
         assert_eq!(data["revision"], "r2");
         assert_eq!(data["files"][0]["state"], "hash_mismatch");
         assert_eq!(data["files"][0]["component"], "classic");
+        assert_eq!(
+            data["files"][0]["actual"],
+            json!({"size": 3, "sha256": "b".repeat(64)})
+        );
+        assert_eq!(
+            data["files"][0]["expected"],
+            json!({"size": 3, "sha256": "a".repeat(64)})
+        );
+        assert!(!human.contains(&"b".repeat(64)));
         assert_eq!(data["coverage"]["unexpected"], 1);
         assert_eq!(data["coverage"]["excluded"], 1);
         report.findings[0].state = State::Verified;
-        assert!(!render(&selection, &report, true).1);
+        report.findings[0].actual = None;
+        let (verified, issue) = render(&selection, &report, true);
+        assert!(!issue);
+        let verified: serde_json::Value = serde_json::from_str(&verified).unwrap();
+        assert!(verified["files"][0].get("actual").is_none());
+        assert!(verified["files"][0].get("expected").is_none());
         report.findings[2].state = State::Unreadable;
         let (machine, issue) = render(&selection, &report, true);
         assert!(issue && !machine.contains("private"));

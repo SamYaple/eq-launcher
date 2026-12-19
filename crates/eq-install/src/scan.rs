@@ -294,10 +294,64 @@ mod tests {
                 ("zone", State::Verified),
             ]
         );
+        let fingerprints: Vec<_> = report
+            .findings
+            .iter()
+            .filter_map(|f| {
+                f.actual
+                    .as_ref()
+                    .map(|fp| (f.path.as_str(), fp.size, fp.sha256.as_str()))
+            })
+            .collect();
+        assert_eq!(
+            fingerprints,
+            [
+                (
+                    "bad",
+                    4,
+                    "53e0eff3204626f3e256ca636572d7ccdf8eb5a190c9defa3fa567bc63866b76"
+                ),
+                (
+                    "maps/new",
+                    3,
+                    "cb8379ac2098aa165029e3938a51da0bcecfc008fd6795f401178647f96c5b34"
+                ),
+                (
+                    "skin",
+                    1,
+                    "0bfe935e70c321c7ca3afc75ce0d0ca2f98b5422e008bb31c00c6d7f1f1c0ad6"
+                ),
+                (
+                    "wrong",
+                    3,
+                    "268a6cb0fda1c6f872af9fada6e289f31abeb8a9c2e18104ef29a65f0898448d"
+                ),
+            ]
+        );
         for (path, data) in files {
             assert_eq!(fs::read_to_string(root.join(path)).unwrap(), data);
         }
         assert!(!root.join("missing").exists());
+    }
+
+    #[test]
+    fn size_mismatch_fingerprints_include_bytes_past_the_first_chunk() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut data = vec![0; 128 * 1024 + 1];
+        let mut observed = |last| {
+            *data.last_mut().unwrap() = last;
+            fs::write(root.join("zone"), &data).unwrap();
+            let report = scan(&root, &["zone"]).unwrap();
+            let finding = &report.findings[0];
+            assert_eq!(finding.state, State::SizeMismatch);
+            finding.actual.clone().unwrap()
+        };
+        let first = observed(1);
+        let second = observed(2);
+        assert_eq!(first.size, 128 * 1024 + 1);
+        assert_eq!(first.size, second.size);
+        assert_ne!(first.sha256, second.sha256);
     }
 
     #[test]
@@ -371,6 +425,19 @@ mod tests {
                 state: State::Unreadable
             }]
         );
+        let mut mismatched = fixture(&["zone"]);
+        mismatched.files[0].size = 4;
+        let report = inspect(
+            &root,
+            &mismatched,
+            &Control {
+                cancel: &AtomicBool::new(false),
+                progress: &|_, _| {},
+            },
+        )
+        .unwrap();
+        assert_eq!(report.findings[0].state, State::Unreadable);
+        assert!(report.findings[0].actual.is_none());
         drop(lock);
         assert_eq!(
             scan(&root, &["zone"]).unwrap().findings,
