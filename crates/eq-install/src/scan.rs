@@ -1,8 +1,421 @@
-//! Read-only inspection.
-use crate::{Control, Report, Selection};
-use anyhow::Result;
-use std::path::Path;
+//! Read-only inspection. Match directory entries against the selection without
+//! constructing filesystem paths from manifest strings.
+use crate::{Control, Entry, Finding, Kind, Report, Selection, State, hash_file};
+use anyhow::{Result, ensure};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, Metadata},
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
 
-pub fn inspect(_root: &Path, _selected: &Selection, _control: &Control<'_>) -> Result<Report> {
-    anyhow::bail!("inspection is unavailable")
+fn check(control: &Control<'_>) -> Result<()> {
+    ensure!(!control.cancel.load(Ordering::Relaxed), "cancelled");
+    Ok(())
+}
+
+fn linked(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+// Check parents first so an intermediate symlink does not redirect inspection.
+// As with hash_file, callers should scan a quiescent tree.
+fn metadata(path: &Path) -> Option<Metadata> {
+    let mut current = PathBuf::new();
+    let mut last = None;
+    for part in path.components() {
+        current.push(part);
+        #[cfg(windows)]
+        if matches!(part, std::path::Component::Prefix(_)) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&current).ok()?;
+        if linked(&meta) {
+            return None;
+        }
+        last = Some(meta);
+    }
+    last
+}
+
+fn key(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_ascii_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
+
+fn checked_key(path: &str) -> Result<String> {
+    ensure!(
+        !path.contains(['\\', ':', '\0']) && path.split('/').all(|p| !matches!(p, "" | "." | "..")),
+        "invalid selection path"
+    );
+    Ok(key(path))
+}
+
+fn classify(path: &Path, entry: &Entry, meta: &Metadata, control: &Control<'_>) -> Result<State> {
+    let mismatch = if meta.len() != entry.size {
+        State::SizeMismatch
+    } else {
+        let result = hash_file(path, control);
+        check(control)?;
+        let Ok(hash) = result else {
+            return Ok(State::Unreadable);
+        };
+        if hash.eq_ignore_ascii_case(&entry.sha256) {
+            return Ok(State::Verified);
+        }
+        State::HashMismatch
+    };
+    Ok(match entry.kind {
+        Kind::Required => mismatch,
+        Kind::Map | Kind::Skin => State::Customized,
+    })
+}
+
+/// Inspect an existing directory without following links or opening unselected files.
+/// Only paths present on disk appear as excluded or unexpected. A selected file
+/// below an inaccessible directory is unreadable, never a repairable absence.
+pub fn inspect(root: &Path, selected: &Selection, control: &Control<'_>) -> Result<Report> {
+    check(control)?;
+    ensure!(
+        !selected.revision.trim().is_empty()
+            && !selected.generation.trim().is_empty()
+            && !selected.files.is_empty(),
+        "empty selection or unknown revision"
+    );
+    let root = std::path::absolute(root)?;
+    ensure!(
+        metadata(&root).is_some_and(|m| m.is_dir()),
+        "inaccessible or linked installation directory"
+    );
+
+    let mut pending = BTreeMap::new();
+    for entry in &selected.files {
+        ensure!(
+            pending.insert(checked_key(&entry.path)?, entry).is_none(),
+            "duplicate selection path"
+        );
+    }
+    let mut excluded = BTreeSet::new();
+    for path in &selected.excluded {
+        let name = checked_key(path)?;
+        ensure!(!pending.contains_key(&name), "ambiguous selection");
+        excluded.insert(name);
+    }
+
+    let total = pending.len();
+    (control.progress)(0, total);
+    let mut findings = Vec::new();
+    let mut blocked = BTreeSet::new();
+    let mut dirs = vec![(root, String::new())];
+    while let Some((dir, prefix)) = dirs.pop() {
+        check(control)?;
+        let children = metadata(&dir)
+            .filter(|m| m.is_dir())
+            .and_then(|_| fs::read_dir(&dir).ok());
+        let Some(children) = children else {
+            ensure!(!prefix.is_empty(), "cannot list installation directory");
+            blocked.insert(key(&prefix));
+            findings.push(Finding {
+                path: prefix,
+                state: State::Unreadable,
+            });
+            continue;
+        };
+        for child in children {
+            check(control)?;
+            let child = child.map_err(|_| anyhow::anyhow!("incomplete directory listing"))?;
+            let filename = child.file_name();
+            let mut path = if prefix.is_empty() {
+                filename.to_string_lossy().into_owned()
+            } else {
+                format!("{prefix}/{}", filename.to_string_lossy())
+            };
+            let name = key(&path);
+            let disk_path = child.path();
+            let meta = metadata(&disk_path);
+            let expected = pending.remove(&name);
+            let state = match meta {
+                Some(m) if m.is_dir() && expected.is_none() && filename.to_str().is_some() => {
+                    dirs.push((disk_path, path));
+                    continue;
+                }
+                Some(m) if m.is_file() && filename.to_str().is_some() => {
+                    blocked.insert(name.clone());
+                    if let Some(entry) = expected {
+                        classify(&disk_path, entry, &m, control)?
+                    } else if excluded.contains(&name) {
+                        State::Excluded
+                    } else {
+                        State::Unexpected
+                    }
+                }
+                _ => {
+                    blocked.insert(name);
+                    State::Unreadable
+                }
+            };
+            if let Some(entry) = expected {
+                path.clone_from(&entry.path);
+                (control.progress)(total - pending.len(), total);
+            }
+            findings.push(Finding { path, state });
+        }
+    }
+
+    for (i, (name, entry)) in pending.iter().enumerate() {
+        check(control)?;
+        let inaccessible = name
+            .match_indices('/')
+            .any(|(end, _)| blocked.contains(&name[..end]));
+        findings.push(Finding {
+            path: entry.path.clone(),
+            state: if inaccessible {
+                State::Unreadable
+            } else {
+                State::Missing
+            },
+        });
+        (control.progress)(total - pending.len() + i + 1, total);
+    }
+    check(control)?;
+    findings.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Report {
+        revision: selected.revision.clone(),
+        findings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::tempdir;
+
+    fn fixture(paths: &[&str]) -> Selection {
+        Selection {
+            revision: "r1".into(),
+            generation: "synthetic".into(),
+            files: paths
+                .iter()
+                .map(|path| Entry {
+                    path: path.to_string(),
+                    size: 3,
+                    sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                        .into(),
+                    component: "classic".into(),
+                    kind: Kind::Required,
+                })
+                .collect(),
+            excluded: vec!["other".into(), "absent".into()],
+        }
+    }
+
+    fn scan(root: &Path, paths: &[&str]) -> Result<Report> {
+        inspect(
+            root,
+            &fixture(paths),
+            &Control {
+                cancel: &AtomicBool::new(false),
+                progress: &|_, _| {},
+            },
+        )
+    }
+
+    #[test]
+    fn distinguishes_same_length_corruption_customizations_and_coverage() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("maps")).unwrap();
+        let files = [
+            ("zone", "abc"),
+            ("bad", "abc!"),
+            ("wrong", "bac"),
+            ("maps/new", "def"),
+            ("skin", "u"),
+            ("other", ""),
+            ("mine.ini", "xyz"),
+        ];
+        for (path, data) in files {
+            fs::write(root.join(path), data).unwrap();
+        }
+        let mut selected = fixture(&["zone", "bad", "wrong", "maps/new", "skin", "missing"]);
+        selected.files[3].kind = Kind::Map;
+        selected.files[4].kind = Kind::Skin;
+        let events = std::cell::RefCell::new(Vec::new());
+        let report = inspect(
+            &root,
+            &selected,
+            &Control {
+                cancel: &AtomicBool::new(false),
+                progress: &|n, total| events.borrow_mut().push((n, total)),
+            },
+        )
+        .unwrap();
+        assert_eq!(report.revision, "r1");
+        assert_eq!(
+            events.into_inner(),
+            (0..=6).map(|i| (i, 6)).collect::<Vec<_>>()
+        );
+        let actual: Vec<_> = report
+            .findings
+            .iter()
+            .map(|f| (f.path.as_str(), f.state))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("bad", State::SizeMismatch),
+                ("maps/new", State::Customized),
+                ("mine.ini", State::Unexpected),
+                ("missing", State::Missing),
+                ("other", State::Excluded),
+                ("skin", State::Customized),
+                ("wrong", State::HashMismatch),
+                ("zone", State::Verified),
+            ]
+        );
+        for (path, data) in files {
+            assert_eq!(fs::read_to_string(root.join(path)).unwrap(), data);
+        }
+        assert!(!root.join("missing").exists());
+    }
+
+    #[test]
+    fn rejects_bad_selections_and_invalid_roots() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for path in ["../x", "d/../x", "/x", "C:/x", "d\\x", "x:stream", ""] {
+            assert!(scan(&root, &[path]).is_err());
+        }
+        assert!(scan(&root, &[]).is_err());
+        assert!(scan(&root, &["dup", "dup"]).is_err());
+        assert!(scan(&root, &["other"]).is_err());
+        assert!(scan(&root.join("absent"), &["x"]).is_err());
+        assert!(!root.join("absent").exists());
+    }
+
+    #[test]
+    fn blocked_paths_are_not_missing() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("file"), "xy").unwrap();
+        let report = scan(&root, &["dir", "file/child"]).unwrap();
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .filter(|f| f.state == State::Unreadable)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn cancellation_does_not_produce_a_partial_report() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = inspect(
+            &root,
+            &fixture(&["missing"]),
+            &Control {
+                cancel: &cancel,
+                progress: &|i, _| {
+                    if i == 1 {
+                        cancel.store(true, Ordering::Relaxed)
+                    }
+                },
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "cancelled");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_file_is_unreadable_and_case_is_preserved_from_the_manifest() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join("Zone"), "abc").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(root.join("Zone"))
+            .unwrap();
+        assert_eq!(
+            scan(&root, &["zone"]).unwrap().findings,
+            [Finding {
+                path: "zone".into(),
+                state: State::Unreadable
+            }]
+        );
+        drop(lock);
+        assert_eq!(
+            scan(&root, &["zone"]).unwrap().findings,
+            [Finding {
+                path: "zone".into(),
+                state: State::Verified
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_linked_files() {
+        let tmp = tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("install");
+        fs::create_dir(&root).unwrap();
+        fs::write(base.join("outside"), "abc").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), root.join("file")).unwrap();
+        assert_eq!(
+            scan(&root, &["file"]).unwrap().findings,
+            [Finding {
+                path: "file".into(),
+                state: State::Unreadable
+            }]
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn skips_linked_directories_and_rejects_linked_roots() {
+        let tmp = tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("install");
+        let outside = base.join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("sub/test"), "abc").unwrap();
+        let link = root.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        {
+            // Junctions require no developer-mode symlink privilege.
+            let status = std::process::Command::new("cmd.exe")
+                .current_dir(&base)
+                .args(["/d", "/c", "mklink", "/J", r"install\link", "outside"])
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success());
+        }
+        let report = scan(&root, &["link/sub/test"]).unwrap();
+        assert_eq!(report.findings.len(), 2);
+        assert!(report.findings.iter().all(|f| f.state == State::Unreadable));
+        assert!(scan(&link, &["sub/test"]).is_err());
+        assert!(scan(&link.join("sub"), &["test"]).is_err());
+    }
 }
