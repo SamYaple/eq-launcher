@@ -307,6 +307,7 @@ impl Launcher {
                     ));
                     ui.label("Existing files will stay in place. Review the additions before continuing.");
                     let count = plan.additions().len();
+                    let fits = storage(ui, plan.budgets(), plan.space_error());
                     egui::ScrollArea::vertical().max_height(180.).show_rows(
                         ui,
                         22.,
@@ -324,7 +325,7 @@ impl Launcher {
                             }
                         },
                     );
-                    if primary(ui, "Add verified files", count > 0) {
+                    if primary(ui, "Add verified files", count > 0 && fits) {
                         self.start(Request::Apply(plan.clone()));
                     }
                 }

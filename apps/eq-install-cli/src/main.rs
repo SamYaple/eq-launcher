@@ -1,12 +1,42 @@
 use anyhow::{Result, anyhow};
 use clap::Parser;
-use eq_install::{Control, Report, Selection, State, manifest, scan};
+use eq_install::{Control, Report, Selection, State, manifest, scan, space};
 use serde_json::json;
 use std::{collections::BTreeMap, fs, path::PathBuf, process::ExitCode, sync::atomic::AtomicBool};
 
 /// Inspect a local installation without changing any files.
 #[derive(Parser)]
 enum Command {
+    /// Check a proposed media install on existing cache and target volumes. No downloads.
+    Space {
+        #[arg(long)]
+        cache: PathBuf,
+        #[arg(long)]
+        target: PathBuf,
+        /// Total size of the incoming ZIP.
+        #[arg(long)]
+        zip_bytes: u64,
+        /// Reusable part of that ZIP already allocated in the cache.
+        #[arg(long, default_value_t = 0)]
+        present_bytes: u64,
+        /// Repeat for each image to be extracted.
+        #[arg(long, required = true)]
+        iso_bytes: Vec<u64>,
+        /// Repeat for the installer archives to stage in the cache.
+        #[arg(long, required = true)]
+        cabinet_bytes: Vec<u64>,
+        /// Repeat for the files to add to the installation.
+        #[arg(long, required = true)]
+        output_bytes: Vec<u64>,
+        #[arg(long)]
+        backup_bytes: Vec<u64>,
+        /// Additional temporary files on the cache volume.
+        #[arg(long)]
+        scratch_bytes: Vec<u64>,
+        /// Model removing a launcher-owned ZIP after verifying all images.
+        #[arg(long)]
+        remove_zip_after_verification: bool,
+    },
     /// Exit 0 for verified or customized files, 1 for issues, 2 for a failed scan.
     Scan {
         /// Versioned JSON file describing the expected contents.
@@ -113,7 +143,10 @@ fn run(command: Command) -> Result<(String, bool)> {
         extra,
         target,
         json,
-    } = command;
+    } = command
+    else {
+        return space_report(command);
+    };
     let data = fs::read(manifest).map_err(|_| anyhow!("cannot read manifest"))?;
     let selected = manifest::resolve(&data, &profile, &extra)
         .map_err(|_| anyhow!("invalid manifest, profile or component selection"))?;
@@ -127,6 +160,59 @@ fn run(command: Command) -> Result<(String, bool)> {
     )
     .map_err(|_| anyhow!("scan failed, check directory access and links"))?;
     Ok(render(&selected, &report, json))
+}
+
+fn space_report(command: Command) -> Result<(String, bool)> {
+    let Command::Space {
+        cache,
+        target,
+        zip_bytes,
+        present_bytes,
+        iso_bytes,
+        cabinet_bytes,
+        output_bytes,
+        backup_bytes,
+        scratch_bytes,
+        remove_zip_after_verification,
+    } = command
+    else {
+        unreachable!()
+    };
+    let allocations = |dir: &std::path::Path, sizes: Vec<u64>| {
+        sizes
+            .into_iter()
+            .map(|bytes| space::Allocation {
+                directory: dir.into(),
+                bytes,
+                present: 0,
+            })
+            .collect()
+    };
+    let plan = space::Plan {
+        zip: vec![space::Allocation {
+            directory: cache.clone(),
+            bytes: zip_bytes,
+            present: present_bytes,
+        }],
+        isos: allocations(&cache, iso_bytes),
+        cabinets: allocations(&cache, cabinet_bytes),
+        additions: allocations(&target, output_bytes),
+        backups: allocations(&target, backup_bytes),
+        scratch: allocations(&cache, scratch_bytes),
+        remove_zip_after_verification,
+    };
+    let budgets = space::check(&plan)?;
+    let mut lines = vec!["Peak additional space per volume (bytes)".to_owned()];
+    for volume in budgets {
+        lines.push(format!(
+            "{}  {:?}  required {}  available {}",
+            volume.directory.display(),
+            volume.stage,
+            volume.required,
+            volume.available
+        ));
+    }
+    Ok((lines.join("\n"), false))
 }
 
 fn main() -> ExitCode {
@@ -169,13 +255,40 @@ mod tests {
         .unwrap();
         let Command::Scan {
             ref extra, json, ..
-        } = command;
+        } = command
+        else {
+            panic!("expected scan")
+        };
         assert_eq!(extra, &["first", "second"]);
         assert!(json);
         assert_eq!(
             run(command).unwrap_err().to_string(),
             "cannot read manifest"
         );
+    }
+
+    #[test]
+    fn preflight_is_read_only_and_refuses_impossible_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |size| {
+            run(Command::Space {
+                cache: dir.path().into(),
+                target: dir.path().into(),
+                zip_bytes: 100,
+                present_bytes: 10,
+                iso_bytes: vec![100, 200],
+                cabinet_bytes: vec![50],
+                output_bytes: vec![size],
+                backup_bytes: vec![100],
+                scratch_bytes: vec![22],
+                remove_zip_after_verification: true,
+            })
+        };
+        let (report, attention) = check(500).unwrap();
+        assert!(!attention);
+        assert_eq!(report.lines().count(), 2);
+        assert!(check(u64::MAX).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

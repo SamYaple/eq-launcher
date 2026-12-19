@@ -25,7 +25,9 @@ whether a real EQ installation is complete. Follow the
    compatible map packs and UI skins. Skin selection controls installation
    only. Conflicting files must be resolved by deselecting a pack.
 3. Pick a separate source folder and choose **Preview repair**. Inspect the
-   additions, space estimate and unresolved items. A partial donor is fine.
+   additions, peak space needed on each drive and unresolved items. If there
+   is too little space, free space or change the destination and preview again.
+   A partial donor is fine.
 4. Choose **Add verified files** to copy the listed missing files. The app
    checks each staged file and scans the destination again. Repeat the preview
    after interruption. Files already added remain in place.
@@ -35,7 +37,7 @@ access requirements or automatic updates. It cannot replace damaged files,
 install programs, authenticate a publisher, launch games or read ISO images
 yet. Existing maps, skins and settings are preserved. Close the game before
 making changes. Use stable, trusted directories without links or concurrent
-writers. Ensure there is enough free space. A crash can leave a temporary
+writers. Space checks cannot reserve a drive against other programs. A crash can leave a temporary
 `.eq-launcher-*.part` file in the installation.
 
 ## Reviewing local overrides
@@ -62,6 +64,22 @@ Repeat `--extra` to combine optional components. Omit `--json` for a text
 report. Exit code 0 means all selected files verified or were recognized as
 customized. Code 1 indicates files needing attention, and 2 indicates an input
 or scan error. Unlisted files are counted without exposing their names.
+
+## Space checks
+
+The desktop preview disables installation if it cannot confirm enough free
+space. It checks again before applying a repair and before staging each file.
+The estimate includes allocation rounding and 64 MiB of headroom per volume.
+
+The shared planner also supports download and extraction stages for future
+media providers. Use `eq-install-cli space --help` to model a proposed set
+of allocations without writing files. Count each file separately. Use an
+existing folder on each relevant volume. A ZIP and all extracted images must
+fit at the same time. Only model ZIP removal when the launcher owns the ZIP
+and will remove it after verifying the images, before staging cabinets.
+Recheck current free space and remaining work after cleanup, on resume and
+before each new stage. Include backups and temporary copies that coexist
+with installed files. Never treat an unknown size as zero.
 
 ## Development
 

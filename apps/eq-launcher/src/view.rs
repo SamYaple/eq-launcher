@@ -8,6 +8,49 @@ pub const MUTED: Color32 = Color32::from_rgb(168, 185, 203);
 pub const PANEL: Color32 = Color32::from_rgb(26, 36, 49);
 pub const INK: Color32 = Color32::from_rgb(15, 23, 34);
 
+fn capacity(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.2} GiB", bytes as f64 / (1_u64 << 30) as f64)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1_u64 << 20) as f64)
+    }
+}
+
+/// Show the peak across all phases before enabling the install action.
+pub fn storage(
+    ui: &mut Ui,
+    volumes: &[eq_install::space::VolumeBudget],
+    error: Option<&str>,
+) -> bool {
+    use eq_install::space::Stage;
+    if let Some(message) = error {
+        ui.colored_label(GOLD, message);
+        ui.label("Free up space or choose another folder, then preview again.");
+        return false;
+    }
+    for volume in volumes {
+        let stage = match volume.stage {
+            Stage::Download => "download",
+            Stage::ExtractIsos => "disc extraction",
+            Stage::StageCabinets => "installer archives",
+            Stage::Install => "installation",
+        };
+        let path = volume.directory.display().to_string();
+        let label = path.strip_prefix(r"\\?\").unwrap_or(&path);
+        ui.add(egui::Label::new(RichText::new(label).color(MUTED)).truncate())
+            .on_hover_text(label);
+        ui.colored_label(
+            MINT,
+            format!(
+                "{} needed at peak during {stage}   /   {} available",
+                capacity(volume.required),
+                capacity(volume.available)
+            ),
+        );
+    }
+    !volumes.is_empty()
+}
+
 pub fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(PANEL)

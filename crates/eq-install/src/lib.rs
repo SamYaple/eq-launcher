@@ -10,6 +10,7 @@ pub mod manifest;
 pub mod packs;
 pub mod repair;
 pub mod scan;
+pub mod space;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

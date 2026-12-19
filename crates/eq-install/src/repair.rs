@@ -141,9 +141,21 @@ pub struct Plan {
     additions: Vec<Entry>,
     bytes: u64,
     unresolved: Vec<String>,
+    space_error: Option<String>,
+    budgets: Vec<crate::space::VolumeBudget>,
 }
 
 impl Plan {
+    /// Per-volume peak space, measured during preview.
+    pub fn budgets(&self) -> &[crate::space::VolumeBudget] {
+        &self.budgets
+    }
+
+    /// A failed preflight keeps the preview readable but prevents approval.
+    pub fn space_error(&self) -> Option<&str> {
+        self.space_error.as_deref()
+    }
+
     /// Missing files with a verified donor.
     pub fn additions(&self) -> &[Entry] {
         &self.additions
@@ -284,6 +296,8 @@ pub fn preview_with_exceptions(
         additions: vec![],
         bytes: 0,
         unresolved: vec![],
+        space_error: None,
+        budgets: Vec::new(),
     };
     let mut paths = HashSet::new();
     for (i, entry) in selected.files.iter().enumerate() {
@@ -310,6 +324,10 @@ pub fn preview_with_exceptions(
         (control.progress)(i + 1, selected.files.len());
     }
     check_cancel(control)?;
+    match crate::space::check_additions(&plan.target.path, &plan.additions) {
+        Ok(budgets) => plan.budgets = budgets,
+        Err(error) => plan.space_error = Some(format!("{error:#}")),
+    }
     Ok(plan)
 }
 
@@ -337,6 +355,8 @@ fn install(plan: &Plan, entry: &Entry, control: &Control<'_>) -> Result<()> {
     check_cancel(control)?;
     plan.donor.check()?;
     plan.target.check()?;
+    // A second process may have consumed space since the full preflight.
+    crate::space::check_additions(&plan.target.path, std::slice::from_ref(entry))?;
     ensure!(
         plan.donor.size(entry, false)? == Some(entry.size),
         "donor changed since preview"
@@ -374,6 +394,11 @@ fn install(plan: &Plan, entry: &Entry, control: &Control<'_>) -> Result<()> {
 /// Preview again before retrying and run the scanner for a full post-check.
 pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
     check_cancel(control)?;
+    if let Some(error) = plan.space_error() {
+        anyhow::bail!("{error}. Preview again after freeing space.");
+    }
+    plan.target.check()?;
+    crate::space::check_additions(&plan.target.path, &plan.additions)?;
     for (i, entry) in plan.additions.iter().enumerate() {
         install(plan, entry, control)
             .with_context(|| format!("could not install {}", entry.path))?;

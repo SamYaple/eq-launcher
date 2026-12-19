@@ -65,6 +65,24 @@ impl Fixture {
 }
 
 #[test]
+fn insufficient_space_prevents_even_the_first_addition() {
+    let f = Fixture::new();
+    fs::write(f.donor.join("one.dat"), b"abc").unwrap();
+    fs::write(f.donor.join("two.dat"), b"abc").unwrap();
+    let mut plan = f.plan(&["one.dat", "two.dat"]);
+    assert!(plan.space_error().is_none());
+    // Simulate a total that cannot fit without filling the host drive.
+    plan.additions[1].size = u64::MAX;
+    assert!(apply(&plan, &control()).is_err());
+    f.assert_empty();
+
+    plan.additions[1].size = 3;
+    plan.space_error = Some("space unavailable".into());
+    assert!(apply(&plan, &control()).is_err());
+    f.assert_empty();
+}
+
+#[test]
 fn empty_install_is_selective_and_idempotent() {
     let f = Fixture::new();
     fs::create_dir(f.donor.join("maps")).unwrap();

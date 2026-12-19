@@ -75,6 +75,9 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
         panic!("expected preview")
     };
     assert_eq!(plan.additions().len(), 7);
+    assert!(plan.space_error().is_none());
+    assert_eq!(plan.budgets().len(), 1);
+    assert!(plan.budgets()[0].required >= plan.bytes());
     assert!(!target.join("core.dat").exists());
     app.start(Request::Apply(plan));
     let Outcome::Scanned(report, 7) = finish(&mut app) else {
@@ -99,6 +102,37 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
         panic!("expected repeat preview")
     };
     assert!(plan.additions().is_empty());
+    Ok(())
+}
+
+#[test]
+fn installer_blocks_unaffordable_or_unknown_transfers_before_start() -> Result<()> {
+    use eq_install::space::{self, Allocation, Plan};
+    let volume = tempfile::tempdir()?;
+    let file = |bytes| Allocation {
+        directory: volume.path().to_owned(),
+        bytes,
+        present: 0,
+    };
+    let mut plan = Plan {
+        zip: vec![file(1 << 20)],
+        isos: vec![file(2 << 20)],
+        cabinets: vec![file(1 << 20)],
+        additions: vec![file(1 << 20)],
+        remove_zip_after_verification: true,
+        ..Default::default()
+    };
+    let fits = space::check(&plan)?;
+    plan.additions[0].bytes = u64::MAX / 2;
+    let error = space::check(&plan).unwrap_err().to_string();
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        assert!(storage(ui, &fits, None));
+        assert!(!storage(ui, &[], Some(&error)));
+        assert!(!storage(ui, &[], None));
+    });
+    out.textures_delta.clear();
+    assert_eq!(fs::read_dir(volume.path())?.count(), 0);
     Ok(())
 }
 
