@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod install;
 mod job;
 mod review;
 mod view;
@@ -170,6 +171,7 @@ impl Catalog {
 }
 
 struct Launcher {
+    install: Option<install::Wizard>,
     catalog: Catalog,
     target: Option<PathBuf>,
     donor: Option<PathBuf>,
@@ -183,6 +185,7 @@ struct Launcher {
 impl Launcher {
     fn new() -> Result<Self> {
         Ok(Self {
+            install: None,
             catalog: Catalog::load(
                 include_bytes!("../../../manifests/demo.json").to_vec(),
                 "Demo · synthetic files".into(),
@@ -357,10 +360,42 @@ impl Launcher {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("EQ   /   LAUNCHER").color(GOLD).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("LOCAL PREVIEW").color(MUTED).small());
+                        ui.label(RichText::new("DEVELOPMENT PREVIEW").color(MUTED).small());
                     });
                 });
-                ui.label(RichText::new("Installation health").size(29.).strong());
+                if let Some(wizard) = &mut self.install {
+                    match wizard.draw(ui) {
+                        install::Action::Back => self.install = None,
+                        install::Action::Verify(path) => {
+                            self.install = None;
+                            self.output = None;
+                            self.review = None;
+                            self.donor = None;
+                            self.target = Some(path.clone());
+                            match Catalog::open(path.join(eq_install::titanium::INVENTORY)) {
+                                Ok(catalog) => {
+                                    self.catalog = catalog;
+                                    self.start(Request::Scan);
+                                }
+                                Err(err) => self.error = Some(format!("Could not load the installed inventory. {err:#}")),
+                            }
+                        }
+                        install::Action::Stay => (),
+                    }
+                    return;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Installation health").size(29.).strong());
+                    if ui.add_enabled(self.job.is_none() && !self.confirming, egui::Button::new("New Titanium install…")).clicked() {
+                        self.install = Some(install::Wizard::default());
+                        self.output = None;
+                        self.review = None;
+                    }
+                });
+                if self.install.is_some() {
+                    ui.ctx().request_repaint();
+                    return;
+                }
                 ui.label(RichText::new("Use trusted local manifests only. This build adds missing files and preserves existing ones.").color(MUTED));
                 ui.add_space(6.);
                 ui.add_enabled_ui(self.job.is_none() && !self.confirming, |ui| self.settings(ui));

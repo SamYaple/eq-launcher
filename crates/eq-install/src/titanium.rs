@@ -1,0 +1,390 @@
+//! Full Titanium media installation into a new directory. Keep this separate
+//! from donor repair: only the exact qualified media may supply executables.
+mod discs;
+mod fetch;
+mod images;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    Control, Entry, State, hash_file, manifest, scan,
+    space::{self, Allocation, VolumeBudget},
+};
+use anyhow::{Context, Result, ensure};
+use same_file::Handle;
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
+
+pub const URL: &str = "https://archive.org/download/EverQuestTitanium/EverQuest%20Titanium.zip";
+pub const ZIP_SIZE: u64 = 3_632_472_747;
+pub const FILE_COUNT: usize = 4867;
+pub const GAME_BYTES: u64 = 3_777_223_461;
+pub const INVENTORY: &str = "Titanium.inventory.json";
+
+// Pins identify a byte-for-byte copy of this particular Archive item. They
+// make no claim of publisher authenticity or compatibility with other media.
+const ZIP_HASH: &str = "da8ab58020dc9755a2d2197d4453f4f1176660dfb73209b54b9cfc08a541069d";
+const DISCS: [(&str, u64, &str); 5] = [
+    (
+        "EverQuest Titanium/EQ_TITANIUM_CD1.iso",
+        730734592,
+        "535f1f801cd8b5ec9aaebbe2ada0faeea820fef4d209c62f02241f805e0ef5b0",
+    ),
+    (
+        "EverQuest Titanium/EQ_TITANIUM_CD2.iso",
+        732563456,
+        "16fb375b446c64a665534048ffba080c61eecdd954daa9edea3df94718e393af",
+    ),
+    (
+        "EverQuest Titanium/EQ_TITANIUM_CD3.iso",
+        732563456,
+        "f545b74549bffbbbe9324de4a61e9c4c621af55f50036447bfc3c36f042b3f24",
+    ),
+    (
+        "EverQuest Titanium/EQ_TITANIUM_CD4.iso",
+        732563456,
+        "fb0c723ceccad6e162b8cc1592c419f004afc6b6ca1f759a511c0aee78383bfe",
+    ),
+    (
+        "EverQuest Titanium/EQ_TITANIUM_CD5.iso",
+        711628800,
+        "97553fe25bdaa189632b4d119886f28fc5bdfead07ca012e18da7565ccf4dada",
+    ),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Archive,
+    Zip(PathBuf),
+    Isos(Vec<PathBuf>),
+}
+
+#[derive(Debug)]
+pub struct Plan {
+    parent: PathBuf,
+    identity: Handle,
+    destination: PathBuf,
+    source: Source,
+    budget: VolumeBudget,
+}
+
+impl Plan {
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+    pub fn budget(&self) -> &VolumeBudget {
+        &self.budget
+    }
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+    fn recheck(&self) -> Result<()> {
+        space::existing_directory(&self.parent)?;
+        ensure!(
+            Handle::from_path(&self.parent)? == self.identity,
+            "Parent folder changed. Preview again."
+        );
+        absent(&self.destination)
+    }
+}
+
+fn absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => anyhow::bail!(
+            "Destination already exists. Choose a new folder name. Existing installations are never replaced."
+        ),
+    }
+}
+
+fn local_size(path: &Path) -> Result<u64> {
+    let meta = fs::symlink_metadata(path).context("Cannot open selected media")?;
+    ensure!(meta.is_file(), "Choose a regular media file");
+    Ok(meta.len())
+}
+
+#[derive(Clone, Copy)]
+enum Remaining {
+    All,
+    Images,
+    UnpackOnly,
+    Cabinets,
+    Payload,
+}
+
+fn allocation_plan(parent: &Path, remaining: Remaining) -> space::Plan {
+    let file = |bytes| Allocation {
+        directory: parent.into(),
+        bytes,
+        present: 0,
+    };
+    // Upper bound each directory and file's allocation rounding before the
+    // authenticated installer header is available. Allow 16 MiB for inventory.
+    let mut additions = std::iter::once(file(GAME_BYTES))
+        .chain(std::iter::repeat_n(file(0), FILE_COUNT + 64))
+        .collect();
+    let mut cabinets = discs::cabinet_sizes().map(file).collect();
+    // While the ZIP still exists, free space already excludes its size.
+    // Recheck later allocations only after releasing that private copy.
+    if matches!(remaining, Remaining::UnpackOnly) {
+        additions = vec![];
+        cabinets = vec![];
+    }
+    if matches!(remaining, Remaining::Payload) {
+        cabinets = vec![];
+    }
+    space::Plan {
+        zip: if matches!(remaining, Remaining::All) {
+            vec![file(ZIP_SIZE)]
+        } else {
+            vec![]
+        },
+        isos: if matches!(remaining, Remaining::Cabinets | Remaining::Payload) {
+            vec![]
+        } else {
+            DISCS.iter().map(|d| file(d.1)).collect()
+        },
+        cabinets,
+        additions,
+        scratch: vec![file(16 * 1024 * 1024)],
+        remove_zip_after_verification: true,
+        ..Default::default()
+    }
+}
+fn budget(parent: &Path, remaining: Remaining) -> Result<VolumeBudget> {
+    space::check(&allocation_plan(parent, remaining))?
+        .pop()
+        .context("Cannot establish storage requirements")
+}
+
+fn image_sizes(paths: &[PathBuf]) -> Result<Vec<u64>> {
+    let sizes = paths
+        .iter()
+        .map(|p| local_size(p))
+        .collect::<Result<Vec<_>>>()?;
+    let mut sorted = sizes.clone();
+    sorted.sort_unstable();
+    let mut wanted = DISCS.map(|d| d.1);
+    wanted.sort_unstable();
+    ensure!(
+        sorted == wanted,
+        "Select all five matching Titanium ISO images"
+    );
+    Ok(sizes)
+}
+
+/// No network or writes. All temporary data will be placed on the target volume.
+pub fn preview(destination: &Path, source: Source) -> Result<Plan> {
+    let name = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Choose a new folder name")?;
+    manifest::validate_path(name)?;
+    let destination = std::path::absolute(destination)?;
+    let parent = space::existing_directory(
+        destination
+            .parent()
+            .context("Choose an existing parent folder")?,
+    )?;
+    absent(&destination)?;
+    let remaining = match &source {
+        Source::Isos(paths) => {
+            image_sizes(paths)?;
+            Remaining::Images
+        }
+        Source::Zip(path) => {
+            ensure!(
+                local_size(path)? == ZIP_SIZE,
+                "Expected the original five-disc Titanium ZIP from Internet Archive"
+            );
+            Remaining::All
+        }
+        Source::Archive => Remaining::All,
+    };
+    Ok(Plan {
+        identity: Handle::from_path(&parent)?,
+        budget: budget(&parent, remaining)?,
+        parent,
+        destination,
+        source,
+    })
+}
+
+fn active(control: &Control<'_>) -> Result<()> {
+    ensure!(
+        !control.cancel.load(Ordering::Relaxed),
+        "Installation cancelled"
+    );
+    Ok(())
+}
+
+// Never parse a user-controlled path after qualifying its contents. Capture a
+// bounded copy first and use only private files throughout the extraction.
+fn copy_input(src: &Path, dest: &Path, size: u64, control: &Control<'_>) -> Result<()> {
+    ensure!(local_size(src)? == size, "Media size changed");
+    let mut src = File::open(src)?.take(size + 1);
+    let mut out = File::create_new(dest)?;
+    let mut bytes = vec![0; 256 * 1024];
+    let mut done = 0;
+    loop {
+        active(control)?;
+        let n = src.read(&mut bytes)?;
+        if n == 0 {
+            break;
+        }
+        done += n as u64;
+        ensure!(done <= size, "Oversized media");
+        out.write_all(&bytes[..n])?;
+        (control.progress)(done as usize, size as usize);
+    }
+    ensure!(done == size, "Truncated media");
+    Ok(())
+}
+
+fn read_images(
+    plan: &Plan,
+    root: &Path,
+    control: &Control<'_>,
+    stage: &dyn Fn(&'static str),
+) -> Result<Vec<PathBuf>> {
+    let dir = root.join("images");
+    fs::create_dir(&dir)?;
+    let zip = root.join("media.zip");
+    match &plan.source {
+        Source::Isos(paths) => {
+            let mut ordered = [const { None }; 5];
+            for (i, (path, size)) in paths.iter().zip(image_sizes(paths)?).enumerate() {
+                stage("Copying and checking local discs");
+                let private = dir.join(format!("{i}.iso"));
+                copy_input(path, &private, size, control)?;
+                let hash = hash_file(&private, control)?;
+                let index = DISCS
+                    .iter()
+                    .position(|d| d.2 == hash)
+                    .context("Unrecognized Titanium disc")?;
+                ensure!(ordered[index].replace(private).is_none(), "Duplicate disc");
+            }
+            return ordered
+                .into_iter()
+                .map(|p| p.context("Missing disc"))
+                .collect();
+        }
+        Source::Zip(path) => {
+            stage("Copying local ZIP");
+            copy_input(path, &zip, ZIP_SIZE, control)?;
+        }
+        Source::Archive => {
+            stage("Downloading Titanium from Internet Archive");
+            fetch::download(&zip, control)?;
+        }
+    }
+    active(control)?;
+    stage("Checking ZIP integrity");
+    ensure!(
+        local_size(&zip)? == ZIP_SIZE && hash_file(&zip, control)? == ZIP_HASH,
+        "Unexpected Titanium ZIP. Check your source or retry the download."
+    );
+    plan.recheck()?;
+    budget(&plan.parent, Remaining::UnpackOnly)?;
+    stage("Extracting and verifying five discs");
+    let paths = images::unpack(&zip, &dir, control)?;
+    fs::remove_file(zip).context("Cannot release temporary ZIP space")?;
+    Ok(paths)
+}
+
+fn inventory(files: &[Entry]) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&serde_json::json!({
+        "schema":1,"revision":"titanium-cds-1","generation":"titanium",
+        "profiles":[{"id":"titanium","server":"eqemu","executable":"original","components":["titanium"]}],
+        "components":[{"id":"titanium"}],"files":files
+    }))?)
+}
+
+fn verify_payload(payload: &Path, files: &[Entry], control: &Control<'_>) -> Result<()> {
+    let doc = inventory(files)?;
+    let selection = manifest::resolve(&doc, "titanium", &[])?;
+    let report = scan::inspect(payload, &selection, control)?;
+    ensure!(
+        report.findings.len() == files.len()
+            && report.findings.iter().all(|f| f.state == State::Verified),
+        "Staged installation failed its integrity check"
+    );
+    File::create_new(payload.join(INVENTORY))?.write_all(&doc)?;
+    Ok(())
+}
+
+fn publish(plan: &Plan, payload: &Path, control: &Control<'_>) -> Result<()> {
+    plan.recheck()?;
+    active(control)?;
+    publish_new(payload, &plan.destination)
+}
+
+fn publish_new(payload: &Path, destination: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        payload,
+        rustix::fs::CWD,
+        destination,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )?;
+    #[cfg(windows)]
+    // TempPath requests a same-volume Windows move without REPLACE_EXISTING.
+    // The enclosing TempDir owns the directory tree on failure.
+    tempfile::TempPath::try_from_path(payload)?.persist_noclobber(destination)?;
+    #[cfg(not(any(windows, target_os = "linux")))]
+    anyhow::bail!("Scratch installation is supported on Windows and Linux");
+    Ok(())
+}
+
+/// Consumes the reviewed plan. The caller must obtain explicit consent first.
+/// A failed or cancelled job drops only its own temporary tree.
+pub fn install(plan: Plan, control: &Control<'_>, stage: &dyn Fn(&'static str)) -> Result<()> {
+    active(control)?;
+    plan.recheck()?;
+    budget(
+        &plan.parent,
+        if matches!(plan.source, Source::Isos(_)) {
+            Remaining::Images
+        } else {
+            Remaining::All
+        },
+    )?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let temp = builder
+        .prefix(".eq-launcher-install-")
+        .tempdir_in(&plan.parent)?;
+    let root = temp.path();
+    let paths = read_images(&plan, root, control, stage)?;
+    active(control)?;
+    plan.recheck()?;
+    budget(&plan.parent, Remaining::Cabinets)?;
+    let cabinets = root.join("cabinets");
+    let payload = root.join("payload");
+    fs::create_dir(&cabinets)?;
+    fs::create_dir(&payload)?;
+    stage("Reading disc cabinets and extracting game files");
+    let files = discs::extract(&paths, &cabinets, &payload, control)?;
+    ensure!(
+        files.len() == FILE_COUNT
+            && files.iter().map(|f| f.size).sum::<u64>() == GAME_BYTES
+            && files
+                .iter()
+                .any(|f| f.path.eq_ignore_ascii_case("eqgame.exe")),
+        "Incomplete Titanium game group"
+    );
+    stage("Verifying installation");
+    verify_payload(&payload, &files, control)?;
+    stage("Finishing installation");
+    publish(&plan, &payload, control)
+}

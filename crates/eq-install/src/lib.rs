@@ -11,6 +11,7 @@ pub mod packs;
 pub mod repair;
 pub mod scan;
 pub mod space;
+pub mod titanium;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

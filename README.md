@@ -1,8 +1,9 @@
 # EQ Launcher
 
 EQ Launcher is a standalone EverQuest installation manager in development.
-This local preview checks a directory against a trusted inventory and can add
-verified missing data files from a second directory. No game data is included.
+This preview installs the five-disc Titanium game files in a new directory,
+checks installations against an inventory and adds verified missing data from
+a second directory. No game data is included.
 
 ## Try it
 
@@ -11,8 +12,45 @@ eframe with a native folder picker. The same installation library powers the
 command line, which can run without the GUI dependencies.
 
 ```console
-cargo run --locked -p eq-launcher
+cargo run --locked --release -p eq-launcher
 ```
+
+## Install Titanium from scratch
+
+1. Select **New Titanium install…**. Choose **Internet Archive** for the
+   [five-disc Titanium ZIP](https://archive.org/details/EverQuestTitanium),
+   **Local ZIP…** for the same download, or **Five local ISOs…** to select
+   all matching images in any order. Only use media you are authorized to
+   install. The checksums identify one specific Archive copy. They do not
+   establish publisher authenticity.
+2. Choose an existing parent folder and a new folder name. Even an empty
+   existing destination is refused. Use a trusted, private local volume.
+3. Select **Review installation…** to see the source, destination and peak
+   storage estimate. No downloads or writes take place during preview.
+   Approve **Download and install** or **Install from media** to continue.
+4. Setup verifies and stages the full game group, including the original
+   executable, then checks every file before moving the folder into place.
+   No images are mounted and no programs from the media are executed.
+   Choose **Open in installation health** to scan the result. For later
+   checks open `Titanium.inventory.json` from the installation. It records
+   the installed bytes locally and is unsigned. Protect it from changes.
+
+The Archive download is 3,632,472,747 bytes. Allow around 10.32 GiB free
+on a typical 4 KiB allocation volume. The 3.38 GiB temporary ZIP coexists
+with all five images until they pass verification, then setup removes it
+before staging the installer cabinets. Local source files are preserved.
+All temporary data is on the installation volume. The check runs again
+before each major stage. A normal cancellation cleans up the staging tree.
+If cleanup fails or a process is killed, a private `.eq-launcher-install-*`
+folder may remain. Interrupted network reads can retry within a job.
+Restarting setup starts a fresh transfer.
+
+This is file installation only. Setup does not patch for a server, install
+system prerequisites, configure the registry, launch the game or verify
+that a particular server accepts the client. Partial media installs and
+overwriting an existing game folder are unsupported.
+
+## Check or repair an existing installation
 
 The built-in inventory contains eight synthetic files. It cannot establish
 whether a real EQ installation is complete. Follow the
@@ -34,10 +72,9 @@ whether a real EQ installation is complete. Follow the
    checks each staged file and scans the destination again. Repeat the preview
    after interruption. Files already added remain in place.
 
-Only open local manifests and sources you trust. The preview has no network
-access requirements or automatic updates. It cannot replace damaged files,
-install programs, authenticate a publisher, launch games or read ISO images
-yet. Existing maps, skins and settings are preserved. Close the game before
+Only open local manifests and sources you trust. Scans and donor repairs work
+offline. Donor repair cannot replace damaged files or install executables.
+Existing maps, skins and settings are preserved. Close the game before
 making changes. Use stable, trusted directories without links or concurrent
 writers. Space checks cannot reserve a drive against other programs. A crash can leave a temporary
 `.eq-launcher-*.part` file in the installation.
@@ -58,6 +95,16 @@ Settings are stored under `%LOCALAPPDATA%\eq-launcher` on Windows and
 
 ## Diagnostic CLI
 
+Preview the exact new directory, then repeat with explicit approval.
+To stay offline, supply `--zip PATH` or five `--iso PATH` arguments in
+both commands. Ctrl+C requests cancellation.
+
+```console
+eq-install-cli install-titanium --target "path/to/new EQ folder"
+eq-install-cli install-titanium --target "path/to/new EQ folder" --confirm
+eq-install-cli scan --manifest "path/to/new EQ folder/Titanium.inventory.json" --profile titanium --target "path/to/new EQ folder"
+```
+
 ```console
 cargo run --locked -p eq-install-cli -- scan --manifest manifests/demo.json --profile classic --extra luclin --target "path/to/demo" --json
 ```
@@ -73,8 +120,8 @@ The desktop preview disables installation if it cannot confirm enough free
 space. It checks again before applying a repair and before staging each file.
 The estimate includes allocation rounding and 64 MiB of headroom per volume.
 
-The shared planner also supports download and extraction stages for future
-media providers. Use `eq-install-cli space --help` to model a proposed set
+The Titanium installer uses the same planner for download and extraction.
+Use `eq-install-cli space --help` to model a proposed set
 of allocations without writing files. Count each file separately. Use an
 existing folder on each relevant volume. A ZIP and all extracted images must
 fit at the same time. Only model ZIP removal when the launcher owns the ZIP
@@ -86,6 +133,10 @@ with installed files. Never treat an unknown size as zero.
 ## Development
 
 Keep private inventories, media, secrets and captures outside the repository.
+The standard tests use synthetic media and do not download the game.
+For the optional desktop integration test set `EQ_TITANIUM_ZIP` to a trusted
+local ZIP and run `cargo test --locked --release -p eq-launcher offline_media_through_the_desktop_worker -- --ignored`.
+It creates a disposable install in the system temporary directory.
 Use synthetic fixtures for tests. See the [manifest schema](manifests/README.md)
 for file ownership, allowed identifiers and profile compatibility.
 

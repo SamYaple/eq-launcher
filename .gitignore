@@ -2,6 +2,12 @@
 **/target/
 .local/
 *.iso
+*.zip
+*.hdr
+*.iso.part
+*.zip.part
+.eq-launcher-install-*/
+Titanium.inventory.json
 *.cab
 *.s3d
 *.eqg

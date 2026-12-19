@@ -1,12 +1,27 @@
 use anyhow::{Result, anyhow};
 use clap::Parser;
-use eq_install::{Control, Report, Selection, State, manifest, scan, space};
+use eq_install::{Control, Report, Selection, State, manifest, scan, space, titanium};
 use serde_json::json;
 use std::{collections::BTreeMap, fs, path::PathBuf, process::ExitCode, sync::atomic::AtomicBool};
 
-/// Inspect a local installation without changing any files.
+/// Inspect local files or install the qualified Titanium media into a new folder.
 #[derive(Parser)]
 enum Command {
+    /// Preview a new installation from Internet Archive or local media.
+    InstallTitanium {
+        /// New, absent destination in an existing directory.
+        #[arg(long)]
+        target: PathBuf,
+        /// Use an existing Internet Archive Titanium ZIP instead of downloading.
+        #[arg(long, conflicts_with = "iso")]
+        zip: Option<PathBuf>,
+        /// Use local discs instead. Repeat once for each of the five ISO files.
+        #[arg(long)]
+        iso: Vec<PathBuf>,
+        /// Approve the indicated source and new destination. Without this, only preview.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Check a proposed media install on existing cache and target volumes. No downloads.
     Space {
         #[arg(long)]
@@ -137,6 +152,70 @@ fn render(selected: &Selection, report: &Report, machine: bool) -> (String, bool
 }
 
 fn run(command: Command) -> Result<(String, bool)> {
+    if let Command::InstallTitanium {
+        target,
+        zip,
+        iso,
+        confirm,
+    } = command
+    {
+        let source = match zip {
+            Some(path) => titanium::Source::Zip(path),
+            None if !iso.is_empty() => titanium::Source::Isos(iso),
+            None => titanium::Source::Archive,
+        };
+        let plan = titanium::preview(&target, source)?;
+        let info = match plan.source() {
+            titanium::Source::Archive => {
+                format!("{} ({} bytes)", titanium::URL, titanium::ZIP_SIZE)
+            }
+            titanium::Source::Zip(path) => format!("Local ZIP {}", path.display()),
+            titanium::Source::Isos(_) => "Five local ISO images".to_owned(),
+        };
+        let summary = format!(
+            "Source  {info}\nNew installation  {}\n{} game files including executables and a local inventory. No programs will run.\nPeak space required {} bytes, available {} bytes.",
+            plan.destination().display(),
+            titanium::FILE_COUNT,
+            plan.budget().required,
+            plan.budget().available
+        );
+        if !confirm {
+            return Ok((
+                format!("{summary}\nPreview only. Repeat with --confirm to install."),
+                false,
+            ));
+        }
+        eprintln!("{summary}");
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        ctrlc::set_handler(move || flag.store(true, std::sync::atomic::Ordering::Relaxed))?;
+        let last = std::cell::Cell::new(0);
+        titanium::install(
+            plan,
+            &Control {
+                cancel: &cancel,
+                progress: &|done, total| {
+                    let pct = (done as u64 * 100).checked_div(total as u64).unwrap_or(0);
+                    if pct / 10 != last.get() / 10 {
+                        eprintln!("{pct}%");
+                        last.set(pct);
+                    }
+                },
+            },
+            &|stage| {
+                last.set(0);
+                eprintln!("{stage}");
+            },
+        )?;
+        return Ok((
+            format!(
+                "Installed and verified {} game files. Local inventory  {}",
+                titanium::FILE_COUNT,
+                target.join(titanium::INVENTORY).display()
+            ),
+            false,
+        ));
+    }
     let Command::Scan {
         manifest,
         profile,
@@ -222,7 +301,7 @@ fn main() -> ExitCode {
             ExitCode::from(u8::from(attention))
         }
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("{error:#}");
             ExitCode::from(2)
         }
     }

@@ -110,7 +110,7 @@ fn check_directory(meta: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-fn existing_directory(directory: &Path) -> Result<PathBuf> {
+pub(crate) fn existing_directory(directory: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(directory)?;
     for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         check_directory(&fs::symlink_metadata(ancestor)?)?;
