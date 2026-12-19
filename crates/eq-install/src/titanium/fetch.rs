@@ -1,5 +1,7 @@
 //! The fixed Internet Archive item only. The caller verifies the complete
 //! ZIP digest before opening the archive and owns failed-job cleanup.
+//! The optional byte rate limits response body reads. TLS and socket buffers
+//! may read ahead, and headers, retransmissions and other traffic are extra.
 use super::{URL, ZIP_SIZE};
 use crate::Control;
 use anyhow::{Context, Result, ensure};
@@ -103,13 +105,90 @@ fn validate(status: StatusCode, headers: &HeaderMap, start: u64, end: u64) -> Re
     Ok(())
 }
 
-fn check(control: &Control<'_>, since: Instant) -> Result<()> {
-    ensure!(!control.cancel.load(Ordering::Relaxed), "cancelled");
-    ensure!(
-        since.elapsed() < Duration::from_secs(24 * 3600),
-        "archive download timed out"
-    );
-    Ok(())
+/// Keep at most 50 ms of credit (at least one byte), even after a stall.
+/// Credit uses billionths of a byte to retain fractions between short reads.
+struct Pace {
+    rate: Option<u64>,
+    credit: u128,
+    measured: Duration,
+    started: Instant,
+    paused: Duration,
+}
+
+impl Pace {
+    const BYTE: u128 = 1_000_000_000;
+
+    fn new(rate: Option<u64>) -> Result<Self> {
+        ensure!(rate != Some(0), "Download rate must be positive");
+        Ok(Self {
+            rate,
+            credit: 0,
+            measured: Duration::ZERO,
+            started: Instant::now(),
+            paused: Duration::ZERO,
+        })
+    }
+
+    fn check(&self, control: &Control<'_>) -> Result<()> {
+        ensure!(!control.cancel.load(Ordering::Relaxed), "cancelled");
+        ensure!(
+            !self.expired(self.started.elapsed()),
+            "archive download timed out"
+        );
+        Ok(())
+    }
+
+    fn expired(&self, elapsed: Duration) -> bool {
+        elapsed.saturating_sub(self.paused) >= Duration::from_secs(24 * 3600)
+    }
+
+    /// Return bytes permitted now, or the wait for the next small batch.
+    fn allowance(&mut self, elapsed: Duration, max: usize) -> Result<usize, Duration> {
+        let Some(rate) = self.rate else {
+            return Ok(max);
+        };
+        let rate = u128::from(rate);
+        let capacity = (rate / 20).max(1) * Self::BYTE;
+        let nanos = elapsed.saturating_sub(self.measured).as_nanos();
+        self.measured = elapsed;
+        self.credit = self
+            .credit
+            .saturating_add(nanos.saturating_mul(rate))
+            .min(capacity);
+        // Wait for a useful batch instead of spinning on one-byte reads.
+        let batch = (rate / 40).max(1).min(max as u128) * Self::BYTE;
+        if self.credit >= batch {
+            return Ok((self.credit / Self::BYTE).min(max as u128) as usize);
+        }
+        let nanos = (batch - self.credit).div_ceil(rate);
+        Err(Duration::from_nanos(nanos as u64))
+    }
+
+    fn charge(&mut self, bytes: usize) {
+        if self.rate.is_some() {
+            self.credit -= bytes as u128 * Self::BYTE;
+        }
+    }
+
+    fn limit(
+        &mut self,
+        control: &Control<'_>,
+        max: usize,
+        mut sleep: impl FnMut(Duration),
+    ) -> Result<usize> {
+        loop {
+            self.check(control)?;
+            let wait = match self.allowance(self.started.elapsed(), max) {
+                Ok(bytes) => return Ok(bytes),
+                Err(wait) => wait,
+            };
+            // Sleep outside reqwest's blocking read timeout, and exclude only
+            // intentional waits from the job's network time budget.
+            let before = Instant::now();
+            sleep(wait.min(Duration::from_millis(25)));
+            self.paused += before.elapsed();
+        }
+    }
 }
 
 /// Only retry interrupted reads within this job. Never reuse bytes from an
@@ -118,35 +197,37 @@ fn transfer<R: Read>(
     mut output: impl Write,
     control: &Control<'_>,
     total: u64,
+    mut pace: Pace,
     mut open: impl FnMut(u64) -> Result<R>,
 ) -> Result<()> {
-    let since = Instant::now();
     let size = usize::try_from(total)?;
     let mut buffer = vec![0; 128 * 1024];
     let mut done = 0;
     let mut reported = 0;
+    let report_step = pace.rate.unwrap_or(u64::MAX).min(256 * 1024) as usize;
     (control.progress)(0, size);
     for attempt in 0..3 {
-        check(control, since)?;
+        pace.check(control)?;
         let mut input = open(done as u64).context("Could not fetch the Titanium ZIP")?;
         loop {
-            check(control, since)?;
-            let limit = buffer.len().min((size - done).saturating_add(1));
+            let max = buffer.len().min((size - done).saturating_add(1));
+            let limit = pace.limit(control, max, std::thread::sleep)?;
             let n = match input.read(&mut buffer[..limit]) {
-                Ok(0) if done == size => return check(control, since),
+                Ok(0) if done == size => return pace.check(control),
                 Ok(0) | Err(_) if attempt < 2 && done < size => break,
                 Ok(0) => anyhow::bail!("Internet Archive transfer ended early after {done} bytes"),
                 Err(e) => return Err(e).context("Could not read the Titanium ZIP"),
                 Ok(n) => n,
             };
-            check(control, since)?;
+            pace.check(control)?;
+            pace.charge(n);
             ensure!(
                 n <= size - done,
                 "Internet Archive sent more than the expected ZIP size"
             );
             output.write_all(&buffer[..n])?;
             done += n;
-            if done == size || done - reported >= 256 * 1024 {
+            if done == size || done - reported >= report_step {
                 (control.progress)(done, size);
                 reported = done;
             }
@@ -155,11 +236,16 @@ fn transfer<R: Read>(
     anyhow::bail!("archive download interrupted")
 }
 
-pub(super) fn download(dest: &Path, control: &Control<'_>) -> Result<()> {
-    check(control, Instant::now())?;
+pub(super) fn download(
+    dest: &Path,
+    control: &Control<'_>,
+    bytes_per_second: Option<u64>,
+) -> Result<()> {
+    let pace = Pace::new(bytes_per_second)?;
+    pace.check(control)?;
     let client = client()?;
     let mut output = File::create_new(dest)?;
-    transfer(&mut output, control, ZIP_SIZE, |start| {
+    transfer(&mut output, control, ZIP_SIZE, pace, |start| {
         request(&client, start, ZIP_SIZE)
     })?;
     output.sync_all()?;
@@ -178,6 +264,65 @@ mod tests {
             cancel: &CANCEL,
             progress: &|_, _| {},
         }
+    }
+
+    #[test]
+    fn unlimited_is_unpaced_and_zero_is_invalid() {
+        let mut unlimited = Pace::new(None).unwrap();
+        assert_eq!(
+            unlimited.allowance(Duration::ZERO, 128 * 1024),
+            Ok(128 * 1024)
+        );
+        unlimited.charge(128 * 1024);
+        assert_eq!(unlimited.allowance(Duration::ZERO, 10), Ok(10));
+        assert!(Pace::new(Some(0)).is_err());
+    }
+
+    #[test]
+    fn pace_limits_bursts_and_keeps_partial_read_credit_across_retries() {
+        let mut pace = Pace::new(Some(1000)).unwrap();
+        let ms = Duration::from_millis;
+        assert_eq!(pace.allowance(ms(0), 256), Err(ms(25)));
+        assert_eq!(pace.allowance(ms(25), 256), Ok(25));
+        // A short read before an interruption charges only bytes received.
+        pace.charge(20);
+        assert_eq!(pace.allowance(ms(25), 256), Err(ms(20)));
+        assert_eq!(pace.allowance(ms(45), 256), Ok(25));
+        // A long reconnect cannot bank an unlimited burst.
+        assert_eq!(pace.allowance(ms(60_000), 256), Ok(50));
+        pace.charge(50);
+        assert_eq!(pace.allowance(ms(60_000), 5), Err(ms(5)));
+        assert_eq!(pace.allowance(ms(60_010), 5), Ok(5));
+    }
+
+    #[test]
+    fn waits_check_cancellation_and_do_not_consume_the_transfer_budget() {
+        let cancel = AtomicBool::new(false);
+        let control = Control {
+            cancel: &cancel,
+            progress: &|_, _| {},
+        };
+        let mut pace = Pace::new(Some(1)).unwrap();
+        let result = pace.limit(&control, 128, |delay| {
+            assert!(delay <= Duration::from_millis(25));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(result.unwrap_err().to_string(), "cancelled");
+        let day = Duration::from_secs(24 * 3600);
+        pace.paused = day;
+        assert!(!pace.expired(day + Duration::from_secs(1)));
+        assert!(pace.expired(day + day));
+    }
+
+    #[test]
+    fn slow_and_extreme_rates_keep_integer_precision() {
+        let mut slow = Pace::new(Some(3)).unwrap();
+        let nanos = Duration::from_nanos;
+        assert_eq!(slow.allowance(nanos(0), 32), Err(nanos(333_333_334)));
+        assert_eq!(slow.allowance(nanos(333_333_333), 32), Err(nanos(1)));
+        assert_eq!(slow.allowance(nanos(333_333_334), 32), Ok(1));
+        let mut fast = Pace::new(Some(u64::MAX)).unwrap();
+        assert_eq!(fast.allowance(Duration::MAX, 4096), Ok(4096));
     }
 
     #[test]
@@ -234,6 +379,7 @@ mod tests {
                 progress: &|n, total| progress.set((n, total)),
             },
             6,
+            Pace::new(Some(100_000)).unwrap(),
             |offset| {
                 offsets.push(offset);
                 Ok(if offset == 0 {
@@ -253,15 +399,26 @@ mod tests {
     fn bounded_output_retries_and_cancellation() {
         let mut tries = 0;
         assert!(
-            transfer(std::io::sink(), &control(), 3, |_| {
-                tries += 1;
-                Ok(std::io::empty())
-            })
+            transfer(
+                std::io::sink(),
+                &control(),
+                3,
+                Pace::new(None).unwrap(),
+                |_| {
+                    tries += 1;
+                    Ok(std::io::empty())
+                }
+            )
             .is_err()
         );
         assert_eq!(tries, 3);
         let mut bytes = Vec::new();
-        assert!(transfer(&mut bytes, &control(), 3, |_| Ok(&b"abcd"[..])).is_err());
+        assert!(
+            transfer(&mut bytes, &control(), 3, Pace::new(None).unwrap(), |_| Ok(
+                &b"abcd"[..]
+            ))
+            .is_err()
+        );
         assert!(bytes.len() <= 3);
         let cancel = AtomicBool::new(false);
         assert!(
@@ -272,6 +429,7 @@ mod tests {
                     progress: &|_, _| {}
                 },
                 3,
+                Pace::new(None).unwrap(),
                 |_| {
                     cancel.store(true, Ordering::Relaxed);
                     Ok(&b"abc"[..])
@@ -293,7 +451,8 @@ mod tests {
                 &Control {
                     cancel: &cancelled,
                     progress: &|_, _| {}
-                }
+                },
+                None
             )
             .is_err()
         );
