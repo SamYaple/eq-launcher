@@ -11,6 +11,7 @@ pub mod installation;
 pub mod ma_store;
 pub mod ma_update;
 pub mod manifest;
+pub mod pack_download;
 pub mod packs;
 pub mod play;
 mod preferences;

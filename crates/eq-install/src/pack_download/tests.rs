@@ -1,0 +1,277 @@
+use super::*;
+use crate::Kind;
+use std::{fs, io::Cursor, sync::atomic::AtomicBool};
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+const DATA: &[u8] = b"ui content";
+
+fn control() -> Control<'static> {
+    static CANCEL: AtomicBool = AtomicBool::new(false);
+    Control {
+        cancel: &CANCEL,
+        progress: &|_, _| {},
+    }
+}
+
+fn make_zip(names: &[&str]) -> Result<Vec<u8>> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for &name in names {
+        zip.start_file(name, SimpleFileOptions::default())?;
+        zip.write_all(DATA)?;
+    }
+    Ok(zip.finish()?.into_inner())
+}
+
+fn archive(bytes: &[u8]) -> Archive {
+    Archive {
+        url: "https://www.eqinterface.com/test.zip".into(),
+        size: bytes.len() as u64,
+        sha256: hex(Sha256::new().chain_update(bytes)),
+        strip_prefix: "Skin".into(),
+        destination: "uifiles/test".into(),
+    }
+}
+
+fn target() -> Entry {
+    Entry {
+        path: "uifiles/test/a.xml".into(),
+        component: "skin".into(),
+        kind: Kind::Skin,
+        size: DATA.len() as u64,
+        sha256: hex(Sha256::new().chain_update(DATA)),
+    }
+}
+
+fn local(bytes: &[u8], a: &Archive, wanted: &[Entry], root: &Path) -> Result<()> {
+    run(a, wanted, root, Settings::default(), &control(), || {
+        Ok(bytes)
+    })
+}
+
+#[test]
+fn stage_only_selected_files_and_never_clobber() -> Result<()> {
+    let bytes = make_zip(&["readme.txt", "Other/a.xml", "Skin/a.xml", "Skin/b.xml"])?;
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("uifiles/test/a.xml");
+    let a = archive(&bytes);
+    local(&bytes, &a, &[target()], dir.path())?;
+    assert_eq!(fs::read(&dest)?, DATA);
+    assert_eq!(dir.path().read_dir()?.count(), 1);
+    assert_eq!(dest.parent().unwrap().read_dir()?.count(), 1);
+    fs::write(&dest, b"keep")?;
+    assert!(local(&bytes, &a, &[target()], dir.path()).is_err());
+    assert_eq!(fs::read(dest)?, b"keep");
+    Ok(())
+}
+
+#[test]
+fn wrong_size_pin_missing_file_and_late_failure_never_publish() -> Result<()> {
+    let bytes = make_zip(&["Skin/a.xml", "Skin/b.xml"])?;
+    let a = archive(&bytes);
+    let dir = tempfile::tempdir()?;
+    let mut wrong = a.clone();
+    wrong.sha256 = "1".repeat(64);
+    for input in [
+        &bytes[..bytes.len() - 1],
+        &[bytes.as_slice(), b"x"].concat(),
+        &bytes,
+    ] {
+        let expect = if input.len() == bytes.len() {
+            &wrong
+        } else {
+            &a
+        };
+        assert!(local(input, expect, &[target()], dir.path()).is_err());
+    }
+    for name in ["missing.xml", "b.xml"] {
+        let mut bad = target();
+        bad.path = format!("uifiles/test/{name}");
+        bad.sha256 = "2".repeat(64);
+        assert!(local(&bytes, &a, &[target(), bad], dir.path()).is_err());
+    }
+    let mut bad = target();
+    bad.size += 1;
+    assert!(local(&bytes, &a, &[bad], dir.path()).is_err());
+    assert!(dir.path().read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn refuse_unsafe_or_ambiguous_members_even_outside_selection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let reject = |bytes: &[u8]| {
+        assert!(local(bytes, &archive(bytes), &[target()], dir.path()).is_err());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    };
+    for name in [
+        "../x",
+        "Cover/../x",
+        "/x",
+        "C:/x",
+        "bad\\x",
+        "skin/A.XML",
+        "Skin/a.xml/nested",
+    ] {
+        reject(&make_zip(&["Skin/a.xml", name])?);
+    }
+    let zip = make_zip(&["Skin/a.xml", "Skin/b.xml"])?;
+    let mut duplicate = zip.clone();
+    for i in 0..zip.len() - 10 {
+        if zip[i..].starts_with(b"Skin/b.xml") {
+            duplicate[i + 5] = b'a';
+        }
+    }
+    reject(&duplicate);
+    let mut local_alias = zip.clone();
+    local_alias[30..40].copy_from_slice(b"../bad.xml");
+    reject(&local_alias);
+    let central = zip.windows(4).rposition(|s| s == b"PK\x01\x02").unwrap();
+    for attributes in [0o120777u32 << 16, 0o010000 << 16, 0x400, 0x40] {
+        let mut special = zip.clone();
+        special[central + 38..central + 42].copy_from_slice(&attributes.to_le_bytes());
+        reject(&special);
+    }
+    Ok(())
+}
+
+#[test]
+fn bad_selections_space_and_cancellation_stop_before_open() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let a = archive(b"zip");
+    let reject = |wanted: &[Entry], control: &Control<'_>| {
+        assert!(
+            run(
+                &a,
+                wanted,
+                dir.path(),
+                Settings::default(),
+                control,
+                || -> Result<std::io::Empty> { panic!("unexpected download") }
+            )
+            .is_err()
+        );
+    };
+    for path in [
+        "uifiles/test/admin.exe",
+        "uifiles/test/../a.xml",
+        "uifiles/other/a.xml",
+    ] {
+        reject(
+            &[Entry {
+                path: path.into(),
+                ..target()
+            }],
+            &control(),
+        );
+    }
+    reject(&[target(), target()], &control());
+    space::with_available(&[0], || reject(&[target()], &control()));
+    reject(
+        &[target()],
+        &Control {
+            cancel: &true.into(),
+            progress: &|_, _| {},
+        },
+    );
+    assert!(dir.path().read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn cancelled_transfer_and_lost_space_clean_up_zip() -> Result<()> {
+    let bytes = make_zip(&["Skin/a.xml"])?;
+    let a = archive(&bytes);
+    let dir = tempfile::tempdir()?;
+    let cancel = AtomicBool::new(false);
+    let ctl = Control {
+        cancel: &cancel,
+        progress: &|n, _| {
+            if n > 0 {
+                cancel.store(true, Ordering::Relaxed)
+            }
+        },
+    };
+    assert!(
+        run(
+            &a,
+            &[target()],
+            dir.path(),
+            Settings::default(),
+            &ctl,
+            || Ok(bytes.as_slice())
+        )
+        .is_err()
+    );
+    let error = space::with_available(&[u64::MAX, 0], || {
+        local(&bytes, &a, &[target()], dir.path())
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("shortfall"));
+    assert!(dir.path().read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn accepts_only_complete_unencoded_responses() {
+    let h = HeaderMap::new();
+    assert!(headers(StatusCode::OK, &h, 7).is_ok());
+    for status in [
+        StatusCode::FOUND,
+        StatusCode::PARTIAL_CONTENT,
+        StatusCode::NOT_FOUND,
+    ] {
+        assert!(headers(status, &h, 7).is_err());
+    }
+    for (key, val) in [
+        (header::CONTENT_LENGTH, "8"),
+        (header::CONTENT_ENCODING, "gzip"),
+        (header::CONTENT_TYPE, "text/html"),
+        (header::CONTENT_RANGE, "bytes 0-6/7"),
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert(key, val.parse().unwrap());
+        assert!(headers(StatusCode::OK, &h, 7).is_err());
+    }
+}
+
+#[test]
+fn throttling_and_midstream_space_recheck() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let bytes = vec![0; 80_000];
+    let a = archive(&bytes);
+    let mut plan = space::Plan {
+        zip: vec![space::Allocation {
+            directory: dir.path().into(),
+            bytes: 9 << 20,
+            present: 0,
+        }],
+        ..Default::default()
+    };
+    let mut pace = Pace::new(Some(1_000_000))?;
+    let start = std::time::Instant::now();
+    copy_verified(
+        bytes.as_slice(),
+        &mut std::io::sink(),
+        a.size,
+        &a.sha256,
+        &control(),
+        Some((&mut pace, &mut plan)),
+    )?;
+    assert!(start.elapsed() >= Duration::from_millis(80));
+    let mut input = std::io::repeat(0).take(9 << 20);
+    let mut unlimited = Pace::new(None)?;
+    let error = space::with_available(&[0], || {
+        copy_verified(
+            &mut input,
+            &mut std::io::sink(),
+            9 << 20,
+            &a.sha256,
+            &control(),
+            Some((&mut unlimited, &mut plan)),
+        )
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("shortfall"));
+    assert_eq!(input.limit(), 1 << 20);
+    Ok(())
+}
