@@ -130,6 +130,11 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
     assert!(Release::authenticate(&index, &format!("{pin} ")).is_err());
     let publisher = Release::authenticate(&index, pin)?;
     let catalog = publisher.catalog();
+    assert_eq!(
+        publisher.verify_files(|layer| Ok(fs::read(release.join(layer.torrent()))?))?,
+        4
+    );
+    assert!(publisher.verify_files(|_| Ok(Vec::new())).is_err());
 
     let target = temp.path().join("target");
     let scratch = temp.path().join("scratch");

@@ -56,6 +56,27 @@ impl Release {
         &self.0
     }
 
+    /// Verify exact membership with the same parser used for transfer.
+    /// This operation does not open a session or contact any peers.
+    pub fn verify_files(&self, mut read: impl FnMut(&Layer) -> Result<Vec<u8>>) -> Result<usize> {
+        let mut count = 0;
+        for group in self.0.group(self.0.available())? {
+            let data = read(group.layer)?;
+            group.layer.verify(&data)?;
+            let selection = select(&data, &group.requests())?;
+            ensure!(
+                selection.infohash == group.layer.infohash(),
+                "Layer infohash mismatch"
+            );
+            ensure!(
+                selection.file_count == group.files.len(),
+                "Unlisted torrent files"
+            );
+            count += selection.file_count;
+        }
+        Ok(count)
+    }
+
     /// Resolve all approved layers from local memory. Every layer is
     /// authenticated and checked before the first connection. Report aggregate
     /// selected-byte progress (not wire traffic). A full progress bar precedes

@@ -1,0 +1,34 @@
+//! Offline compatibility check for the publisher. Never starts BitTorrent.
+use anyhow::{Context, Result, ensure};
+use eq_torrent::layers::Release;
+use std::{fs, io::Read, path::PathBuf};
+
+fn read(path: PathBuf) -> Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(&path)?;
+    ensure!(
+        meta.is_file() && !meta.is_symlink(),
+        "Expected regular metadata"
+    );
+    let mut data = Vec::new();
+    fs::File::open(path)?
+        .take((16 << 20) + 1)
+        .read_to_end(&mut data)?;
+    ensure!(data.len() <= 16 << 20, "Oversized metadata");
+    Ok(data)
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let root = PathBuf::from(args.next().context("Expected a local release directory")?);
+    let pin = args
+        .next()
+        .context("Expected an independent catalog SHA-256 pin")?;
+    ensure!(args.next().is_none(), "Unexpected arguments");
+    let release = Release::authenticate(
+        &read(root.join("catalog.json"))?,
+        pin.to_str().context("Invalid pin")?,
+    )?;
+    let count = release.verify_files(|layer| read(root.join(layer.torrent())))?;
+    println!("Verified {count} individual files in the torrent metadata.");
+    Ok(())
+}

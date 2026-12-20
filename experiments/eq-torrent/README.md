@@ -19,6 +19,17 @@ cargo clippy --locked --offline --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+## Check a candidate without networking
+
+From this directory run
+`cargo run --locked --offline --example check_catalog -- RELEASE_DIR EXPECTED_PIN`
+using a local metadata directory and a separately trusted catalog SHA-256.
+This checks the entire catalog and the individual path, length, SHA-256
+metainfo pin, infohash and file count for every layer. Use the Python
+publisher's separate seed check to hash the actual payload files.
+The project HTTPS announce URL is accepted as metadata only. Tracker
+requests stay disabled in this experiment.
+
 ## Integration contract
 
 Use `layers::Release::authenticate` with a trusted external SHA-256 pin for

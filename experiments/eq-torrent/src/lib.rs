@@ -86,6 +86,7 @@ fn component(name: &str) -> Result<()> {
 }
 
 struct Selection {
+    file_count: usize,
     infohash: String,
     paths: HashMap<usize, PathBuf>,
     sizes: HashMap<usize, u64>,
@@ -173,8 +174,10 @@ fn select(bytes: &[u8], files: &[(&str, u64)]) -> Result<Selection> {
         length > 0 && length.div_ceil(info.piece_length.into()) * 20 == info.pieces.0.len() as u64,
         "Unexpected piece count"
     );
+    let file_count = entries.len();
     info.validate()?;
     Ok(Selection {
+        file_count,
         infohash: torrent.info_hash.as_string(),
         paths,
         sizes,
