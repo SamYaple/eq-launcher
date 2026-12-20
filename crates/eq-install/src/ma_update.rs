@@ -29,25 +29,21 @@ const KEYS: &[TrustedKey<'static>] = &[TrustedKey {
         0x2d, 0xf7,
     ],
 }];
-// Public release assets matched the attested output of eq-client run 50594106727.
+// Recognition and minimum version only. The original Windows bytes matched
+// the attested output of eq-client run 50594106727. This table never grants
+// download authority, even for a first installation.
 const PINS: &[Pin] = &[Pin {
     release: "0.1.0",
     target: "x86_64-pc-windows-msvc",
-    name: "eq-client-v0.1.0-x86_64-pc-windows-msvc.exe",
     size: 132_730_880,
     digest: "8d0110557d15eae3d3c6c4039e1b70e207ecaa899b80c6397861d4d205451cae",
-    commit: "ad96726068574d284e45d77870b5823649620fa8",
-    notes: "First Windows x64 release. Requires the x64 Visual C++ runtime and a separate game installation.",
 }];
 
 struct Pin {
     release: &'static str,
     target: &'static str,
-    name: &'static str,
     size: u64,
     digest: &'static str,
-    commit: &'static str,
-    notes: &'static str,
 }
 
 fn root() -> Result<PathBuf> {
@@ -171,11 +167,9 @@ pub fn rollback(control: &Control<'_>) -> Result<PathBuf> {
     ma_store::rollback(&root()?, control)
 }
 pub fn configured() -> bool {
-    ma_store::host_target()
-        .is_ok_and(|target| !KEYS.is_empty() || PINS.iter().any(|p| p.target == target))
+    signed_updates_available()
 }
 
-/// A one-time pinned bootstrap does not provide a trusted update channel.
 pub fn signed_updates_available() -> bool {
     ma_store::host_target().is_ok() && !KEYS.is_empty()
 }
@@ -183,9 +177,10 @@ pub fn signed_updates_available() -> bool {
 #[derive(Clone, Debug)]
 pub struct Plan {
     asset: Asset,
+    name: String,
     notes: String,
     prior: Option<Asset>,
-    checkpoint: Option<Checkpoint>,
+    checkpoint: Checkpoint,
     expires: u64,
 }
 
@@ -206,14 +201,10 @@ impl Plan {
         self.prior.as_ref() == Some(&self.asset)
     }
     pub fn can_auto_update(&self) -> bool {
-        self.checkpoint.is_some() && self.prior.is_some() && !self.is_current()
+        self.prior.is_some() && !self.is_current()
     }
     fn url(&self) -> String {
-        format!(
-            "{REPO}/download/v{}/{}",
-            self.release(),
-            filename(self.release(), &self.asset.target)
-        )
+        format!("{REPO}/download/v{}/{}", self.release(), self.name)
     }
 }
 
@@ -222,62 +213,6 @@ fn filename(release: &str, target: &str) -> String {
         "eq-client-v{release}-{target}{}",
         std::env::consts::EXE_SUFFIX
     )
-}
-
-fn review(
-    root: &Path,
-    control: &Control<'_>,
-    asset: Asset,
-    notes: String,
-    checkpoint: Option<Checkpoint>,
-    expires: u64,
-) -> Result<Plan> {
-    ma_store::preflight(root, &asset)?;
-    let prior = ma_store::current(root, control)?.map(|c| c.0);
-    Ok(Plan {
-        asset,
-        notes,
-        prior,
-        checkpoint,
-        expires,
-    })
-}
-
-fn bootstrap(root: &Path, control: &Control<'_>, pin: &Pin) -> Result<Plan> {
-    trust::validate_release(pin.release, "stable")?;
-    ensure!(
-        pin.target == ma_store::host_target()?
-            && filename(pin.release, pin.target) == pin.name
-            && pin.commit.len() == 40
-            && pin.commit.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid bootstrap pin"
-    );
-    ensure!(
-        preferences::load::<Checkpoint>(&root.join("stable.json"))?.is_none(),
-        "Signed MA Client update service unavailable. Try again online."
-    );
-    let asset = Asset {
-        release: pin.release.into(),
-        target: pin.target.into(),
-        sha256: pin.digest.into(),
-        size: pin.size,
-    };
-    let plan = review(
-        root,
-        control,
-        asset,
-        format!(
-            "Signed update service unavailable. Using the launcher's verified first-install pin.\n{}\nSource commit {}",
-            pin.notes, pin.commit
-        ),
-        None,
-        u64::MAX,
-    )?;
-    ensure!(
-        plan.is_first_install(),
-        "Cannot check for signed MA Client updates. Try again online."
-    );
-    Ok(plan)
 }
 
 fn authenticate(
@@ -293,14 +228,19 @@ fn authenticate(
     let path = root.join("stable.json");
     let previous = preferences::load(&path)?;
     let (asset, index) = verified_asset(previous.as_ref(), keys, time, doc, sig, pin)?;
-    let plan = review(
-        root,
-        control,
+    ma_store::preflight(root, &asset)?;
+    let plan = Plan {
+        name: index
+            .asset(&asset.target)
+            .context("Missing signed MA Client asset")?
+            .name()
+            .into(),
         asset,
-        index.notes().into(),
-        Some(index.checkpoint().clone()),
-        index.expires_at(),
-    )?;
+        prior: ma_store::current(root, control)?.map(|c| c.0),
+        notes: index.notes().into(),
+        checkpoint: index.checkpoint().clone(),
+        expires: index.expires_at(),
+    };
     let _lock = ma_store::lock(root)?;
     active(control)?;
     ensure!(
@@ -364,22 +304,25 @@ fn fetch_index(control: &Control<'_>) -> Result<Option<SignedIndex>> {
 }
 
 pub fn check(control: &Control<'_>) -> Result<Plan> {
+    check_with(&root()?, control, || fetch_index(control))
+}
+
+fn check_with(
+    root: &Path,
+    control: &Control<'_>,
+    read: impl FnOnce() -> Result<Option<SignedIndex>>,
+) -> Result<Plan> {
     active(control)?;
     let target = ma_store::host_target()?;
-    let root = root()?;
     let pin = PINS.iter().find(|p| p.target == target);
-    let Some(SignedIndex { doc, sig }) = fetch_index(control)? else {
-        return bootstrap(
-            &root,
-            control,
-            pin.context("No signed MA Client index available. Check your connection or choose a local executable.")?,
-        );
-    };
-    authenticate(&root, control, KEYS, now()?, &doc, &sig, pin)
+    let SignedIndex { doc, sig } = read()?.context(
+        "No signed MA Client index available. Check your connection or choose a local executable.",
+    )?;
+    authenticate(root, control, KEYS, now()?, &doc, &sig, pin)
 }
 
 // Verify files only observes the signed index. In particular it cannot create
-// a checkpoint, consume a launch check or fall back to a bootstrap release.
+// a checkpoint or consume a launch check.
 fn latest(control: &Control<'_>) -> Result<Asset> {
     let target = ma_store::host_target()?;
     let pin = PINS.iter().find(|p| p.target == target);
@@ -580,7 +523,8 @@ fn apply(
             "MA Client release expired. Check again."
         );
         ensure!(
-            preferences::load::<Checkpoint>(&root.join("stable.json"))? == plan.checkpoint,
+            preferences::load::<Checkpoint>(&root.join("stable.json"))?.as_ref()
+                == Some(&plan.checkpoint),
             "MA Client release changed. Check again."
         );
         ensure!(

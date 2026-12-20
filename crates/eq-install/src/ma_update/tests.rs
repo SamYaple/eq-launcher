@@ -27,8 +27,9 @@ fn live_ma_client_index() -> Result<()> {
         };
         let plan = check(&control)?;
         ensure!(
-            plan.checkpoint.is_some(),
-            "Using the fallback pin instead of the live index"
+            preferences::load::<Checkpoint>(&crate::ma_update::root()?.join("stable.json"))?
+                .as_ref()
+                == Some(&plan.checkpoint)
         );
         ensure!(plan.is_first_install() && !plan.can_auto_update());
         ensure!(current(&control)?.is_none());
@@ -162,9 +163,6 @@ fn local_version_requires_known_bytes_even_with_a_convincing_filename() -> Resul
         target,
         release: "0.1.0",
         size: 3,
-        name: "synthetic",
-        notes: "",
-        commit: "",
         digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
     }];
     let offline = || anyhow::bail!("offline");
@@ -240,13 +238,6 @@ fn signed_first_install_must_respect_the_pinned_release() -> Result<()> {
         target: ma_store::host_target()?,
         release: "0.1.0",
         size: 3,
-        name: if cfg!(windows) {
-            "eq-client-v0.1.0-x86_64-pc-windows-msvc.exe"
-        } else {
-            "eq-client-v0.1.0-x86_64-unknown-linux-gnu"
-        },
-        notes: "Synthetic release",
-        commit: "0123456789012345678901234567890123456789",
         digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
     };
     let signed = |release: &str, size: u64, digest: &str| -> Result<Plan> {
@@ -270,10 +261,25 @@ fn signed_first_install_must_respect_the_pinned_release() -> Result<()> {
     assert!(signed(pin.release, 4, pin.digest).is_err());
     assert!(signed(pin.release, 3, &"0".repeat(64)).is_err());
     assert!(!root.exists());
-    let fallback = bootstrap(&root, &control, &pin)?;
-    assert!(signed(pin.release, 3, pin.digest)?.is_first_install());
-    assert!(bootstrap(&root, &control, &pin).is_err());
-    assert!(explicit(&root, &fallback, &control, &b"abc"[..], now).is_err());
+    let plan = signed(pin.release, 3, pin.digest)?;
+    assert!(plan.is_first_install() && !plan.can_auto_update());
+    assert_eq!(plan.notes(), "Synthetic");
+    preferences::save(&root.join("automatic.json"), &Automatic::Legacy(true))?;
+    assert!(
+        apply(
+            Approval::Automatic,
+            &root,
+            &plan,
+            &control,
+            &b"abc"[..],
+            || Ok(110)
+        )
+        .is_err()
+    );
+    // Even exact historical bytes cannot authorize an install if the
+    // authenticated checkpoint disappeared after review.
+    std::fs::remove_file(root.join("stable.json"))?;
+    assert!(explicit(&root, &plan, &control, &b"abc"[..], || Ok(110)).is_err());
     assert!(ma_store::current(&root, &control)?.is_none());
     Ok(())
 }
@@ -338,6 +344,7 @@ fn signed_check_review_install_update_offline_and_rollback() -> Result<()> {
     let old = explicit(&root, &plan, &control, &initial[..], || Ok(110))?;
     assert!(check(1, "0.1.0", initial, &first, true)?.is_current());
     let next = check(2, "0.2.0", update, &second, true)?;
+    assert_eq!(next.url(), format!("{REPO}/download/v0.2.0/{second}"));
     assert!(next.can_auto_update());
     assert!(!next.is_first_install());
     assert!(check(1, "0.1.0", initial, &first, true).is_err());
@@ -397,49 +404,21 @@ fn signed_check_review_install_update_offline_and_rollback() -> Result<()> {
 }
 
 #[test]
-fn independently_reviewed_bootstrap_requires_exact_name_and_digest() -> Result<()> {
+fn missing_or_invalid_index_cannot_offer_a_first_download() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    let root = dir.path().join("ma-client");
     let control = Control {
         cancel: &AtomicBool::new(false),
         progress: &|_, _| {},
     };
-    let mut pin = Pin {
-        target: ma_store::host_target()?,
-        release: "0.1.0",
-        size: 3,
-        name: "bad.exe",
-        notes: "Test release",
-        commit: "0123456789012345678901234567890123456789",
-        digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    let error = check_with(&root, &control, || Ok(None)).unwrap_err();
+    assert!(error.to_string().contains("No signed MA Client index"));
+    assert!(check_with(&root, &control, || anyhow::bail!("offline")).is_err());
+    let invalid = SignedIndex {
+        doc: b"{}".to_vec(),
+        sig: vec![0; 64],
     };
-    assert!(bootstrap(dir.path(), &control, &pin).is_err());
-    pin.name = if cfg!(windows) {
-        "eq-client-v0.1.0-x86_64-pc-windows-msvc.exe"
-    } else {
-        "eq-client-v0.1.0-x86_64-unknown-linux-gnu"
-    };
-    pin.target = "aarch64-pc-windows-msvc";
-    assert!(bootstrap(dir.path(), &control, &pin).is_err());
-    pin.target = ma_store::host_target()?;
-    let plan = bootstrap(dir.path(), &control, &pin)?;
-    assert!(plan.notes().contains(pin.notes));
-    preferences::save(&dir.path().join("automatic.json"), &Automatic::Legacy(true))?;
-    assert!(
-        apply(
-            Approval::Automatic,
-            dir.path(),
-            &plan,
-            &control,
-            &b"abc"[..],
-            now
-        )
-        .is_err()
-    );
-    assert!(ma_store::current(dir.path(), &control)?.is_none());
-    assert!(!plan.can_auto_update());
-    assert!(explicit(dir.path(), &plan, &control, &b"bad"[..], now).is_err());
-    let path = explicit(dir.path(), &plan, &control, &b"abc"[..], now)?;
-    assert_eq!(std::fs::read(path)?, b"abc");
-    assert!(bootstrap(dir.path(), &control, &pin).is_err());
+    assert!(check_with(&root, &control, || Ok(Some(invalid))).is_err());
+    assert!(!root.exists());
     Ok(())
 }
