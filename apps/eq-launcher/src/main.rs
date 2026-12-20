@@ -280,6 +280,7 @@ impl Catalog {
             if options.peek().is_none() {
                 continue;
             }
+            let normal_height = ui.spacing().interact_size.y;
             ui.spacing_mut().interact_size.y = 22.;
             let mut toggles = Vec::new();
             field(ui, label, |ui| {
@@ -314,6 +315,7 @@ impl Catalog {
                     }
                 })
             });
+            ui.spacing_mut().interact_size.y = normal_height;
             for (index, enabled) in toggles {
                 if self.set_extra(index, enabled) {
                     ui.ctx()
@@ -362,7 +364,7 @@ fn entry(
             if featured {
                 button = egui::Button::new(RichText::new(action).strong().color(INK)).fill(GOLD);
             }
-            clicked = ui.add_sized([142., 38.], button).clicked();
+            clicked = ui.add_sized([142., BUTTON_HEIGHT], button).clicked();
         });
     });
     clicked
@@ -674,7 +676,7 @@ impl Launcher {
                 .add_enabled(
                     ready
                         && (self.donor.is_some() || (!self.local_repair && self.bundle.is_some())),
-                    egui::Button::new("Preview repair").min_size(egui::vec2(132., 34.)),
+                    egui::Button::new("Preview repair").min_size(egui::vec2(132., BUTTON_HEIGHT)),
                 )
                 .clicked()
             {
@@ -691,7 +693,7 @@ impl Launcher {
                     .add_enabled(
                         ready,
                         egui::Button::new("Preview graphics change")
-                            .min_size(egui::vec2(172., 34.)),
+                            .min_size(egui::vec2(172., BUTTON_HEIGHT)),
                     )
                     .clicked()
             {

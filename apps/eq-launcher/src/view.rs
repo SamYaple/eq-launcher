@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub const TITANIUM_CLIENT: &str = "Titanium Client";
 pub const MA_CLIENT: &str = "MA Client";
+pub const BUTTON_HEIGHT: f32 = 30.;
 
 pub const GOLD: Color32 = Color32::from_rgb(240, 201, 130);
 pub const MINT: Color32 = Color32::from_rgb(129, 220, 191);
@@ -33,7 +34,7 @@ pub fn theme(ctx: &egui::Context) {
         s.spacing.item_spacing = vec2(8., 6.);
         s.spacing.icon_spacing = 8.;
         s.spacing.button_padding = vec2(11., 5.);
-        s.spacing.interact_size.y = 28.;
+        s.spacing.interact_size.y = BUTTON_HEIGHT;
         s.spacing.window_margin = egui::Margin::same(16);
         let v = &mut s.visuals;
         let rgb = Color32::from_rgb;
@@ -445,7 +446,7 @@ pub fn primary(ui: &mut Ui, label: &str, enabled: bool) -> bool {
         egui::Button::new(RichText::new(label).strong().color(INK))
             .fill(GOLD)
             .corner_radius(6)
-            .min_size(egui::vec2(132., 34.)),
+            .min_size(egui::vec2(132., BUTTON_HEIGHT)),
     )
     .clicked()
 }
@@ -490,7 +491,7 @@ pub fn folder(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bool {
                 |p| p.display().to_string(),
             );
             ui.allocate_ui_with_layout(
-                egui::vec2(space, 30.),
+                egui::vec2(space, BUTTON_HEIGHT),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.set_min_width(space);
@@ -499,7 +500,7 @@ pub fn folder(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bool {
                 },
             );
             if ui
-                .add_sized([90., 30.], egui::Button::new("Browse"))
+                .add_sized([90., BUTTON_HEIGHT], egui::Button::new("Browse"))
                 .clicked()
                 && let Some(p) = rfd::FileDialog::new().set_title(label).pick_folder()
             {
@@ -509,6 +510,30 @@ pub fn folder(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bool {
         })
     });
     changed
+}
+
+#[test]
+fn primary_and_secondary_buttons_share_vertical_bounds() {
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let mut secondary = egui::Rect::NOTHING;
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.horizontal(|ui| {
+            secondary = ui.button("Not now").rect;
+            primary(ui, "Save choice", true);
+        });
+    });
+    out.textures_delta.clear();
+    let primary = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == GOLD => Some(r.rect),
+            _ => None,
+        })
+        .expect("primary button");
+    assert_eq!(secondary.height(), BUTTON_HEIGHT);
+    assert_eq!(primary.y_range(), secondary.y_range());
 }
 
 #[test]
