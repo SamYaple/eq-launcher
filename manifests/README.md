@@ -28,17 +28,22 @@ $target
 ```
 
 Select `demo.json` and profile `classic`. The target has both required Classic
-files. Each optional component in revision `demo-2` can be selected independently.
+files. Each optional component in revision `demo-3` can be selected independently.
 
 | Choice | Component ID | Additional paths |
 | --- | --- | --- |
 | Luclin | `luclin` | `shared.dat`, `luclin.dat` |
 | Atlas map pack | `maps` | `maps/demo.txt` |
 | Landmarks map pack | `maps-labels` | `maps/demo_1.txt` |
-| Amber skin | `skin-amber` | `uifiles/amber/demo.xml` |
-| Slate skin | `skin-slate` | `uifiles/slate/demo.xml` |
+| DuxaUI (demo) | `skin-duxaui` | `uifiles/demo-duxaui/demo.xml` |
+| Rustle/4K (demo) | `skin-rustle-4k` | `uifiles/demo-rustle-4k/demo.xml` |
 
-Try selecting Landmarks and Slate. Only those two additional files should be
+The two EQ UI examples use synthetic files under separate `uifiles/`
+directories. Neither package is bundled. You can select both to test
+installation without changing the active interface. Graphics packs are
+separate texture replacements.
+
+Try selecting Landmarks and Rustle/4K (demo). Only those two additional files should be
 missing. Add Atlas to see the customized map, then check that repair preserves
 it. Selecting both skins and both packs with Luclin includes all eight files.
 Each donor file's payload is the exact ASCII spelling of its manifest path,

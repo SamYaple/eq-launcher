@@ -553,14 +553,14 @@ mod tests {
     #[test]
     fn graphics_layers_are_confined_to_texture_paths() {
         let mut doc = demo();
-        let id = "skin-amber";
+        let id = "skin-duxaui";
         let e = doc["files"]
             .as_array_mut()
             .unwrap()
             .iter_mut()
             .find(|f| f["component"] == id)
             .unwrap();
-        e["path"] = json!("graphics/packs/skin-amber/example.s3d/stone.bmp");
+        e["path"] = json!("graphics/packs/skin-duxaui/example.s3d/stone.bmp");
         assert!(check(&doc, &[id]).is_err());
         let c = doc["components"]
             .as_array_mut()
@@ -571,10 +571,10 @@ mod tests {
         c["graphics"] = json!(true);
         assert!(check(&doc, &[id]).is_ok());
         for path in [
-            "graphics/packs/skin-amber/zone.s3d",
-            "graphics/packs/skin-amber/map.wld",
-            "graphics/packs/skin-amber/uifiles/default/skin.dds",
-            "graphics/packs/skin-amber/eqgame.exe",
+            "graphics/packs/skin-duxaui/zone.s3d",
+            "graphics/packs/skin-duxaui/map.wld",
+            "graphics/packs/skin-duxaui/uifiles/default/skin.dds",
+            "graphics/packs/skin-duxaui/eqgame.exe",
             "graphics/packs/other-pack/stone.bmp",
             "stone.bmp",
         ] {
@@ -594,11 +594,17 @@ mod tests {
         assert_eq!(profiles(DEMO).unwrap(), ["classic"]);
         assert_eq!(
             options(DEMO, "classic").unwrap(),
-            ["luclin", "maps", "maps-labels", "skin-amber", "skin-slate"]
+            [
+                "luclin",
+                "maps",
+                "maps-labels",
+                "skin-duxaui",
+                "skin-rustle-4k"
+            ]
         );
         let classic = check(&demo(), &[]).unwrap();
         assert_eq!(classic.generation, "titanium");
-        assert_eq!(classic.revision, "demo-2");
+        assert_eq!(classic.revision, "demo-3");
         assert_eq!(
             classic
                 .files
@@ -614,8 +620,8 @@ mod tests {
                 "maps/demo.txt",
                 "maps/demo_1.txt",
                 "shared.dat",
-                "uifiles/amber/demo.xml",
-                "uifiles/slate/demo.xml"
+                "uifiles/demo-duxaui/demo.xml",
+                "uifiles/demo-rustle-4k/demo.xml"
             ]
         );
         let expanded = check(&demo(), &["luclin"]).unwrap();
@@ -632,8 +638,8 @@ mod tests {
             [
                 "maps/demo.txt",
                 "maps/demo_1.txt",
-                "uifiles/amber/demo.xml",
-                "uifiles/slate/demo.xml"
+                "uifiles/demo-duxaui/demo.xml",
+                "uifiles/demo-rustle-4k/demo.xml"
             ]
         );
     }
@@ -643,8 +649,12 @@ mod tests {
         for (id, path, kind) in [
             ("maps", "maps/demo.txt", Kind::Map),
             ("maps-labels", "maps/demo_1.txt", Kind::Map),
-            ("skin-amber", "uifiles/amber/demo.xml", Kind::Skin),
-            ("skin-slate", "uifiles/slate/demo.xml", Kind::Skin),
+            ("skin-duxaui", "uifiles/demo-duxaui/demo.xml", Kind::Skin),
+            (
+                "skin-rustle-4k",
+                "uifiles/demo-rustle-4k/demo.xml",
+                Kind::Skin,
+            ),
         ] {
             let selected = check(&demo(), &[id]).unwrap();
             assert_eq!(selected.files.len(), 3);
@@ -652,7 +662,7 @@ mod tests {
             assert_eq!(selected.files[2].path, path);
             assert_eq!(selected.files[2].kind, kind);
         }
-        let pair = check(&demo(), &["maps-labels", "skin-slate"]).unwrap();
+        let pair = check(&demo(), &["maps-labels", "skin-rustle-4k"]).unwrap();
         assert_eq!(pair.files.len(), 4);
         assert_eq!(
             pair.excluded,
@@ -660,14 +670,20 @@ mod tests {
                 "luclin.dat",
                 "maps/demo.txt",
                 "shared.dat",
-                "uifiles/amber/demo.xml"
+                "uifiles/demo-duxaui/demo.xml"
             ]
         );
     }
 
     #[test]
     fn demo_contents_with_all_optional_layers() {
-        let mut extras = vec!["luclin", "maps", "maps-labels", "skin-amber", "skin-slate"];
+        let mut extras = vec![
+            "luclin",
+            "maps",
+            "maps-labels",
+            "skin-duxaui",
+            "skin-rustle-4k",
+        ];
         let all = check(&demo(), &extras).unwrap();
         extras.reverse();
         extras.push("luclin");

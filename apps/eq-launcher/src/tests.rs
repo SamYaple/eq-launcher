@@ -34,8 +34,8 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
     let source = temp.path().join("EQ donor");
     let target = temp.path().join("EQ target");
     fs::create_dir_all(source.join("maps"))?;
-    fs::create_dir_all(source.join("uifiles/amber"))?;
-    fs::create_dir_all(source.join("uifiles/slate"))?;
+    fs::create_dir_all(source.join("uifiles/demo-duxaui"))?;
+    fs::create_dir_all(source.join("uifiles/demo-rustle-4k"))?;
     fs::create_dir_all(target.join("maps"))?;
     for path in [
         "core.dat",
@@ -44,8 +44,8 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
         "shared.dat",
         "maps/demo.txt",
         "maps/demo_1.txt",
-        "uifiles/amber/demo.xml",
-        "uifiles/slate/demo.xml",
+        "uifiles/demo-duxaui/demo.xml",
+        "uifiles/demo-rustle-4k/demo.xml",
     ] {
         fs::write(source.join(path), path)?;
     }

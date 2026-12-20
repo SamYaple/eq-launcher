@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": "demo-2",
+  "revision": "demo-3",
   "generation": "titanium",
   "profiles": [
     {
@@ -14,8 +14,8 @@
         "luclin",
         "maps",
         "maps-labels",
-        "skin-amber",
-        "skin-slate"
+        "skin-duxaui",
+        "skin-rustle-4k"
       ]
     }
   ],
@@ -51,12 +51,12 @@
       "label": "Landmarks"
     },
     {
-      "id": "skin-amber",
-      "label": "Amber"
+      "id": "skin-duxaui",
+      "label": "DuxaUI (demo)"
     },
     {
-      "id": "skin-slate",
-      "label": "Slate"
+      "id": "skin-rustle-4k",
+      "label": "Rustle/4K (demo)"
     }
   ],
   "files": [
@@ -103,18 +103,18 @@
       "sha256": "00fb6022d5e43322f0832b918c8d6d2c415eb8f04d16aaa5c99bc7f1853a65c7"
     },
     {
-      "path": "uifiles/amber/demo.xml",
-      "component": "skin-amber",
+      "path": "uifiles/demo-duxaui/demo.xml",
+      "component": "skin-duxaui",
       "kind": "skin",
-      "size": 22,
-      "sha256": "24100a3d6ad61859aa0d46993e2b53e55c1bfcd3479349955d751bad9507c4d7"
+      "size": 28,
+      "sha256": "618c20ba167922552d1655095a5b7cd328d631ec6df3769c20dc35fdc536e847"
     },
     {
-      "path": "uifiles/slate/demo.xml",
-      "component": "skin-slate",
+      "path": "uifiles/demo-rustle-4k/demo.xml",
+      "component": "skin-rustle-4k",
       "kind": "skin",
-      "size": 22,
-      "sha256": "dd74acd9ef7bd6d9f05985bddcf17c3d6deafcfafa3c4b863083fd35d7583f33"
+      "size": 31,
+      "sha256": "e2dc6a9a58ceebc1fba4773710db3e36f0f5b98305865215a91e2c048e033532"
     }
   ]
 }
