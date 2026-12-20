@@ -15,6 +15,9 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $donor = Join-Path $root donor
 $target = Join-Path $root target
 foreach ($file in $demo.files) {
+    # Original-client variants reuse the corresponding native pack bytes.
+    # Leave the donor's root demo.dds at stock.
+    if ($file.component.StartsWith('legacy-')) { continue }
     $path = Join-Path $donor $file.path
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
     [IO.File]::WriteAllText($path, $file.path, [Text.Encoding]::ASCII)
@@ -22,32 +25,39 @@ foreach ($file in $demo.files) {
 [void][IO.Directory]::CreateDirectory((Join-Path $target maps))
 Copy-Item -LiteralPath (Join-Path $donor core.dat) -Destination $target
 Copy-Item -LiteralPath (Join-Path $donor classic.dat) -Destination $target
+Copy-Item -LiteralPath (Join-Path $donor demo.dds) -Destination $target
 [IO.File]::WriteAllText((Join-Path $target maps/demo.txt), "custom")
 $donor
 $target
 ```
 
-Select `demo.json` and profile `classic`. The target has both required Classic
-files. Each optional component in revision `demo-3` can be selected independently.
+Select `demo.json` and profile `classic` for the Rust client. The target has
+both required Classic files. The `classic-original` profile for `eqgame.exe`
+also requires the stock `demo.dds` texture. Both profiles in revision `demo-3`
+offer these optional components.
 
 | Choice | Component ID | Additional paths |
 | --- | --- | --- |
 | Luclin | `luclin` | `shared.dat`, `luclin.dat` |
-| Atlas map pack | `maps` | `maps/demo.txt` |
-| Landmarks map pack | `maps-labels` | `maps/demo_1.txt` |
+| Brewall's (demo) | `maps` | `maps/demo.txt` |
+| Good's (demo) | `maps-labels` | `maps/demo_1.txt` |
 | DuxaUI (demo) | `skin-duxaui` | `uifiles/demo-duxaui/demo.xml` |
 | Rustle/4K (demo) | `skin-rustle-4k` | `uifiles/demo-rustle-4k/demo.xml` |
+| EQ Classic HD (demo) | `eq-classic-hd` | `graphics/packs/eq-classic-hd/demo.dds` |
+| Highres 4X HD (demo) | `highres-4x-hd` | `graphics/packs/highres-4x-hd/demo.dds` |
 
 The two EQ UI examples use synthetic files under separate `uifiles/`
 directories. Neither package is bundled. You can select both to test
 installation without changing the active interface. Graphics packs are
 separate texture replacements.
 
-Try selecting Landmarks and Rustle/4K (demo). Only those two additional files should be
-missing. Add Atlas to see the customized map, then check that repair preserves
-it. Selecting both skins and both packs with Luclin includes all eight files.
-Each donor file's payload is the exact ASCII spelling of its manifest path,
-with forward slashes and no final newline.
+Try selecting Good's (demo) and Rustle/4K (demo). Only those two additional
+files should be missing. Add Brewall's (demo) to see the customized map, then
+check that repair preserves it. Selecting all seven options in `classic`
+includes ten files. The example uses synthetic data only. Each donor file
+contains the ASCII spelling of its source path with forward slashes and no
+final newline. The labels identify examples and no third-party packs are
+bundled.
 
 ## Map inventory
 
@@ -58,11 +68,11 @@ give each pack a stable subdirectory and keep the normal zone filenames.
 ```text
 maps/demo.txt
 maps/demo_4.txt
-maps/packs/atlas/demo.txt
-maps/packs/atlas/demo_4.txt
-maps/packs/atlas/demo_10.txt
-maps/packs/landmarks/demo.txt
-maps/packs/landmarks/demo_4.txt
+maps/packs/brewall/demo.txt
+maps/packs/brewall/demo_4.txt
+maps/packs/brewall/demo_10.txt
+maps/packs/good/demo.txt
+maps/packs/good/demo_4.txt
 ```
 
 The pack ID is the directory name immediately under `maps/packs/`. Start with
@@ -83,17 +93,18 @@ single directory, `demo_04.txt` and `demo_4.txt` are ambiguous and rejected.
 
 Native launch integration is pending. The launcher will pass repeated
 `--map-pack <pack-id>` arguments in the user's explicit draw order, independent
-of inventory sorting. For example, `--map-pack landmarks --map-pack atlas`
-would draw Landmarks first, then Atlas. Without a selection, read conventional
+of inventory sorting. For example, `--map-pack good --map-pack brewall`
+would draw Good's first, then Brewall's. Without a selection, read conventional
 `maps/` files. With selected packs, fall back to conventional files only when
 none of those packs provides the zone. Keep the supplied map files read-only.
 Store user edits and visibility preferences separately.
 
 ## Graphics packs
 
-Open `graphics-demo.json` to test texture packs separately from UI skins.
 Mark a component with `"graphics": true` to display it under **Graphics
-packs**. The examples are synthetic byte strings for verification only.
+packs**. The Rust client allows multiple packs. The original client allows
+one pack or none. Clear the selected checkbox to choose stock textures.
+The examples are synthetic byte strings for verification only.
 
 For a native profile, use kind `skin` and put each BMP, DDS or PNG under
 `graphics/packs/<component-id>/`. Preserve the original relative path,
@@ -103,12 +114,23 @@ in one particular archive. A pack cannot replace a whole archive, geometry
 or a UI skin through this mechanism. The planned native client will resolve
 ordered pack selections at texture load time. Runtime activation is pending.
 
-For an original-client profile, use kind `required` at the existing asset
-path and explicitly require and override its base component. The selected
-overlay determines what a scan expects. The launcher refuses conflicting
-replacement bytes and preserves any existing files. Applying in-place
-replacements and restoring the prior versions require a future backup and
-recovery workflow. Allowing a difference never approves an overwrite.
+For the original client, use kind `required` at the existing asset path
+and explicitly require and override its base component. In `classic-original`,
+`legacy-eq-classic-hd` and `legacy-highres-4x-hd` each override
+`stock-texture` at `demo.dds`. The selected pack determines the expected
+bytes at that path. Its cached variant lives at `graphics/packs/<id>/<rel>`,
+where `<id>` omits the `legacy-` prefix and `<rel>` is the original asset
+path. The stock backup belongs at `.eq-launcher-graphics/original/<rel>`.
+For example, the Highres variant uses `graphics/packs/highres-4x-hd/demo.dds`
+and the stock backup uses `.eq-launcher-graphics/original/demo.dds`.
+Keep these files separate. Allowing a difference never approves an overwrite.
+
+Open `graphics-demo.json` for a smaller test with the same graphics labels.
+Its `native` profile keeps the short IDs `bright` and `dark`, and `legacy`
+uses `legacy-bright` and `legacy-dark` at `example.dds`. To create its donor,
+run the first example with `manifests/graphics-demo.json` and stop after the
+`foreach` loop. Create an empty target folder and copy only `example.dds`
+from the donor to start at stock.
 
 ## Schema 1
 

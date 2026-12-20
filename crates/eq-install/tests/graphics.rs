@@ -19,6 +19,35 @@ fn control() -> Control<'static> {
 }
 
 #[test]
+fn classic_profiles_share_variant_bytes_and_keep_a_distinct_stock_texture() -> anyhow::Result<()> {
+    let demo = include_bytes!("../../../manifests/demo.json");
+    let ids = ["eq-classic-hd", "highres-4x-hd"];
+    let native = manifest::resolve(demo, "classic", &ids.map(String::from))?;
+    let stock = manifest::resolve(demo, "classic-original", &[])?;
+    let base = stock.files.iter().find(|f| f.path == "demo.dds").unwrap();
+    assert_eq!(base.component, "stock-texture");
+    let tmp = tempfile::tempdir()?;
+    let payload = tmp.path().join("demo.dds");
+    fs::write(&payload, &base.path)?;
+    assert_eq!(eq_install::hash_file(&payload, &control())?, base.sha256);
+    for id in ids {
+        let original = manifest::resolve(demo, "classic-original", &[format!("legacy-{id}")])?;
+        let selected = original.files.iter().find(|f| f.path == base.path).unwrap();
+        let cached = native.files.iter().find(|f| f.component == id).unwrap();
+        assert_eq!(selected.component, format!("legacy-{id}"));
+        assert_eq!(selected.kind, Kind::Required);
+        assert_eq!(cached.kind, Kind::Skin);
+        assert_eq!(cached.path, format!("graphics/packs/{id}/demo.dds"));
+        assert_eq!(selected.size, cached.size);
+        assert_eq!(selected.sha256, cached.sha256);
+        assert_ne!(selected.sha256, base.sha256);
+        fs::write(&payload, &cached.path)?;
+        assert_eq!(eq_install::hash_file(&payload, &control())?, cached.sha256);
+    }
+    Ok(())
+}
+
+#[test]
 fn native_packs_install_together_without_changing_base_files() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
@@ -131,7 +160,7 @@ fn legacy_conflicts_fail_in_either_order_and_packs_are_profile_specific() {
         let error = manifest::resolve(DEMO, "legacy", &[first.into(), second.into()])
             .unwrap_err()
             .to_string();
-        for detail in ["Bright", "Dark", BASE] {
+        for detail in ["EQ Classic HD (demo)", "Highres 4X HD (demo)", BASE] {
             assert!(error.contains(detail), "{error}");
         }
     }

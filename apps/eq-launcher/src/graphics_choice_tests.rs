@@ -52,7 +52,7 @@ fn original_switches_graphics_and_can_return_to_stock_without_losing_maps() -> R
     doc["components"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"id":"atlas","label":"Atlas"}));
+        .push(json!({"id":"atlas","label":"Brewall's (demo)"}));
     doc["profiles"][1]["optional"]
         .as_array_mut()
         .unwrap()
@@ -67,20 +67,20 @@ fn original_switches_graphics_and_can_return_to_stock_without_losing_maps() -> R
     let out = frame(&mut catalog, &ctx, vec![]);
     label(&out, "Original eqgame.exe");
     label(&out, "Choose one or none");
-    click(&mut catalog, &ctx, "Atlas");
-    click(&mut catalog, &ctx, "Bright");
+    click(&mut catalog, &ctx, "Brewall's (demo)");
+    click(&mut catalog, &ctx, "EQ Classic HD (demo)");
     assert_eq!(
         catalog.extras,
         BTreeSet::from(["atlas".into(), "legacy-bright".into()])
     );
-    let switched = click(&mut catalog, &ctx, "Dark");
+    let switched = click(&mut catalog, &ctx, "Highres 4X HD (demo)");
     assert!(switched.platform_output.num_completed_passes > 1);
     assert_eq!(
         catalog.extras,
         BTreeSet::from(["atlas".into(), "legacy-dark".into()])
     );
     assert!(catalog.conflict.is_none());
-    click(&mut catalog, &ctx, "Dark");
+    click(&mut catalog, &ctx, "Highres 4X HD (demo)");
     assert_eq!(catalog.extras, BTreeSet::from(["atlas".into()]));
     assert!(
         catalog
@@ -101,8 +101,8 @@ fn native_accepts_multiple_packs_and_profile_switches_refresh_the_rule() -> Resu
     let out = frame(&mut catalog, &ctx, vec![]);
     label(&out, "Rust client");
     label(&out, "Select any");
-    click(&mut catalog, &ctx, "Bright");
-    click(&mut catalog, &ctx, "Dark");
+    click(&mut catalog, &ctx, "EQ Classic HD (demo)");
+    click(&mut catalog, &ctx, "Highres 4X HD (demo)");
     assert_eq!(
         catalog.extras,
         BTreeSet::from(["bright".into(), "dark".into()])

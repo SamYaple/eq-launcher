@@ -34,17 +34,17 @@
     },
     {
       "id": "bright",
-      "label": "Bright",
+      "label": "EQ Classic HD (demo)",
       "graphics": true
     },
     {
       "id": "dark",
-      "label": "Dark",
+      "label": "Highres 4X HD (demo)",
       "graphics": true
     },
     {
       "id": "legacy-bright",
-      "label": "Bright",
+      "label": "EQ Classic HD (demo)",
       "graphics": true,
       "requires": [
         "base"
@@ -55,7 +55,7 @@
     },
     {
       "id": "legacy-dark",
-      "label": "Dark",
+      "label": "Highres 4X HD (demo)",
       "graphics": true,
       "requires": [
         "base"

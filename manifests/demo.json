@@ -15,7 +15,27 @@
         "maps",
         "maps-labels",
         "skin-duxaui",
-        "skin-rustle-4k"
+        "skin-rustle-4k",
+        "eq-classic-hd",
+        "highres-4x-hd"
+      ]
+    },
+    {
+      "id": "classic-original",
+      "server": "eqemu",
+      "executable": "original",
+      "components": [
+        "classic",
+        "stock-texture"
+      ],
+      "optional": [
+        "luclin",
+        "maps",
+        "maps-labels",
+        "skin-duxaui",
+        "skin-rustle-4k",
+        "legacy-eq-classic-hd",
+        "legacy-highres-4x-hd"
       ]
     }
   ],
@@ -44,11 +64,11 @@
     },
     {
       "id": "maps",
-      "label": "Atlas"
+      "label": "Brewall's (demo)"
     },
     {
       "id": "maps-labels",
-      "label": "Landmarks"
+      "label": "Good's (demo)"
     },
     {
       "id": "skin-duxaui",
@@ -57,6 +77,41 @@
     {
       "id": "skin-rustle-4k",
       "label": "Rustle/4K (demo)"
+    },
+    {
+      "id": "stock-texture"
+    },
+    {
+      "id": "eq-classic-hd",
+      "label": "EQ Classic HD (demo)",
+      "graphics": true
+    },
+    {
+      "id": "highres-4x-hd",
+      "label": "Highres 4X HD (demo)",
+      "graphics": true
+    },
+    {
+      "id": "legacy-eq-classic-hd",
+      "label": "EQ Classic HD (demo)",
+      "graphics": true,
+      "requires": [
+        "stock-texture"
+      ],
+      "overrides": [
+        "stock-texture"
+      ]
+    },
+    {
+      "id": "legacy-highres-4x-hd",
+      "label": "Highres 4X HD (demo)",
+      "graphics": true,
+      "requires": [
+        "stock-texture"
+      ],
+      "overrides": [
+        "stock-texture"
+      ]
     }
   ],
   "files": [
@@ -115,6 +170,41 @@
       "kind": "skin",
       "size": 31,
       "sha256": "e2dc6a9a58ceebc1fba4773710db3e36f0f5b98305865215a91e2c048e033532"
+    },
+    {
+      "path": "demo.dds",
+      "component": "stock-texture",
+      "kind": "required",
+      "size": 8,
+      "sha256": "229e154b610573206d924dbe5576699adb8a3114b5b51d7904af6bb4af152c23"
+    },
+    {
+      "path": "graphics/packs/eq-classic-hd/demo.dds",
+      "component": "eq-classic-hd",
+      "kind": "skin",
+      "size": 37,
+      "sha256": "4e3b07ea2ea4fe6ff1453f770350701d700f3022d1ba287fc57985bbc37ee0ac"
+    },
+    {
+      "path": "graphics/packs/highres-4x-hd/demo.dds",
+      "component": "highres-4x-hd",
+      "kind": "skin",
+      "size": 37,
+      "sha256": "ccdc30b4dab35b887eb2bd29bab7e5da4dfc6930c41c9c93085c4c109cccc01f"
+    },
+    {
+      "path": "demo.dds",
+      "component": "legacy-eq-classic-hd",
+      "kind": "required",
+      "size": 37,
+      "sha256": "4e3b07ea2ea4fe6ff1453f770350701d700f3022d1ba287fc57985bbc37ee0ac"
+    },
+    {
+      "path": "demo.dds",
+      "component": "legacy-highres-4x-hd",
+      "kind": "required",
+      "size": 37,
+      "sha256": "ccdc30b4dab35b887eb2bd29bab7e5da4dfc6930c41c9c93085c4c109cccc01f"
     }
   ]
 }
