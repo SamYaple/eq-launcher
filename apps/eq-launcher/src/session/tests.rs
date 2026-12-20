@@ -6,6 +6,41 @@ use egui::Key::{Enter, Tab};
 use std::{fs, process::Command};
 
 #[test]
+fn proxy_toggle_preserves_play_layout_and_never_launches() {
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let mut session = Session::default();
+    let frame = |s: &mut Session, checked| {
+        s.use_sso = checked;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(545.);
+            assert_eq!(s.draw(ui, "Not checked", true), Action::Stay);
+        });
+        out.textures_delta.clear();
+        let find = |label: &str| {
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        for obsolete in ["Choose proxy", "Install proxy", "Review launch"] {
+            assert!(find(obsolete).is_none());
+        }
+        [
+            "Verify files",
+            "Original eqgame.exe",
+            "Use P99 Login Proxy",
+            "Launch EQ",
+        ]
+        .map(|label| find(label).unwrap_or_else(|| panic!("Missing {label}")))
+    };
+    let before = frame(&mut session, false);
+    assert_eq!(before, frame(&mut session, true));
+    assert_eq!(before, frame(&mut session, false));
+    assert!(session.game.is_none() && session.proxy_child.is_none());
+}
+
+#[test]
 fn resume_shows_play_without_restoring_readiness_or_starting_a_launch() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut session = Session::default();
@@ -142,7 +177,7 @@ fn one_call(exe: &Path, cwd: &Path, args: &[&std::ffi::OsStr]) -> Result<()> {
 
 #[cfg(windows)]
 #[test]
-fn background_then_explicit_readiness_and_separate_play_confirmation() -> Result<()> {
+fn background_then_explicit_readiness_and_direct_launch() -> Result<()> {
     let mut f = Fixture::new(false)?;
     let s = &mut f.session;
     s.ask(s.preview_background());
@@ -153,14 +188,11 @@ fn background_then_explicit_readiness_and_separate_play_confirmation() -> Result
 
     let original = s.root.join("eqgame.exe");
     s.ready = true;
-    s.ask(s.preview_game());
-    confirm(s, false); // Enter defaults to Cancel.
     assert!(s.game.is_none() && !original.with_extension("calls").exists());
-    s.ask(s.preview_game());
-    confirm(s, true);
+    s.launch_game()?;
     assert!(s.active() && !s.ready);
     let pid = s.game.as_ref().unwrap().id();
-    s.answer(true)?; // A repeated event cannot reuse the consumed approval.
+    assert!(s.launch_game().is_err());
     assert_eq!(s.game.as_ref().unwrap().id(), pid);
     assert!(s.preview_game().is_err() && s.preview_background().is_err());
 
@@ -218,22 +250,21 @@ fn changed_proxy_settings_invalidate_background_approval() -> Result<()> {
 
 #[cfg(windows)]
 #[test]
-fn changed_route_or_settings_invalidates_original_game_approval() -> Result<()> {
+fn changed_route_or_settings_prevents_original_game_launch() -> Result<()> {
     let mut f = Fixture::new(false)?;
     f.session.ready = true;
-    f.session.ask(f.session.preview_game());
+    let (plan, settings) = f.session.preview_game()?;
     f.configure(true)?;
-    assert!(f.session.answer(true).is_err());
+    assert!(f.session.start_game(plan, settings).is_err());
     assert!(f.session.review.is_none() && f.session.game.is_none());
     f.configure(false)?;
     f.session.ready = true;
-    f.session.ask(f.session.preview_game());
-    assert!(f.session.review.is_some());
+    let (plan, settings) = f.session.preview_game()?;
     fs::write(
         f.session.root.join("eqhost.txt"),
         "[LoginServer]\nHost=127.0.0.1:6999\n",
     )?;
-    assert!(f.session.answer(true).is_err());
+    assert!(f.session.start_game(plan, settings).is_err());
     assert!(f.session.review.is_none() && f.session.game.is_none());
     f.session.ready = true;
     assert!(f.session.preview_game().is_err());
@@ -249,24 +280,17 @@ fn rust_client_launch_is_a_separate_non_sso_decision() -> Result<()> {
     let s = &mut f.session;
     s.native = Some(f.client.clone());
     s.ready = true;
-    let Review::Game(plan, _) = s.preview_game()? else {
-        panic!()
-    };
+    let (plan, _) = s.preview_game()?;
     assert_eq!(
         plan.native_mode(),
         Some(play::NativeMode::Proxy("127.0.0.1:6998".parse()?))
     );
     s.use_sso = false;
     s.ready = false;
-    let Review::Game(plan, _) = s.preview_game()? else {
-        panic!()
-    };
+    let (plan, _) = s.preview_game()?;
     assert_eq!(plan.native_mode(), Some(play::NativeMode::P99));
-    s.ask(s.preview_game());
-    confirm(s, false);
     assert!(s.game.is_none());
-    s.ask(s.preview_game());
-    confirm(s, true);
+    s.launch_game()?;
     assert!(s.game.as_mut().unwrap().wait()?.success());
     s.poll(&egui::Context::default());
     assert!(!s.active() && s.proxy_child.is_none());

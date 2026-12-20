@@ -51,6 +51,26 @@ fn fixture(dir: &Path, bytes: &[u8], zipped: bool) -> Result<Plan> {
 }
 
 #[test]
+fn reuse_only_an_intact_pinned_executable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let plan = fixture(&dir.path().canonicalize()?, DATA, false)?;
+    let root = plan.destination();
+    let check = || verified_copy(root, &plan.release.executable, &control());
+    assert_eq!(check()?, None);
+    let exe = install(&plan, 0, &control())?;
+    let settings = root.join("proxyconfig.ini");
+    fs::write(&settings, b"keep")?;
+    assert_eq!(check()?.as_ref(), Some(&exe));
+    fs::write(&exe, b"xyz")?;
+    assert!(check().is_err());
+    assert_eq!(fs::read(&exe)?, b"xyz");
+    fs::remove_file(&exe)?;
+    assert!(check().is_err());
+    assert_eq!(fs::read(settings)?, b"keep");
+    Ok(())
+}
+
+#[test]
 fn fresh_install_has_only_the_expected_file_and_no_reinstall() -> Result<()> {
     for (bytes, zipped) in [(zip(&[MEMBER])?, true), (DATA.to_vec(), false)] {
         let dir = tempfile::tempdir()?;

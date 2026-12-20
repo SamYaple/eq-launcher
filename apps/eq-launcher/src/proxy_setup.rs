@@ -85,7 +85,7 @@ impl Review {
     }
 }
 
-struct Job {
+pub(super) struct Job {
     cancel: Arc<AtomicBool>,
     percent: Arc<AtomicUsize>,
     result: mpsc::Receiver<Result<PathBuf>>,
@@ -93,32 +93,49 @@ struct Job {
 
 impl Job {
     fn start(review: Review, game_root: PathBuf) -> Result<Self> {
+        Self::spawn(move |control| {
+            let parent = review
+                .plan
+                .destination()
+                .parent()
+                .context("Missing parent folder")?;
+            outside_game(parent, &game_root)?;
+            proxy_install::install(&review.plan, review.limit, control)
+        })
+    }
+
+    pub(super) fn managed(game_root: PathBuf) -> Result<Self> {
+        Self::spawn(move |control| {
+            let parent = eq_install::config_dir()?;
+            outside_game(&parent, &game_root)?;
+            let destination = parent.join(FOLDER);
+            if let Some(exe) = proxy_install::existing(&destination, control)
+                .context("Could not verify the existing proxy. Your files were preserved.")?
+            {
+                return Ok(exe);
+            }
+            let setup = Setup {
+                parent: Some(parent),
+                ..Default::default()
+            };
+            let review = setup.preview(&game_root, eq_install::transfer_settings_path)?;
+            proxy_install::install(&review.plan, review.limit, control)
+        })
+    }
+
+    fn spawn(run: impl FnOnce(&Control<'_>) -> Result<PathBuf> + Send + 'static) -> Result<Self> {
         let (send, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let percent = Arc::new(AtomicUsize::new(0));
         let progress = percent.clone();
         std::thread::Builder::new().spawn(move || {
-            let install = || {
-                let parent = review
-                    .plan
-                    .destination()
-                    .parent()
-                    .context("Missing parent folder")?;
-                outside_game(parent, &game_root)?;
-                proxy_install::install(
-                    &review.plan,
-                    review.limit,
-                    &Control {
-                        cancel: &stop,
-                        progress: &|done, total| {
-                            progress
-                                .store(done.saturating_mul(100) / total.max(1), Ordering::Relaxed);
-                        },
-                    },
-                )
-            };
-            let _ = send.send(install());
+            let _ = send.send(run(&Control {
+                cancel: &stop,
+                progress: &|done, total| {
+                    progress.store(done.saturating_mul(100) / total.max(1), Ordering::Relaxed);
+                },
+            }));
         })?;
         Ok(Self {
             cancel,
@@ -127,8 +144,18 @@ impl Job {
         })
     }
 
-    fn draw(&self, ui: &mut Ui) {
-        ui.label("Installing and verifying P99 Login Proxy…");
+    pub(super) fn poll(&self) -> Option<Result<PathBuf>> {
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err(anyhow::anyhow!("Proxy installer stopped unexpectedly")))
+            }
+        }
+    }
+
+    pub(super) fn draw(&self, ui: &mut Ui) {
+        ui.label("Checking and installing P99 Login Proxy…");
         let fraction = self.percent.load(Ordering::Relaxed) as f32 / 100.;
         ui.add(egui::ProgressBar::new(fraction).show_percentage());
         if self.cancel.load(Ordering::Relaxed) {
@@ -244,15 +271,9 @@ impl Setup {
 
     pub fn draw(&mut self, ui: &mut Ui, game_root: &Path) -> Option<PathBuf> {
         if let Some(job) = &self.job {
-            let result = match job.result.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Empty) => {
-                    card(ui, |ui| job.draw(ui));
-                    return None;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    Err(anyhow::anyhow!("Proxy installer stopped unexpectedly"))
-                }
+            let Some(result) = job.poll() else {
+                card(ui, |ui| job.draw(ui));
+                return None;
             };
             self.job = None;
             match result {

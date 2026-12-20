@@ -157,6 +157,32 @@ fn check_local(path: &Path, package: &Asset) -> Result<()> {
     Ok(())
 }
 
+/// Only a missing directory permits a fresh automatic install. Leave partial
+/// installs, other versions and any existing user settings untouched.
+pub fn existing(destination: &Path, control: &Control<'_>) -> Result<Option<PathBuf>> {
+    verified_copy(destination, &release()?.executable, control)
+}
+
+fn verified_copy(
+    destination: &Path,
+    asset: &Asset,
+    control: &Control<'_>,
+) -> Result<Option<PathBuf>> {
+    match fs::symlink_metadata(destination) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+        Ok(_) => {}
+    }
+    let exe = destination.join(asset.name);
+    check_local(&exe, asset)?;
+    let observed = fingerprint(&exe, control)?;
+    ensure!(
+        observed.size == asset.size && observed.sha256 == asset.sha256,
+        "The installed proxy does not match the pinned release"
+    );
+    Ok(Some(exe))
+}
+
 /// Check the location, local package size and space without writing or downloading.
 /// The SHA-256 pin is enforced on a fresh private copy before opening the package.
 pub fn preview(destination: &Path, local_package: Option<&Path>) -> Result<Plan> {

@@ -52,6 +52,31 @@ enum SelectionSource {
     Health,
 }
 
+// The old synthetic pack demo is limited to a disposable empty or sample tree.
+fn is_sample_target(root: &Path) -> bool {
+    std::fs::read_dir(root).is_ok_and(|mut entries| {
+        entries.all(|e| {
+            e.is_ok_and(|f| {
+                matches!(
+                    f.file_name().to_str(),
+                    Some(
+                        "core.dat"
+                            | "classic.dat"
+                            | "luclin.dat"
+                            | "shared.dat"
+                            | "local.ini"
+                            | "maps"
+                            | "uifiles"
+                            | "graphics"
+                            | "demo.dds"
+                            | ".eq-launcher-graphics"
+                    )
+                )
+            })
+        })
+    })
+}
+
 struct Catalog {
     bytes: Vec<u8>,
     name: String,
@@ -102,21 +127,17 @@ impl Catalog {
         Ok(Some(catalog))
     }
 
-    fn open(path: PathBuf) -> Result<Self> {
-        use std::io::Read;
-        let file = std::fs::File::open(&path)?;
-        ensure!(file.metadata()?.is_file(), "Choose a regular manifest file");
-        let mut bytes = vec![];
-        const LIMIT: u64 = 16 * 1024 * 1024;
-        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 <= LIMIT, "Manifest exceeds 16 MiB");
-        Self::load(
-            bytes,
-            path.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-        )
+    fn unavailable() -> Self {
+        Self {
+            bytes: Vec::new(),
+            name: String::new(),
+            profiles: vec![],
+            profile: String::new(),
+            single_graphics: false,
+            options: vec![],
+            extras: BTreeSet::new(),
+            conflict: Some("No matching file list is available for this installation.".into()),
+        }
     }
 
     fn selection(&self) -> Result<Selection> {
@@ -174,49 +195,46 @@ impl Catalog {
 
     fn controls(&mut self, ui: &mut Ui) -> Result<bool> {
         let mut changed = false;
-        ui.horizontal_wrapped(|ui| -> Result<()> {
-            field_name(ui, "Inventory");
-            ui.colored_label(MUTED, &self.name);
-            if ui.button("Open JSON").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Manifest", &["json"])
-                    .pick_file()
-            {
-                *self = Self::open(path)?;
-                changed = true;
-            }
-            Ok(())
-        })
-        .inner?;
-        if self.name == DEMO_NAME {
+        if self.profiles.is_empty() {
             ui.colored_label(
                 GOLD,
-                "For a real scan, open Titanium.inventory.json from your installed game.",
+                "No matching file list is available for this installation.",
             );
+            return Ok(false);
         }
-        ui.horizontal_wrapped(|ui| {
-            field_name(ui, "Profile");
-            let mut profile = self.profile.clone();
-            egui::ComboBox::from_id_salt("profile")
-                .selected_text(&profile)
-                .show_ui(ui, |ui| {
-                    for name in &self.profiles {
-                        ui.selectable_value(&mut profile, name.clone(), name);
-                    }
-                });
-            if profile != self.profile {
-                self.switch_profile(profile)?;
-                changed = true;
-            }
-            ui.colored_label(
-                MUTED,
-                if self.single_graphics {
-                    "Original eqgame.exe"
+        if self.name == DEMO_NAME {
+            ui.colored_label(GOLD, "Demo options use sample files only.");
+        }
+        field(ui, "Profile", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut profile = self.profile.clone();
+                if self.profiles.len() == 1 {
+                    ui.label(if profile == "titanium" {
+                        "EverQuest Titanium"
+                    } else {
+                        &profile
+                    });
                 } else {
-                    "Rust client"
-                },
-            );
-            Ok::<_, anyhow::Error>(())
+                    for name in &self.profiles {
+                        if choice(ui, profile == *name, name.as_str()).clicked() {
+                            profile = name.clone();
+                        }
+                    }
+                }
+                if profile != self.profile {
+                    self.switch_profile(profile)?;
+                    changed = true;
+                }
+                ui.colored_label(
+                    MUTED,
+                    if self.single_graphics {
+                        "Original eqgame.exe"
+                    } else {
+                        "Rust client"
+                    },
+                );
+                Ok::<_, anyhow::Error>(())
+            })
         })
         .inner?;
         for (kind, label) in [
@@ -242,31 +260,32 @@ impl Catalog {
             }
             ui.spacing_mut().interact_size.y = 22.;
             let mut toggles = Vec::new();
-            ui.horizontal_wrapped(|ui| {
-                field_name(ui, label);
-                if kind.is_none() {
-                    ui.colored_label(
-                        MUTED,
-                        if self.single_graphics {
-                            "Choose one or none"
-                        } else {
-                            "Select any"
-                        },
-                    );
-                }
-                for (index, item) in options {
-                    let mut enabled = self.extras.contains(&item.id);
-                    if ui
-                        .push_id(&item.id, |ui| {
-                            ui.checkbox(&mut enabled, &item.label)
-                                .on_hover_text(&item.id)
-                        })
-                        .inner
-                        .changed()
-                    {
-                        toggles.push((index, enabled));
+            field(ui, label, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (index, item) in options {
+                        let mut enabled = self.extras.contains(&item.id);
+                        if ui
+                            .push_id(&item.id, |ui| {
+                                ui.checkbox(&mut enabled, &item.label)
+                                    .on_hover_text(&item.id)
+                            })
+                            .inner
+                            .changed()
+                        {
+                            toggles.push((index, enabled));
+                        }
                     }
-                }
+                    if kind.is_none() {
+                        ui.colored_label(
+                            MUTED,
+                            if self.single_graphics {
+                                "Choose one or none"
+                            } else {
+                                "Select any"
+                            },
+                        );
+                    }
+                })
             });
             for (index, enabled) in toggles {
                 if self.set_extra(index, enabled) {
@@ -332,6 +351,7 @@ struct Launcher {
     catalog: Catalog,
     target: Option<PathBuf>,
     donor: Option<PathBuf>,
+    local_repair: bool,
     job: Option<Job>,
     output: Option<Outcome>,
     confirming: bool,
@@ -351,6 +371,7 @@ impl Launcher {
             catalog: Catalog::demo()?,
             target: None,
             donor: None,
+            local_repair: false,
             job: None,
             output: None,
             confirming: false,
@@ -484,13 +505,7 @@ impl Launcher {
                     self.donor = None;
                 }
             }
-            let mut changed = folder(ui, "Source folder", &mut self.donor);
-            ui.label(
-                RichText::new(
-                    "For repairs, choose a second EQ folder as the source. Scans are read-only.",
-                )
-                .color(MUTED),
-            );
+            let mut changed = false;
             ui.separator();
             match self.catalog.controls(ui) {
                 Ok(c) => changed |= c,
@@ -499,6 +514,31 @@ impl Launcher {
                     self.output = None;
                     self.error = Some(format!("Could not load inventory. {e:#}"));
                     return;
+                }
+            }
+            if !self.catalog.profiles.is_empty() {
+                ui.separator();
+                field(ui, "Repair source", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if choice(ui, !self.local_repair, "Torrent").clicked() && self.local_repair
+                        {
+                            self.local_repair = false;
+                            self.donor = None;
+                            changed = true;
+                        }
+                        if choice(ui, self.local_repair, "Local folder").clicked()
+                            && !self.local_repair
+                        {
+                            self.local_repair = true;
+                            changed = true;
+                        }
+                        if !self.local_repair {
+                            ui.colored_label(MUTED, "No torrent published for this version yet.");
+                        }
+                    })
+                });
+                if self.local_repair {
+                    changed |= folder(ui, "Source folder", &mut self.donor);
                 }
             }
             if changed {
@@ -510,7 +550,7 @@ impl Launcher {
         let original =
             self.catalog.single_graphics && self.catalog.options.iter().any(|item| item.graphics);
         if original {
-            ui.label("Repair adds missing stock files. Choose a source folder for new packs. Clear graphics to restore originals.");
+            ui.label("Repair adds missing stock files. Clear graphics to restore originals.");
         }
         ui.horizontal_wrapped(|ui| {
             let ready = self.target.is_some() && self.catalog.conflict.is_none();
@@ -637,17 +677,23 @@ impl Launcher {
     }
 
     fn set_inventory(&mut self, root: &Path) {
+        self.local_repair = false;
+        self.donor = None;
         self.output = None;
         self.review = None;
         self.error = None;
         self.reveal_results = false;
         self.catalog = match Catalog::installed(root) {
             Ok(Some(catalog)) => catalog,
-            result => {
-                if let Err(e) = result {
-                    self.error = Some(format!("Could not open the installed inventory. {e:#}"));
-                }
+            Ok(None) if !self.session.visible && is_sample_target(root) => {
                 Catalog::demo().expect("embedded demo validated at startup")
+            }
+            Ok(None) => Catalog::unavailable(),
+            Err(e) => {
+                self.error = Some(format!(
+                    "Could not load the file list for this installation. {e:#}"
+                ));
+                Catalog::unavailable()
             }
         };
     }
@@ -656,7 +702,9 @@ impl Launcher {
         eq_install::space::existing_directory(root)
             .context("Choose an existing EQ folder without links")?;
         self.set_inventory(root);
-        self.donor = None;
+        if self.catalog.name == DEMO_NAME {
+            self.catalog = Catalog::unavailable();
+        }
         self.target = Some(root.to_owned());
         if matches!(source, SelectionSource::Play) {
             self.session.show(root);
@@ -685,10 +733,13 @@ impl Launcher {
 
     fn health(&self) -> String {
         if self.error.is_some() {
-            return "Check inventory or scan errors".into();
+            return "Check file list or scan errors".into();
         }
         if self.catalog.name == DEMO_NAME {
-            return "Choose a verification inventory".into();
+            return "Sample files only".into();
+        }
+        if self.catalog.profiles.is_empty() {
+            return "File list unavailable".into();
         }
         match &self.output {
             Some(Outcome::Scanned(report, _) | Outcome::GraphicsApplied(report, _)) => {
@@ -781,13 +832,11 @@ impl Launcher {
                     self.session.show(&path);
                 } else {
                     self.files = true;
-                    if self.catalog.name != DEMO_NAME && self.error.is_none() {
+                    if self.can_verify_game() {
                         self.start(Request::Scan);
                     } else if self.error.is_none() {
-                        self.error = Some(
-                            "The installed inventory is missing. Choose a trusted inventory."
-                                .into(),
-                        );
+                        self.error =
+                            Some("No file list is available for this installation.".into());
                     }
                 }
             }

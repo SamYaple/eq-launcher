@@ -1,5 +1,8 @@
 //! Explicit Play and standalone proxy handoff. No credentials or automatic login.
-use crate::{proxy_setup::Setup, view::*};
+use crate::{
+    proxy_setup::{Job, Setup},
+    view::*,
+};
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Ui};
 use eq_install::{play, sso};
@@ -24,7 +27,6 @@ pub enum Action {
 enum Review {
     Settings(sso::Executable),
     Background(sso::Settings),
-    Game(Box<play::Plan>, Option<sso::Settings>),
 }
 
 #[derive(Default)]
@@ -38,6 +40,10 @@ pub struct Session {
     use_sso: bool,
     proxy: Option<PathBuf>,
     setup: Option<Setup>,
+    managed: Option<Job>,
+    custom_proxy: bool,
+    proxy_dialog: bool,
+    proxy_error: Option<String>,
     review: Option<Review>,
     proxy_child: Option<Child>,
     game: Option<Child>,
@@ -92,7 +98,7 @@ impl Session {
         Ok(settings)
     }
 
-    fn preview_game(&self) -> Result<Review> {
+    fn preview_game(&self) -> Result<(play::Plan, Option<sso::Settings>)> {
         ensure!(!self.active(), "A game launch is already active.");
         let settings = if self.use_sso {
             ensure!(!self.offline, "Turn off offline mode to use SSO.");
@@ -120,7 +126,37 @@ impl Session {
         } else {
             play::preview(&self.root, None)?
         };
-        Ok(Review::Game(Box::new(plan), settings))
+        Ok((plan, settings))
+    }
+
+    fn launch_game(&mut self) -> Result<()> {
+        ensure!(
+            !self.proxy_dialog && self.review.is_none() && !self.updating,
+            "Finish the current setup first."
+        );
+        let (plan, expected) = self.preview_game()?;
+        self.start_game(plan, expected)
+    }
+
+    fn start_game(&mut self, plan: play::Plan, expected: Option<sso::Settings>) -> Result<()> {
+        ensure!(!self.active(), "A game launch is already active.");
+        ensure!(
+            self.use_sso == expected.is_some(),
+            "Review the changed SSO selection."
+        );
+        if let Some(settings) = expected {
+            ensure!(
+                std::mem::take(&mut self.ready) && settings == self.inspect()?,
+                "Proxy settings changed. Confirm readiness again."
+            );
+            if plan.native_mode().is_none() {
+                sso::check_route(self.proxy.as_deref().context("Select proxy")?, &self.root)?;
+            }
+        }
+        self.ready = false;
+        self.game = Some(play::launch(&plan)?);
+        self.message = Some("Game started. You can leave the launcher open.".into());
+        Ok(())
     }
 
     fn preview_background(&self) -> Result<Review> {
@@ -173,27 +209,6 @@ impl Session {
                     "The proxy handles this game launch. Check its window if the game does not appear."
                 }else{"Check that SSO is ready in the tray before starting the game."}.into());
             }
-            Review::Game(plan, expected) => {
-                ensure!(
-                    self.use_sso == expected.is_some(),
-                    "Review the changed SSO selection."
-                );
-                if let Some(settings) = expected {
-                    ensure!(
-                        std::mem::take(&mut self.ready) && settings == self.inspect()?,
-                        "Proxy settings changed. Confirm readiness again."
-                    );
-                    if plan.native_mode().is_none() {
-                        sso::check_route(
-                            self.proxy.as_deref().context("Select proxy")?,
-                            &self.root,
-                        )?;
-                    }
-                }
-                self.ready = false;
-                self.game = Some(play::launch(&plan)?);
-                self.message = Some("Game started. You can leave the launcher open.".into());
-            }
         }
         Ok(())
     }
@@ -231,7 +246,6 @@ impl Session {
             Review::Settings(_) => "Open proxy",
             Review::Background(s) if s.launch_startup => "Start proxy and EQ",
             Review::Background(_) => "Start in tray",
-            Review::Game(..) => "Launch game",
         };
         let answer = confirmation(ctx, action, |ui| {
             ui.heading(action);
@@ -253,25 +267,8 @@ impl Session {
                         }
                     }
                 }
-                Review::Game(plan, settings) => {
-                    ui.label(plan.executable().display().to_string());
-                    for arg in plan.args() {
-                        ui.monospace(arg.to_string_lossy());
-                    }
-                    ui.label(match plan.native_mode() {
-                        Some(play::NativeMode::P99) => {
-                            "Project 1999 login screen. Sign in from the game.".into()
-                        }
-                        Some(play::NativeMode::Proxy(addr)) => {
-                            format!("Project 1999 login through your local proxy at {addr}.")
-                        }
-                        Some(play::NativeMode::Offline) => "Offline zone viewer".into(),
-                        None if settings.is_some() => "Using your running P99 proxy.".into(),
-                        None => "Uses the installation’s existing login settings.".into(),
-                    });
-                }
             }
-            ui.strong("Selected installation");
+            ui.strong("Selected installation:");
             ui.label(self.root.display().to_string());
         });
         if let Some(yes) = answer
@@ -288,114 +285,135 @@ impl Session {
     }
 
     fn client_ui(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Game client");
-            if ui
-                .selectable_label(self.native.is_none(), "Original eqgame.exe")
-                .clicked()
-            {
-                self.native = None;
-                self.offline = false;
-                self.ready = false;
-            }
-            if ui
-                .selectable_label(self.native.is_some(), "Rust client")
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose a trusted Rust client")
-                    .pick_file()
-            {
-                self.native = Some(path);
-                self.offline = false;
-                self.ready = false;
-            }
-        });
-        if let Some(path) = &self.native {
-            Self::path_line(ui, path);
+        field(ui, "Game client", |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Start in");
-                ui.selectable_value(&mut self.offline, false, "Project 1999");
-                if ui
-                    .selectable_value(&mut self.offline, true, "Offline viewer")
-                    .changed()
-                {
-                    self.use_sso = false;
+                if choice(ui, self.native.is_none(), "Original eqgame.exe").clicked() {
+                    self.native = None;
+                    self.offline = false;
                     self.ready = false;
                 }
+                if choice(ui, self.native.is_some(), "Rust client").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Choose a trusted Rust client")
+                        .pick_file()
+                {
+                    self.native = Some(path);
+                    self.offline = false;
+                    self.ready = false;
+                }
+            });
+            if let Some(path) = &self.native {
+                Self::path_line(ui, path);
+            }
+        });
+        if self.native.is_some() {
+            field(ui, "Start in", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if choice(ui, !self.offline, "Project 1999").clicked() {
+                        self.offline = false;
+                    }
+                    if choice(ui, self.offline, "Offline viewer").clicked() {
+                        self.offline = true;
+                        self.use_sso = false;
+                        self.ready = false;
+                    }
+                })
             });
         }
     }
 
+    fn enable_proxy(&mut self) {
+        self.ready = false;
+        self.proxy_error = None;
+        self.proxy_dialog = true;
+        if !self.custom_proxy {
+            self.proxy = None;
+            match Job::managed(self.root.clone()) {
+                Ok(job) => self.managed = Some(job),
+                Err(err) => self.proxy_failed(err),
+            }
+        }
+    }
+
+    fn proxy_failed(&mut self, err: anyhow::Error) {
+        self.use_sso = false;
+        self.ready = false;
+        self.proxy_error = Some(format!("{err:#}"));
+    }
+
     fn proxy_ui(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !self.offline,
-                    egui::Checkbox::new(&mut self.use_sso, "Use P99 Login Proxy for SSO"),
-                )
+        field(ui, "Single sign-on", |ui| {
+            if ui.add_enabled(!self.offline,
+                egui::Checkbox::new(&mut self.use_sso, "Use P99 Login Proxy"))
+                .on_hover_text("Verifies the proxy and downloads v2.0.1 from GitHub if needed. Opening the proxy is a separate step.")
+                .on_disabled_hover_text("Unavailable offline")
                 .changed()
             {
                 self.ready = false;
-                self.message = None;
-            }
-            if self.use_sso {
-                if ui.button("Choose proxy").clicked()
-                    && let Some(exe) = rfd::FileDialog::new()
-                        .set_title("Choose P99 Login Proxy")
-                        .pick_file()
-                {
-                    self.proxy = Some(exe);
-                    self.message = None;
-                    self.ready = false;
+                if self.use_sso {
+                    self.enable_proxy();
                 }
-                if ui.button("Install proxy").clicked() {
-                    self.setup = Some(Setup::default());
-                }
-            } else if self.offline {
-                ui.colored_label(MUTED, "Unavailable offline");
             }
         });
-        if !self.use_sso {
+    }
+
+    fn proxy_controls(&mut self, ctx: &egui::Context) {
+        if !self.proxy_dialog {
             return;
         }
-        let Some(exe) = self.proxy.clone() else {
-            ui.colored_label(
-                MUTED,
-                "Choose your existing proxy or install a verified copy.",
-            );
-            return;
-        };
-        Self::path_line(ui, &exe);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Open proxy settings").clicked() {
-                self.ask(sso::validate(&exe).map(Review::Settings));
+        if let Some(result) = self.managed.as_ref().and_then(Job::poll) {
+            self.managed = None;
+            match result {
+                Ok(exe) => self.proxy = Some(exe),
+                Err(err) => self.proxy_failed(err),
             }
-            if ui
-                .add_enabled(
-                    self.proxy_child.is_none() && !self.ready,
-                    egui::Button::new("Start proxy in tray"),
-                )
-                .clicked()
-            {
-                self.ask(self.preview_background());
+        }
+        let mut attempted = false;
+        let modal = egui::Modal::new(egui::Id::new("proxy-controls")).show(ctx, |ui| {
+            ui.set_width(430.);
+            ui.spacing_mut().item_spacing.y = 10.;
+            ui.heading("P99 Login Proxy");
+            if let Some(job) = &self.managed {
+                job.draw(ui);
+                return;
+            }
+            if let Some(error) = &self.proxy_error {
+                ui.colored_label(GOLD, error);
+                ui.label("Check the proxy under More → Advanced proxy setup, or retry by checking the box again.");
+            } else if let Some(exe) = self.proxy.clone() {
+                Self::path_line(ui, &exe);
+                ui.label("Set this EQ folder as primary and configure SSO in the proxy. If it’s already running, check the tray.");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open proxy settings").clicked() {
+                        attempted = true;
+                        self.ask(sso::validate(&exe).map(Review::Settings));
+                    }
+                    if ui.add_enabled(self.proxy_child.is_none() && !self.ready,
+                        egui::Button::new("Start proxy in tray")).clicked() {
+                        attempted = true;
+                        self.ask(self.preview_background());
+                    }
+                });
+                ui.checkbox(&mut self.ready, "The proxy is ready and hasn’t started EQ.");
+            }
+            if ui.button("Back to Play").clicked() {
+                ui.close();
             }
         });
-        ui.colored_label(MUTED, "In proxy settings, make this EQ folder primary and set up SSO. Keep account details there.");
-        ui.checkbox(
-            &mut self.ready,
-            "The proxy is running and ready for this folder. It hasn’t started EQ.",
-        );
+        if self.managed.is_none() && (modal.should_close() || attempted) {
+            self.proxy_dialog = false;
+        }
     }
 
     fn launch_ui(&mut self, ui: &mut Ui) {
-        let can_review = !self.use_sso || self.ready;
+        let can_launch = !self.use_sso || self.ready;
         let mode = if self.offline {
             "Offline zone viewer"
         } else if self.use_sso {
             if self.ready {
                 "Project 1999 via proxy"
             } else {
-                "Confirm proxy readiness first"
+                "Set up proxy and confirm readiness"
             }
         } else if self.native.is_some() {
             "Sign in to Project 1999 in the game"
@@ -404,10 +422,18 @@ impl Session {
         };
         ui.add_space(4.);
         ui.horizontal(|ui| {
-            ui.colored_label(MUTED, mode);
+            if self.use_sso {
+                if ui.link(mode).on_hover_text("Open proxy controls").clicked() {
+                    self.proxy_dialog = true;
+                }
+            } else {
+                ui.colored_label(MUTED, mode);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary(ui, "Review launch", can_review) {
-                    self.ask(self.preview_game());
+                if primary(ui, "Launch EQ", can_launch)
+                    && let Err(error) = self.launch_game()
+                {
+                    self.message = Some(format!("{error:#}"));
                 }
             });
         });
@@ -418,7 +444,7 @@ impl Session {
         ui.spacing_mut().item_spacing.y = 11.;
         let setup_open = self.setup.is_some();
         let enabled = self.review.is_none() && !self.active();
-        let can_navigate = enabled && !self.updating;
+        let can_navigate = enabled && !self.updating && !self.proxy_dialog;
         let mut back = false;
         let mut action = Action::Stay;
         ui.horizontal(|ui| {
@@ -442,6 +468,16 @@ impl Session {
                                 action = Action::Files;
                                 ui.close();
                             }
+                            if ui
+                                .add_enabled(
+                                    !self.offline,
+                                    egui::Button::new("Advanced proxy setup"),
+                                )
+                                .clicked()
+                            {
+                                self.setup = Some(Setup::default());
+                                ui.close();
+                            }
                             if ui.button("Change game folder").clicked() {
                                 action = Action::Change;
                                 ui.close();
@@ -460,7 +496,11 @@ impl Session {
             if let Some(exe) = setup.draw(ui, &self.root) {
                 self.proxy = Some(exe);
                 self.ready = false;
-                self.message = Some("Proxy installed. Open its settings to complete setup.".into());
+                self.use_sso = true;
+                self.custom_proxy = true;
+                self.proxy_error = None;
+                self.proxy_dialog = true;
+                self.message = None;
                 self.setup = None;
             } else if back && !setup.busy() {
                 self.setup = None;
@@ -468,16 +508,8 @@ impl Session {
             return Action::Stay;
         }
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("Installation health");
-                ui.add_sized(
-                    [(ui.available_width() - 118.).max(30.), 28.],
-                    egui::Label::new(egui::RichText::new(health).color(MUTED))
-                        .truncate()
-                        .halign(egui::Align::Min),
-                )
-                .on_hover_text(health);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            field(ui, "Installation health", |ui| {
+                ui.horizontal(|ui| {
                     let label = if can_verify {
                         "Verify files"
                     } else {
@@ -493,15 +525,20 @@ impl Session {
                             Action::Files
                         };
                     }
-                });
+                    ui.add(egui::Label::new(egui::RichText::new(health).color(MUTED)).truncate())
+                        .on_hover_text(health);
+                })
             });
         });
         // The header reflects the last frame. Check this frame's exclusive
         // update state before navigating or enabling launch controls.
         self.updating = enabled
-            && self
-                .updates
-                .draw(ui, &self.root, self.proxy_child.is_none());
+            && ui
+                .add_enabled_ui(!self.proxy_dialog, |ui| {
+                    self.updates
+                        .draw(ui, &self.root, self.proxy_child.is_none())
+                })
+                .inner;
         if self.updating {
             self.ready = false;
             return Action::Stay;
@@ -509,7 +546,7 @@ impl Session {
         if can_navigate && action != Action::Stay {
             return action;
         }
-        ui.add_enabled_ui(enabled, |ui| {
+        ui.add_enabled_ui(enabled && !self.proxy_dialog, |ui| {
             card(ui, |ui| self.client_ui(ui));
             card(ui, |ui| self.proxy_ui(ui));
             if self.setup.is_none() && !self.active() && self.review.is_none() {
@@ -524,7 +561,11 @@ impl Session {
             self.ready = false;
             self.message = None;
         }
-        self.confirm(ui.ctx());
+        if self.proxy_dialog {
+            self.proxy_controls(ui.ctx());
+        } else {
+            self.confirm(ui.ctx());
+        }
         Action::Stay
     }
 }

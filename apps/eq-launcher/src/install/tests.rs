@@ -186,7 +186,7 @@ fn offline_media_through_the_desktop_worker() -> Result<()> {
     assert!(wizard.message.is_none(), "{:?}", wizard.message);
     frame(&ctx, &mut wizard, None);
     let root = wizard.installed.expect("missing installation");
-    let catalog = crate::Catalog::open(root.join(titanium::INVENTORY))?;
+    let catalog = crate::Catalog::installed(&root)?.expect("installed file list");
     assert_eq!(catalog.selection()?.files.len(), titanium::FILE_COUNT);
     assert_eq!(fs::metadata(zip)?.len(), titanium::ZIP_SIZE);
     assert_eq!(fs::read_dir(temp.path())?.count(), 1);

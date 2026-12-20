@@ -35,6 +35,7 @@ fn offline_package_to_first_setup() -> Result<()> {
     let plan = proxy_install::preview(&dest, Some(&zip))?;
     let exe = proxy_install::install(&plan, 0, &control())?;
     assert_eq!(sso::validate(&exe)?.path(), exe);
+    assert_eq!(proxy_install::existing(&dest, &control())?, Some(exe));
     assert!(zip.is_file());
     Ok(())
 }

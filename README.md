@@ -97,8 +97,9 @@ recovery from `.eq-launcher-p99-v*-backup-*`. Do not delete backups.
 
 After choosing a game folder or completing setup, the launcher opens
 directly to **Play EverQuest** on subsequent starts. **Verify files**
-starts a read-only checksum scan using the current inventory and profile.\nIf no usable inventory is loaded,
-use **Manage files** and **Open JSON** to select one you trust.
+starts a read-only checksum scan using the installed inventory and selected options.
+The launcher finds the inventory automatically. An unmanaged installation
+can still launch. Verification requires a matching inventory.
 **More** lets you open **Files & packs**, change the game folder
 or select **Install another copy**. Cancelling setup
 keeps the previous selection.
@@ -120,22 +121,24 @@ default mode. A current build opens its interactive login screen using
 `EQ_PROTOCOL=p99`. Choose **Offline viewer** for `--offline`. Older
 builds may lack these modes. The launcher never supplies login credentials.
 
-1. For SSO, select **Use P99 Login Proxy for SSO**. Choose an existing
-   trusted proxy or use **Install proxy** to review a separate portable
-   install. The installer accepts the pinned [GitHub v2.0.1 release](https://github.com/eq-p99-tools/p99-login-proxy/releases/tag/v2.0.1)
-   or matching local Windows ZIP or Linux AppImage on x86-64. It downloads
-   only after approval and never runs the installed program automatically.
+1. Check **Use P99 Login Proxy** to verify the launcher’s copy. If absent,
+   the launcher checks disk space and installs the pinned
+   [GitHub v2.0.1 release](https://github.com/eq-p99-tools/p99-login-proxy/releases/tag/v2.0.1)
+   under the per-user settings directory. It respects the saved download
+   limit, preserves existing files and never starts the proxy automatically.
+   **More** → **Advanced proxy setup** also accepts a matching local Windows
+   ZIP or Linux AppImage on x86-64 for a separate portable installation.
 2. For first use, open proxy settings, select this installation as primary
    and configure SSO in the proxy. Opening it may set up WebView2, change
    login routing or launch its configured game. Keep existing settings and
    account files with the proxy. The proxy keeps its standalone controls.
 3. Reuse a running proxy or start it in the tray. If the proxy launches
    the game, leave Play to the proxy. Otherwise confirm that the proxy is
-   ready and review the launch. Original EQ requires a matching loopback
+   ready in the proxy dialog. Original EQ requires a matching loopback
    endpoint in `eqhost.txt`. Rust receives the local host and port for its
    P99 preset. The player confirms readiness because the proxy has no
    external readiness signal. Closing the launcher leaves the proxy running.
-4. Review the executable, installation and mode before starting. Keep both
+4. **Launch EQ** starts the chosen client immediately. Keep both
    directories trusted and free from concurrent changes. Never patch an
    active game. The launcher tracks its own child processes only.
 
@@ -151,7 +154,9 @@ whether a real EQ installation is complete. Follow the
    see a missing zone and its shared dependency. Choose any combination of
    compatible map packs and UI skins. Skin selection controls installation
    only. Conflicting files must be resolved by deselecting a pack.
-3. Pick a separate source folder and choose **Preview repair**. Inspect the
+3. **Torrent** is the default source. No production torrents are published
+   yet. For offline repair, select **Local folder**, pick a separate source
+   folder and choose **Preview repair**. Inspect the
    additions, peak space needed on each drive and unresolved items. If there
    is too little space, free space or change the destination and preview again.
    A partial donor is fine.

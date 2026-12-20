@@ -24,6 +24,7 @@ pub fn theme(ctx: &egui::Context) {
             s.text_styles.insert(kind, FontId::proportional(size));
         }
         s.spacing.item_spacing = vec2(8., 6.);
+        s.spacing.icon_spacing = 8.;
         s.spacing.button_padding = vec2(11., 5.);
         s.spacing.interact_size.y = 28.;
         s.spacing.window_margin = egui::Margin::same(16);
@@ -41,7 +42,7 @@ pub fn theme(ctx: &egui::Context) {
         w.noninteractive.fg_stroke.color = rgb(229, 235, 242);
         w.noninteractive.bg_stroke = Stroke::new(1., rgb(50, 68, 86));
         for (widget, bg, edge) in [
-            (&mut w.inactive, rgb(37, 53, 71), rgb(65, 86, 107)),
+            (&mut w.inactive, rgb(37, 53, 71), rgb(83, 108, 131)),
             (&mut w.hovered, rgb(49, 73, 92), rgb(119, 160, 180)),
             (&mut w.active, rgb(36, 86, 93), MINT),
             (&mut w.open, rgb(33, 72, 82), MINT),
@@ -274,43 +275,59 @@ pub fn primary(ui: &mut Ui, label: &str, enabled: bool) -> bool {
     .clicked()
 }
 
-pub fn field_name(ui: &mut Ui, label: &str) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(107., ui.spacing().interact_size.y),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.set_min_width(107.);
-            ui.strong(label);
-        },
-    );
+pub fn choice(ui: &mut Ui, selected: bool, label: impl Into<egui::WidgetText>) -> egui::Response {
+    let text: egui::WidgetText = label.into();
+    let mut button = egui::Button::new(text).selected(selected).frame(true);
+    if selected {
+        button = button.stroke((1., MINT));
+    }
+    ui.add(button)
+}
+
+/// Start every value at the same offset, including wrapped option rows.
+pub fn field<R>(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    const WIDTH: f32 = 136.;
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(WIDTH, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(WIDTH);
+                ui.strong(format!("{label}:"));
+            },
+        );
+        ui.vertical(contents).inner
+    })
+    .inner
 }
 
 pub fn folder(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        field_name(ui, label);
-        let space = (ui.available_width() - 98.).max(80.);
-        let text = path.as_ref().map_or_else(
-            || "Choose a folder".to_string(),
-            |p| p.display().to_string(),
-        );
-        ui.allocate_ui_with_layout(
-            egui::vec2(space, 30.),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.set_min_width(space);
-                ui.add(egui::Label::new(RichText::new(&text).color(MUTED)).truncate())
-                    .on_hover_text(&text);
-            },
-        );
-        if ui
-            .add_sized([90., 30.], egui::Button::new("Browse"))
-            .clicked()
-            && let Some(p) = rfd::FileDialog::new().set_title(label).pick_folder()
-        {
-            *path = Some(p);
-            changed = true;
-        }
+    field(ui, label, |ui| {
+        ui.horizontal(|ui| {
+            let space = (ui.available_width() - 98.).max(80.);
+            let text = path.as_ref().map_or_else(
+                || "Choose a folder".to_string(),
+                |p| p.display().to_string(),
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(space, 30.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(space);
+                    ui.add(egui::Label::new(RichText::new(&text).color(MUTED)).truncate())
+                        .on_hover_text(&text);
+                },
+            );
+            if ui
+                .add_sized([90., 30.], egui::Button::new("Browse"))
+                .clicked()
+                && let Some(p) = rfd::FileDialog::new().set_title(label).pick_folder()
+            {
+                *path = Some(p);
+                changed = true;
+            }
+        })
     });
     changed
 }

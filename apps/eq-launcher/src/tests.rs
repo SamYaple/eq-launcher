@@ -68,7 +68,7 @@ fn finishing_setup_remembers_the_folder_before_any_follow_up_click() -> Result<(
     fs::write(first.join(titanium::INVENTORY), b"malformed")?;
     app.select_game(&first, SelectionSource::Play)?;
     assert!(app.error.is_some() && app.output.is_none() && app.review.is_none());
-    assert_eq!(app.catalog.name, DEMO_NAME);
+    assert!(app.catalog.profiles.is_empty() && !app.can_verify_game());
     assert_eq!(installation::load(&file)?, Some(first));
     Ok(())
 }
@@ -146,6 +146,25 @@ fn play_verifies_directly_only_with_a_loaded_inventory() -> Result<()> {
         }
         assert!(!root.join("test.dat").exists());
     }
+    Ok(())
+}
+
+#[test]
+fn source_and_inventory_follow_the_target_without_a_file_picker() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let managed = temp.path().join("managed");
+    managed_folder(&managed)?;
+    let mut app = Launcher::new()?;
+    app.local_repair = true;
+    app.donor = Some(temp.path().to_owned());
+    app.set_inventory(&managed);
+    assert!(!app.local_repair && app.donor.is_none());
+    assert_eq!(app.catalog.selection()?.files[0].path, "test.dat");
+    let other = temp.path().join("unmanaged");
+    fs::create_dir(&other)?;
+    fs::write(other.join("eqgame.exe"), b"fixture")?;
+    app.set_inventory(&other);
+    assert!(app.catalog.selection().is_err() && app.catalog.conflict.is_some());
     Ok(())
 }
 
