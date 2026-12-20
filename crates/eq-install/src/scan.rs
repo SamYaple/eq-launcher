@@ -85,10 +85,53 @@ fn classify(
     Ok((state, Some(actual)))
 }
 
+/// Login routing and player preferences change after installation. Limit
+/// exclusions to the root. Stock backups and resource INIs stay verifiable.
+pub fn local_setting(path: &str) -> bool {
+    if path.contains('/') {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "eqhost.txt"
+            | "eqhosts.txt"
+            | "login-servers.txt"
+            | "eqclient.ini"
+            | "eqclient.xml"
+            | "loginsettings.ini"
+            | "eqlsclient.ini"
+    ) || lower.strip_suffix(".ini").is_some_and(|stem| {
+        // Titanium saves <character>_<server> and UI_<character>_<server>.
+        let character = stem.strip_prefix("ui_").unwrap_or(stem);
+        character.split_once('_').is_some_and(|(name, server)| {
+            !name.is_empty() && !server.is_empty() && name.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+    })
+}
+
 /// Inspect an existing directory without following links or opening unselected files.
 /// Only paths present on disk appear as excluded or unexpected. A selected file
 /// below an inaccessible directory is unreadable, never a repairable absence.
 pub fn inspect(root: &Path, selected: &Selection, control: &Control<'_>) -> Result<Report> {
+    inspect_tree(root, selected, control, false)
+}
+
+/// Verify the initial configuration too before the player can customize it.
+pub(crate) fn inspect_staged(
+    root: &Path,
+    selected: &Selection,
+    control: &Control<'_>,
+) -> Result<Report> {
+    inspect_tree(root, selected, control, true)
+}
+
+fn inspect_tree(
+    root: &Path,
+    selected: &Selection,
+    control: &Control<'_>,
+    staged: bool,
+) -> Result<Report> {
     check(control)?;
     ensure!(
         !selected.revision.trim().is_empty()
@@ -116,6 +159,9 @@ pub fn inspect(root: &Path, selected: &Selection, control: &Control<'_>) -> Resu
         excluded.insert(name);
     }
 
+    if !staged {
+        pending.retain(|_, entry| !local_setting(&entry.path));
+    }
     let total = pending.len();
     (control.progress)(0, total);
     let mut findings = Vec::new();
@@ -158,7 +204,7 @@ pub fn inspect(root: &Path, selected: &Selection, control: &Control<'_>) -> Resu
                     blocked.insert(name.clone());
                     if let Some(entry) = expected {
                         classify(&disk_path, entry, control)?
-                    } else if excluded.contains(&name) {
+                    } else if excluded.contains(&name) || (!staged && local_setting(&path)) {
                         (State::Excluded, None)
                     } else {
                         (State::Unexpected, None)
@@ -239,6 +285,69 @@ mod tests {
                 progress: &|_, _| {},
             },
         )
+    }
+
+    #[test]
+    fn played_settings_are_excluded_but_staged_settings_and_stock_files_are_verified() -> Result<()>
+    {
+        let tmp = tempdir()?;
+        let root = tmp.path();
+        fs::create_dir(root.join("Resources"))?;
+        let settings = [
+            "EQHOST.txt",
+            "eqclient.ini",
+            "LoginSettings.ini",
+            "eqlsClient.ini",
+            "UI_Player_Blue.ini",
+            "Player_Blue.ini",
+        ];
+        for name in settings {
+            fs::write(root.join(name), b"edited")?;
+        }
+        for name in ["defaults.ini", "Resources/eqclient.ini", "zone.s3d"] {
+            fs::write(root.join(name), b"bad")?;
+        }
+        let mut paths = settings.to_vec();
+        paths.extend([
+            "eqhosts.txt",
+            "defaults.ini",
+            "Resources/eqclient.ini",
+            "zone.s3d",
+        ]);
+        let selected = fixture(&paths);
+        let progress = std::cell::Cell::new((0, 0));
+        let control = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|n, total| progress.set((n, total)),
+        };
+        let local = inspect(root, &selected, &control)?;
+        assert_eq!(progress.get(), (3, 3));
+        assert_eq!(local.findings.len(), settings.len() + 3);
+        for f in &local.findings {
+            if settings.contains(&f.path.as_str()) {
+                assert_eq!(f.state, State::Excluded);
+                assert!(f.actual.is_none());
+            } else {
+                assert_eq!(f.state, State::HashMismatch);
+            }
+        }
+        let strict = inspect_staged(root, &selected, &control)?;
+        assert_eq!(progress.get(), (paths.len(), paths.len()));
+        assert!(
+            strict
+                .findings
+                .iter()
+                .any(|f| f.path == "eqhosts.txt" && f.state == State::Missing)
+        );
+        assert_eq!(
+            strict
+                .findings
+                .iter()
+                .filter(|f| f.state == State::SizeMismatch)
+                .count(),
+            settings.len()
+        );
+        Ok(())
     }
 
     #[test]

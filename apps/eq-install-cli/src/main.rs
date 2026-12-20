@@ -81,6 +81,7 @@ fn render(selected: &Selection, report: &Report, machine: bool) -> (String, bool
     let mut entries = selected
         .files
         .iter()
+        .filter(|e| !scan::local_setting(&e.path))
         .map(|e| (e.path.as_str(), e))
         .collect::<BTreeMap<_, _>>();
     let mut excluded = 0;
@@ -390,6 +391,42 @@ mod tests {
         assert_eq!(report.lines().count(), 2);
         assert!(check(u64::MAX).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn mutable_settings_do_not_count_as_missing_or_unreported() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("eqhost.txt"), b"personal route")?;
+        let selection = Selection {
+            revision: "test".into(),
+            generation: "titanium".into(),
+            excluded: vec![],
+            files: ["eqhost.txt", "eqclient.ini"]
+                .into_iter()
+                .map(|name| Entry {
+                    path: name.into(),
+                    component: "titanium".into(),
+                    size: 1,
+                    sha256: "a".repeat(64),
+                    kind: Kind::Required,
+                })
+                .collect(),
+        };
+        let report = scan::inspect(
+            dir.path(),
+            &selection,
+            &Control {
+                cancel: &AtomicBool::new(false),
+                progress: &|_, _| {},
+            },
+        )?;
+        let (machine, issue) = render(&selection, &report, true);
+        assert!(!issue && !machine.contains("eqhost") && !machine.contains("eqclient"));
+        let data: serde_json::Value = serde_json::from_str(&machine)?;
+        assert_eq!(data["coverage"]["excluded"], 1);
+        assert_eq!(data["coverage"]["unreported"], 0);
+        assert!(!render(&selection, &report, false).1);
+        Ok(())
     }
 
     #[test]

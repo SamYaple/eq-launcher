@@ -367,7 +367,7 @@ fn inventory(files: &[Entry]) -> Result<Vec<u8>> {
 fn verify_payload(payload: &Path, files: &[Entry], control: &Control<'_>) -> Result<()> {
     let doc = inventory(files)?;
     let selection = manifest::resolve(&doc, "titanium", &[])?;
-    let report = scan::inspect(payload, &selection, control)?;
+    let report = scan::inspect_staged(payload, &selection, control)?;
     ensure!(
         report.findings.len() == files.len()
             && report.findings.iter().all(|f| f.state == State::Verified),

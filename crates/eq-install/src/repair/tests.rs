@@ -118,7 +118,7 @@ fn empty_install_is_selective_and_idempotent() {
     f.assert_empty();
     assert_eq!(plan.bytes(), 6);
     assert_eq!(plan.additions().len(), 2);
-    assert_eq!(plan.unresolved().len(), 1);
+    assert!(plan.unresolved().is_empty());
     assert_eq!(apply(&plan, &control()).unwrap(), 2);
     assert_eq!(fs::read(f.target.join("maps/b.dat")).unwrap(), b"abc");
     assert_eq!(fs::read(f.target.join("a.dat")).unwrap(), b"abc");
@@ -393,7 +393,8 @@ fn torrent_authorizes_only_missing_eligible_data_then_reuses_local_approval() ->
     let plan = torrent::preview(&f.target, &staging, &selected, &available, &control(), None)?;
     assert_eq!(plan.additions(), &selected.files[..1]);
     assert_eq!(plan.bytes(), 3);
-    assert_eq!(plan.unresolved().len(), 7);
+    assert_eq!(plan.unresolved().len(), 6);
+    assert!(plan.unresolved().iter().all(|s| !s.contains("EQhost")));
     assert!(plan.space_error().is_none());
     assert_eq!(plan.budgets().len(), 1);
     // Two files, two relative parent directories, two missing staging

@@ -163,7 +163,11 @@ fn even_matching_settings_and_logs_are_not_imported() -> Result<()> {
         });
     }
     let plan = repair::preview(target.path(), donor.path(), &selected, &control())?;
-    assert_eq!(plan.unresolved().len(), private.len());
+    // Login routing and player preferences need no repair, even when absent.
+    assert_eq!(plan.unresolved().len(), private.len() - 3);
+    for setting in ["EQHOST.TXT", "eqclient.ini", "login-servers.txt"] {
+        assert!(plan.unresolved().iter().all(|s| !s.starts_with(setting)));
+    }
     assert_eq!(repair::apply(&plan, &control())?, stock.len());
     for name in private {
         assert!(!target.path().join(name).exists());

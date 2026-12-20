@@ -66,15 +66,43 @@ fn full_scratch_through_play_preview() -> Result<()> {
         349
     );
     assert!(!root.join("arena.eqg").exists());
+    // Emulate proxy setup and playing without starting either application.
+    fs::write(
+        root.join("eqhost.txt"),
+        "[LoginServer]\r\nHost=127.0.0.1:5998\r\n",
+    )?;
+    fs::write(
+        root.join("eqclient.ini"),
+        "[Defaults]\r\nWindowedMode=TRUE\r\n",
+    )?;
+    fs::write(root.join("UI_Sample_Blue.ini"), "[ChatWindow]\r\n")?;
     let results = scan::inspect(&root, &selected, &control())?;
+    assert!(results.findings.iter().all(|f| matches!(
+        f.state,
+        State::Verified | State::Unexpected | State::Excluded
+    )));
     assert_eq!(
         results
             .findings
             .iter()
             .filter(|f| f.state == State::Verified)
             .count(),
-        selected.files.len()
+        selected
+            .files
+            .iter()
+            .filter(|e| !scan::local_setting(&e.path))
+            .count()
     );
+    for path in ["eqhost.txt", "eqclient.ini", "UI_Sample_Blue.ini"] {
+        assert!(
+            results
+                .findings
+                .iter()
+                .any(|f| f.path.eq_ignore_ascii_case(path)
+                    && f.state == State::Excluded
+                    && f.actual.is_none())
+        );
+    }
     let package = proxy_install::preview(&home.join("SSO"), Some(&path("EQ_PROXY_PACKAGE")))?;
     let exe = proxy_install::install(&package, 0, &control())?;
     assert!(sso::inspect(&exe, &root).is_err());

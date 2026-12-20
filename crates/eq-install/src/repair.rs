@@ -238,19 +238,18 @@ fn protected(path: &str) -> bool {
     // A donor can have valid game assets and still be configured for a
     // different login service or player. These are not portable assets,
     // even if a local inventory happens to list their exact checksums.
-    if matches!(
-        path.as_str(),
-        "eqhost.txt"
-            | "login-servers.txt"
-            | "eqlog.txt"
-            | "eqclient.xml"
-            | "settings.xml"
-            | "settings.dat"
-            | "credentials.xml"
-            | "credentials.dat"
-            | "accounts.xml"
-            | "accounts.dat"
-    ) || (path.starts_with("eqlog_") && path.ends_with(".txt"))
+    if crate::scan::local_setting(&path)
+        || matches!(
+            path.as_str(),
+            "eqlog.txt"
+                | "settings.xml"
+                | "settings.dat"
+                | "credentials.xml"
+                | "credentials.dat"
+                | "accounts.xml"
+                | "accounts.dat"
+        )
+        || (path.starts_with("eqlog_") && path.ends_with(".txt"))
     {
         return true;
     }
@@ -304,6 +303,9 @@ fn target_action(
     control: &Control<'_>,
     rules: Option<&Rules>,
 ) -> Action {
+    if crate::scan::local_setting(&entry.path) {
+        return Action::Keep;
+    }
     // Report only manifest-relative paths. OS errors may expose private paths.
     let installed = match target.size(entry, false) {
         Ok(size) => size,
