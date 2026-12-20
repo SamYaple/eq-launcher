@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+mod ma_client;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +37,8 @@ pub struct Session {
     updates: crate::server_files::Updates,
     updating: bool,
     native: Option<PathBuf>,
+    ma_dialog: Option<ma_client::Dialog>,
+    automatic: Option<ma_client::Auto>,
     offline: bool,
     use_sso: bool,
     proxy: Option<PathBuf>,
@@ -53,6 +56,23 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn start_auto_update(&mut self) {
+        if self.visible && !self.active() && self.native.is_none() {
+            self.automatic = ma_client::Auto::start();
+        }
+    }
+
+    fn installing_client(&self) -> bool {
+        self.automatic.as_ref().is_some_and(|task| task.installing)
+    }
+
+    fn select_client(&mut self, path: PathBuf) {
+        self.native = Some(path);
+        self.offline = false;
+        self.ready = false;
+        self.message = None;
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -131,7 +151,11 @@ impl Session {
 
     fn launch_game(&mut self) -> Result<()> {
         ensure!(
-            !self.proxy_dialog && self.review.is_none() && !self.updating,
+            !self.proxy_dialog
+                && self.review.is_none()
+                && !self.updating
+                && self.ma_dialog.is_none()
+                && !self.installing_client(),
             "Finish the current setup first."
         );
         let (plan, expected) = self.preview_game()?;
@@ -292,14 +316,9 @@ impl Session {
                     self.offline = false;
                     self.ready = false;
                 }
-                if choice(ui, self.native.is_some(), MA_CLIENT).clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .set_title("Choose a trusted MA Client executable")
-                        .pick_file()
-                {
-                    self.native = Some(path);
-                    self.offline = false;
-                    self.ready = false;
+                if choice(ui, self.native.is_some(), MA_CLIENT).clicked() {
+                    self.automatic = None;
+                    self.ma_dialog = Some(ma_client::Dialog::open());
                 }
             });
             if let Some(path) = &self.native {
@@ -418,7 +437,7 @@ impl Session {
     }
 
     fn launch_ui(&mut self, ui: &mut Ui) {
-        let can_launch = !self.use_sso || self.ready;
+        let can_launch = self.ma_dialog.is_none() && (!self.use_sso || self.ready);
         ui.add_space(4.);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -434,7 +453,22 @@ impl Session {
     pub fn draw(&mut self, ui: &mut Ui, health: &str, can_verify: bool) -> Action {
         self.poll(ui.ctx());
         ui.spacing_mut().item_spacing.y = 11.;
-        let enabled = self.review.is_none() && !self.active();
+        let idle = !self.active()
+            && self.review.is_none()
+            && self.setup.is_none()
+            && !self.proxy_dialog
+            && !self.updating
+            && self.ma_dialog.is_none()
+            && self.native.is_none();
+        if let Some(task) = &mut self.automatic
+            && task.finished(ui.ctx(), idle)
+        {
+            self.automatic = None;
+        }
+        let enabled = self.review.is_none()
+            && !self.active()
+            && self.ma_dialog.is_none()
+            && !self.installing_client();
         let can_navigate = enabled && !self.updating && !self.proxy_dialog;
         let mut back = false;
         let mut action = Action::Stay;
@@ -532,6 +566,9 @@ impl Session {
                 self.launch_ui(ui);
             }
         });
+        if let Some(task) = &self.automatic {
+            task.draw(ui);
+        }
         if let Some(msg) = &self.message {
             ui.colored_label(GOLD, msg);
         }
@@ -540,7 +577,16 @@ impl Session {
             self.ready = false;
             self.message = None;
         }
-        if self.proxy_dialog {
+        if let Some(dialog) = &mut self.ma_dialog {
+            match dialog.draw(ui.ctx()) {
+                ma_client::Action::Close => self.ma_dialog = None,
+                ma_client::Action::Select(path) => {
+                    self.ma_dialog = None;
+                    self.select_client(path);
+                }
+                ma_client::Action::Stay => (),
+            }
+        } else if self.proxy_dialog {
             self.proxy_controls(ui.ctx());
         } else {
             self.confirm(ui.ctx());

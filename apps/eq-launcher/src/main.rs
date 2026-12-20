@@ -49,7 +49,9 @@ fn main() -> eframe::Result {
         opts,
         Box::new(|cc| {
             theme(&cc.egui_ctx);
-            Ok(Box::new(Launcher::startup(installation::settings_path())?))
+            let mut launcher = Launcher::startup(installation::settings_path())?;
+            launcher.session.start_auto_update();
+            Ok(Box::new(launcher))
         }),
     )
 }
