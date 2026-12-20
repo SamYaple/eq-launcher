@@ -101,7 +101,48 @@ fn open(root: &Path, relative: &Path) -> Result<File> {
     .into())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+// Walk from the root descriptor without following symlinks. macOS lacks
+// openat2, so enforce each component and mount boundary separately.
+#[cfg(target_os = "macos")]
+fn open(root: &Path, relative: &Path) -> Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::{os::unix::fs::MetadataExt, path::Component};
+    let flags =
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NOCTTY;
+    let mut dir = File::open("/")?;
+    for component in root.components() {
+        if component == Component::RootDir {
+            continue;
+        }
+        let Component::Normal(part) = component else {
+            bail!("Invalid seed root")
+        };
+        dir = openat(&dir, part, flags | OFlags::DIRECTORY, Mode::empty())?.into();
+    }
+    let device = dir.metadata()?.dev();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(part) = component else {
+            bail!("Invalid seed path")
+        };
+        let file: File = openat(
+            &dir,
+            part,
+            if components.peek().is_some() {
+                flags | OFlags::DIRECTORY
+            } else {
+                flags
+            },
+            Mode::empty(),
+        )?
+        .into();
+        ensure!(file.metadata()?.dev() == device, "Mounted seed path");
+        dir = file;
+    }
+    Ok(dir)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn open(_: &Path, _: &Path) -> Result<File> {
     bail!("Seeding unsupported on this platform")
 }
