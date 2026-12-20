@@ -164,3 +164,37 @@ fn stalled_peer_times_out_without_payload_or_success() -> Result<()> {
         drained(&mut socket)
     })
 }
+
+#[test]
+fn corrupt_block_then_disconnect_cannot_complete_or_report_progress() -> Result<()> {
+    let (torrent, mut data) = fixture();
+    // Break every possible response, including both boundary pieces.
+    data.fill(0x80);
+    let mut selection = select(&torrent, &[(TARGET, PIECE as u64)])?;
+    let hash = selection.infohash.0;
+    selection.stall_timeout = Duration::from_millis(1500);
+    let (listener, peer) = local_seed()?;
+    let temp = tempfile::tempdir()?;
+    let stage = temp.path().canonicalize()?;
+    thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            receive(
+                &torrent,
+                selection,
+                &[peer],
+                &stage,
+                LIMITS,
+                &AtomicBool::new(false),
+                &|done, _| assert_eq!(done, 0),
+            )
+        });
+        let mut socket = accept(&listener)?;
+        exchange(&mut socket, hash, None)?;
+        let frame = request(&mut socket)?;
+        send_piece(&mut socket, &frame, &data)?;
+        socket.shutdown(std::net::Shutdown::Write)?;
+        let err = worker.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains("No verified progress"), "{err:#}");
+        drained(&mut socket)
+    })
+}

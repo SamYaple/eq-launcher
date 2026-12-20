@@ -147,6 +147,14 @@ fn open(_: &Path, _: &Path) -> Result<File> {
     bail!("Seeding unsupported on this platform")
 }
 
+/// Open a single regular file without following links or crossing a mount
+/// below the supplied root. Also used to inspect untrusted resume candidates.
+pub(crate) fn open_single(root: &Path, relative: &Path) -> Result<File> {
+    let file = open(root, relative)?;
+    check(&file, file.metadata()?.len())?;
+    Ok(file)
+}
+
 fn check(file: &File, size: u64) -> Result<()> {
     let meta = file.metadata()?;
     ensure!(
@@ -162,7 +170,7 @@ fn check(file: &File, size: u64) -> Result<()> {
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(64);
     for b in bytes {
         write!(out, "{b:02x}").unwrap();

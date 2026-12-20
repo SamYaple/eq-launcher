@@ -18,6 +18,8 @@ use eq_install::{
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fmt::Write, net::SocketAddr};
 
+mod resume;
+
 /// Immutable, already loaded metainfo. Private transfers require IPv4
 /// loopback peers. Public transfers accept optional caller-approved IPv4
 /// peers (including LAN seeds) in addition to public discovery.
@@ -211,30 +213,33 @@ impl Release {
             ready.push((group.layer.id(), input, selection, group.files));
         }
 
-        // create_stage repeats the plan's destination and disk checks. The
-        // catalog enforces disjoint paths, so write each file once in place.
+        // The full space check is conservative even with cached files.
+        // Trust no state from a prior job until this release is approved.
         active(control.cancel)?;
         let _session = peer_session(control)?;
         let stage = approved.create_stage()?;
         check_stage(stage.path())?;
+        let cache = resume::Cache::open(approved.staging_parent())?;
         let mut offset = 0;
         let mut remaining = approved
             .additions()
             .iter()
             .map(|file| file.path.as_str())
             .collect();
-        for (layer, input, selection, files) in ready {
+        for (layer, input, mut selection, files) in ready {
             active(control.cancel)?;
-            approved.recheck_layer(&remaining)?;
             let length = selection.total;
+            cache.restore(&mut selection, &files, control)?;
+            let restored = length - selection.total;
+            approved.recheck_layer(&remaining)?;
             receive(
                 input.metainfo,
                 selection,
                 input.peers,
-                stage.path(),
+                cache.path(),
                 limits,
                 control.cancel,
-                &|done, _| (control.progress)(offset + done, total),
+                &|done, _| (control.progress)(offset + restored + done, total),
             )
             .with_context(|| format!("Could not download layer {layer}"))?;
             offset += length;
@@ -242,6 +247,7 @@ impl Release {
                 remaining.remove(file.path.as_str());
             }
         }
+        cache.finish(approved.additions(), stage.path(), control)?;
         // Donor verification reports file counts. Do not mix those with
         // download bytes or permit the caller to apply a partial selection.
         let verify = Control {

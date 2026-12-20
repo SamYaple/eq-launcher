@@ -83,9 +83,23 @@ An empty or unavailable tracker leaves the caller's optional
 peers, memory-only DHT and peer exchange available. Public DHT uses UDP.
 
 All sources must stay in memory until the call returns. The worker checks
-every selected torrent before connecting, downloads serially to one private
-stage, then checks file hashes with the normal donor preview. Progress reports
-aggregate selected bytes. Wait for success even after reaching 100%.
+every selected torrent before connecting, downloads layers serially, then
+checks file hashes with the normal donor preview. Progress includes restored
+bytes. Wait for success even after reaching 100%.
+
+Both release APIs checkpoint interrupted downloads under
+`.eq-launcher-resume-v1` in the private staging parent. To resume, review and
+approve a fresh plan against the current release. Each requested file is
+reused only if its size and full SHA-256 still match. An incomplete file or
+changed pack file downloads again. A piece shared with a restored file may
+still cross the network. A fully restored layer needs no peer connection.
+The cache never grants approval to install or share data.
+
+Budget for the full job on restart, even with cached files. The worker moves
+completed downloads to a temporary donor on the same volume for final
+verification. Interrupting that final handoff may require downloading those
+files again. Unselected checkpoints can remain until their next use. With
+all launchers closed, the private checkpoint directory may be discarded.
 
 Recheck the approved signed release after transfer and before applying it.
 Keep the returned `Verified` alive through `repair::apply(verified.plan(), ...)`.
@@ -157,10 +171,13 @@ suite. Review the actual dependency licenses and notices before distribution.
   frames. It requests already verified data during transfer and again after
   an in-memory pause and resume. A fresh test process after interruption
   starts with an empty stage. The peer reads through disconnect and checks for
-  idle reconnects. This exercises engine restart. The launcher still
-  discards interrupted jobs and has no durable resume checkpoint.
+  idle reconnects. The separate two-layer repair test interrupts a download,
+  resumes without contacting the completed layer's peer, and checks that
+  editing a checkpoint forces a new download.
 - With sharing explicitly enabled, a loopback peer reads verified data.
-  A second peer cannot obtain a slot at a limit of one. Cancellation closes
+  Changing a file after unchoke closes the session before any changed block
+  can reach the requester. A second peer cannot obtain a slot at a limit
+  of one. Cancellation closes
   the existing connection and listener. Shut down the seed worker and wait
   for completion when opting out. Already transmitted or buffered data
   cannot be recalled. Download limits do not cap uploads.

@@ -410,7 +410,7 @@ mod tests {
         }
     }
 
-    fn fetch(port: u16, hash: [u8; 20]) -> Result<TcpStream> {
+    fn fetch(port: u16, hash: [u8; 20], edit: Option<&Path>) -> Result<TcpStream> {
         let mut socket = connect(port, hash, 42)?;
         let mut hs = [0; 68];
         socket.read_exact(&mut hs)?;
@@ -433,7 +433,15 @@ mod tests {
                 }
                 1 => {
                     assert!(have);
+                    if let Some(path) = edit {
+                        fs::write(path, b"edit")?;
+                    }
                     socket.write_all(&[0, 0, 0, 13, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4])?;
+                    if edit.is_some() {
+                        // No part of the modified block may reach the wire.
+                        closed(&mut socket)?;
+                        return Ok(socket);
+                    }
                 }
                 6 => anyhow::bail!("Seeder requested a download"),
                 7 => {
@@ -463,6 +471,15 @@ mod tests {
 
     #[test]
     fn one_inbound_slot_and_opt_out_disconnects_active_requester() -> Result<()> {
+        active_requester(false)
+    }
+
+    #[test]
+    fn same_length_edit_after_unchoke_disconnects_requester_without_sending() -> Result<()> {
+        active_requester(true)
+    }
+
+    fn active_requester(edit: bool) -> Result<()> {
         let (release, metadata, hash) = fixture(BYTES)?;
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("a.dat"), BYTES)?;
@@ -489,18 +506,42 @@ mod tests {
             });
             let endpoint = rx.recv_timeout(Duration::from_secs(10));
             let result = match endpoint {
-                Ok((1, port)) => fetch(port, hash).map(|socket| (port, socket)),
+                Ok((1, port)) => fetch(
+                    port,
+                    hash,
+                    edit.then(|| dir.path().join("a.dat")).as_deref(),
+                )
+                .map(|socket| (port, socket)),
                 _ => Err(anyhow::anyhow!("No ready layer")),
             };
+            if edit && result.is_ok() {
+                let start = std::time::Instant::now();
+                while !worker.is_finished() && start.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
             cancel.store(true, Ordering::Relaxed);
-            worker.join().unwrap()?;
+            let outcome = worker.join().unwrap();
             let (port, mut requester) = result?;
-            closed(&mut requester)?;
+            if edit {
+                assert!(
+                    outcome
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Seeding session interrupted")
+                );
+            } else {
+                outcome?;
+                closed(&mut requester)?;
+            }
             assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
             Ok(())
         })?;
         assert_eq!(fs::read_dir(dir.path())?.count(), 2);
-        assert_eq!(fs::read(dir.path().join("a.dat"))?, BYTES);
+        assert_eq!(
+            fs::read(dir.path().join("a.dat"))?,
+            if edit { b"edit" } else { BYTES }
+        );
         assert_eq!(fs::read(dir.path().join("user.ini"))?, b"private");
         Ok(())
     }

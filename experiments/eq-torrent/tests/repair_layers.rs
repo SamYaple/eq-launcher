@@ -224,7 +224,7 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
             .is_err()
     );
 
-    let transfer = |ctl: &Control<'_>, first_only: bool| -> Result<Verified> {
+    let transfer = |ctl: &Control<'_>, first_only: bool, resume: bool| -> Result<Verified> {
         // A failed stage may have created the scratch parent. Re-preview to
         // pin its current identity before approving each independent attempt.
         let fresh = torrent::preview(
@@ -241,8 +241,15 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
         let base_peers = [first.local_addr()?];
         let luclin_peers = [second.local_addr()?];
         thread::scope(|scope| -> Result<Verified> {
-            let one =
-                scope.spawn(|| serve(first, groups[0].layer.infohash(), b"classic.datcore.dat"));
+            let one = (!resume).then(|| {
+                scope.spawn(|| {
+                    serve(
+                        first.try_clone()?,
+                        groups[0].layer.infohash(),
+                        b"classic.datcore.dat",
+                    )
+                })
+            });
             let two = (!first_only).then(|| {
                 scope.spawn(|| serve(second, groups[1].layer.infohash(), b"luclin.datshared.dat"))
             });
@@ -257,7 +264,12 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
                 }),
                 _ => unreachable!(),
             });
-            one.join().unwrap()?;
+            if let Some(one) = one {
+                one.join().unwrap()?;
+            } else {
+                first.set_nonblocking(true)?;
+                assert_eq!(first.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            }
             if let Some(two) = two {
                 two.join().unwrap()?;
             }
@@ -273,9 +285,18 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
             }
         },
     };
-    assert!(transfer(&interrupted, true).is_err());
+    assert!(transfer(&interrupted, true, false).is_err());
     assert!(cancel.swap(false, Ordering::Relaxed));
-    assert!(fs::read_dir(&scratch)?.next().is_none());
+    let checkpoint = scratch
+        .join(".eq-launcher-resume-v1")
+        .read_dir()?
+        .find_map(|e| {
+            e.ok()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|s| s == "part"))
+        })
+        .context("Missing interrupted file")?;
+    assert_eq!(fs::read(&checkpoint)?, b"classic.dat");
     assert!(!target.join("classic.dat").exists());
 
     // Piece verification alone must never yield an applicable donor. Change
@@ -284,18 +305,12 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
         cancel: &cancel,
         progress: &|done, total| {
             if done == total {
-                let stage = fs::read_dir(&scratch)
-                    .unwrap()
-                    .next()
-                    .unwrap()
-                    .unwrap()
-                    .path();
-                fs::write(stage.join("classic.dat"), "corrupt.dat").unwrap();
+                fs::write(&checkpoint, "corrupt.dat").unwrap();
             }
         },
     };
     assert!(
-        transfer(&tamper, false)
+        transfer(&tamper, false, true)
             .err()
             .unwrap()
             .to_string()
@@ -305,14 +320,49 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
     assert!(!target.join("classic.dat").exists());
 
     let bytes = std::cell::Cell::new(0);
+    let restored_shared_piece = std::cell::Cell::new(false);
     let progress = Control {
         cancel: &cancel,
         progress: &|done, total| {
             assert_eq!(total, 31);
             assert!(done >= bytes.replace(done));
+            if done == 21 {
+                restored_shared_piece.set(true);
+            }
         },
     };
-    let verified = transfer(&progress, false)?;
+    // A new process can reconstruct the entire job from the newly approved
+    // catalog. Reject a same-length edit, then resume with no base peer.
+    assert!(transfer(&interrupted, true, false).is_err());
+    assert!(cancel.swap(false, Ordering::Relaxed));
+    fs::write(&checkpoint, b"corrupt.dat")?;
+    assert!(transfer(&interrupted, true, false).is_err());
+    assert!(cancel.swap(false, Ordering::Relaxed));
+
+    // Lose one file out of a shared piece after an interruption. The
+    // second layer's other complete file counts toward progress immediately.
+    let late = Control {
+        cancel: &cancel,
+        progress: &|done, total| {
+            if done == total {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    };
+    assert!(transfer(&late, false, true).is_err());
+    assert!(cancel.swap(false, Ordering::Relaxed));
+    let shared = checkpoint
+        .parent()
+        .unwrap()
+        .read_dir()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            p.extension().is_some_and(|s| s == "part") && fs::read(p).unwrap() == b"shared.dat"
+        })
+        .context("Missing shared piece checkpoint")?;
+    fs::write(shared, b"sh")?;
+    let verified = transfer(&progress, false, true)?;
+    assert!(restored_shared_piece.get());
     assert_eq!(bytes.get(), 31);
     assert_eq!(verified.plan().additions(), plan.additions());
     let stage = fs::read_dir(&scratch)?.next().unwrap()?.path();
