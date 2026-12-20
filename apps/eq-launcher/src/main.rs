@@ -6,6 +6,8 @@ mod review;
 mod view;
 
 #[cfg(test)]
+mod graphics_choice_tests;
+#[cfg(test)]
 mod tests;
 
 use anyhow::{Context, Result, ensure};
@@ -37,6 +39,7 @@ struct Catalog {
     name: String,
     profiles: Vec<String>,
     profile: String,
+    single_graphics: bool,
     options: Vec<manifest::Choice>,
     extras: BTreeSet<String>,
     conflict: Option<String>,
@@ -47,6 +50,7 @@ impl Catalog {
         let profiles = manifest::profiles(&bytes)?;
         let profile = profiles.first().context("No profiles available")?.clone();
         let options = manifest::choices(&bytes, &profile)?;
+        let single_graphics = manifest::single_graphics(&bytes, &profile)?;
         let conflict = manifest::resolve(&bytes, &profile, &[])
             .err()
             .map(|e| e.to_string());
@@ -55,6 +59,7 @@ impl Catalog {
             name,
             profiles,
             profile,
+            single_graphics,
             options,
             extras: BTreeSet::new(),
             conflict,
@@ -81,6 +86,35 @@ impl Catalog {
     fn selection(&self) -> Result<Selection> {
         let extras: Vec<_> = self.extras.iter().cloned().collect();
         manifest::resolve(&self.bytes, &self.profile, &extras)
+    }
+
+    fn switch_profile(&mut self, profile: String) -> Result<()> {
+        let options = manifest::choices(&self.bytes, &profile)?;
+        let single_graphics = manifest::single_graphics(&self.bytes, &profile)?;
+        self.profile = profile;
+        self.options = options;
+        self.single_graphics = single_graphics;
+        self.extras.clear();
+        Ok(())
+    }
+
+    /// Return true when another checkbox also needs to be redrawn.
+    fn set_extra(&mut self, index: usize, enabled: bool) -> bool {
+        let item = &self.options[index];
+        if !enabled {
+            self.extras.remove(&item.id);
+            return false;
+        }
+        let mut replaced = false;
+        if self.single_graphics && item.graphics {
+            for other in &self.options {
+                if other.graphics && other.id != item.id {
+                    replaced |= self.extras.remove(&other.id);
+                }
+            }
+        }
+        self.extras.insert(item.id.clone());
+        replaced
     }
 
     fn controls(&mut self, ui: &mut Ui) -> Result<bool> {
@@ -110,11 +144,17 @@ impl Catalog {
                     }
                 });
             if profile != self.profile {
-                self.options = manifest::choices(&self.bytes, &profile)?;
-                self.profile = profile;
-                self.extras.clear();
+                self.switch_profile(profile)?;
                 changed = true;
             }
+            ui.colored_label(
+                MUTED,
+                if self.single_graphics {
+                    "Original eqgame.exe"
+                } else {
+                    "Rust client"
+                },
+            );
             Ok::<_, anyhow::Error>(())
         })
         .inner?;
@@ -127,7 +167,8 @@ impl Catalog {
             let mut options = self
                 .options
                 .iter()
-                .filter(|item| {
+                .enumerate()
+                .filter(|(_, item)| {
                     if item.graphics {
                         kind.is_none()
                     } else {
@@ -138,9 +179,20 @@ impl Catalog {
             if options.peek().is_none() {
                 continue;
             }
+            let mut toggles = Vec::new();
             ui.horizontal_wrapped(|ui| {
                 ui.strong(label);
-                for item in options {
+                if kind.is_none() {
+                    ui.colored_label(
+                        MUTED,
+                        if self.single_graphics {
+                            "Choose one or none"
+                        } else {
+                            "Select any"
+                        },
+                    );
+                }
+                for (index, item) in options {
                     let mut enabled = self.extras.contains(&item.id);
                     if ui
                         .push_id(&item.id, |ui| {
@@ -150,15 +202,17 @@ impl Catalog {
                         .inner
                         .changed()
                     {
-                        if enabled {
-                            self.extras.insert(item.id.clone());
-                        } else {
-                            self.extras.remove(&item.id);
-                        }
-                        changed = true;
+                        toggles.push((index, enabled));
                     }
                 }
             });
+            for (index, enabled) in toggles {
+                if self.set_extra(index, enabled) {
+                    ui.ctx()
+                        .request_discard("Refresh the previous graphics pack checkbox");
+                }
+                changed = true;
+            }
         }
         if changed {
             self.conflict = self.selection().err().map(|e| e.to_string());
