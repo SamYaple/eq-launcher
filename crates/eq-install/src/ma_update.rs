@@ -85,6 +85,11 @@ pub fn configured() -> bool {
         .is_ok_and(|target| !KEYS.is_empty() || PINS.iter().any(|p| p.target == target))
 }
 
+/// A one-time pinned bootstrap does not provide a trusted update channel.
+pub fn signed_updates_available() -> bool {
+    ma_store::host_target().is_ok() && !KEYS.is_empty()
+}
+
 #[derive(Clone, Debug)]
 pub struct Plan {
     asset: Asset,

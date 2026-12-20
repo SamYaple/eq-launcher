@@ -149,13 +149,23 @@ impl Auto {
     }
 
     /// Consume the worker when complete or when Play becomes busy.
-    pub(super) fn finished(&mut self, ctx: &egui::Context, idle: bool) -> bool {
+    pub(super) fn finished(
+        &mut self,
+        ctx: &egui::Context,
+        idle: bool,
+        selected: Option<&mut Option<PathBuf>>,
+    ) -> bool {
         if !self.installing && !idle {
             return true;
         }
         let Some(result) = self.job.poll(ctx) else {
             return false;
         };
+        if let Ok(Outcome::Selected(path)) = &result
+            && let Some(current) = selected
+        {
+            *current = Some(path.clone());
+        }
         if let Ok(Outcome::Checked(plan)) = result
             && !plan.is_current()
             && plan.can_auto_update()
@@ -199,7 +209,7 @@ pub(super) struct Dialog {
 pub(super) enum Action {
     Stay,
     Close,
-    Select(PathBuf),
+    Select(PathBuf, bool),
 }
 
 impl Dialog {
@@ -311,10 +321,10 @@ impl Dialog {
                 }
             });
             if select {
-                return Action::Select(path.clone());
+                return Action::Select(path.clone(), true);
             }
             if let Some(mut enabled) = local.automatic
-                && (configured || enabled)
+                && (ma_update::signed_updates_available() || enabled)
             {
                 if ui
                     .checkbox(
@@ -371,7 +381,7 @@ impl Dialog {
                 .set_title("Choose a trusted MA Client executable")
                 .pick_file()
         {
-            return Action::Select(path);
+            return Action::Select(path, false);
         }
         ui.colored_label(
             MUTED,
@@ -393,7 +403,7 @@ impl Dialog {
             match result {
                 Ok(Outcome::Local(local)) => self.local = Some(local),
                 Ok(Outcome::Checked(plan)) => self.plan = Some(plan),
-                Ok(Outcome::Selected(path)) => return Action::Select(path),
+                Ok(Outcome::Selected(path)) => return Action::Select(path, true),
                 Ok(Outcome::Skip) => (),
                 Err(_) if cancelled => self.error = Some("Operation cancelled.".into()),
                 Err(error) => self.error = Some(format!("{error:#}")),

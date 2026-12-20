@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Ui};
+use eq_install::play::choice::Choice;
 use eq_install::{play, sso};
 use std::{
     path::{Path, PathBuf},
@@ -13,6 +14,7 @@ use std::{
 };
 
 mod ma_client;
+mod remembered;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +40,10 @@ pub struct Session {
     updates: crate::server_files::Updates,
     updating: bool,
     native: Option<PathBuf>,
+    client_file: Option<PathBuf>,
+    restoring: Option<remembered::Load>,
+    managed_client: bool,
+    manual_saved: bool,
     ma_dialog: Option<ma_client::Dialog>,
     automatic: Option<ma_client::Auto>,
     offline: bool,
@@ -58,7 +64,7 @@ pub struct Session {
 
 impl Session {
     pub fn start_auto_update(&mut self) {
-        if self.visible && !self.active() && self.native.is_none() {
+        if self.visible && !self.active() && (self.native.is_none() || self.managed_client) {
             self.automatic = ma_client::Auto::start();
         }
     }
@@ -120,6 +126,7 @@ impl Session {
     }
 
     fn preview_game(&self) -> Result<(play::Plan, Option<sso::Settings>)> {
+        self.check_remembered_client()?;
         ensure!(!self.active(), "A game launch is already active.");
         let settings = if self.use_sso {
             ensure!(!self.offline, "Turn off offline mode to use SSO.");
@@ -314,6 +321,7 @@ impl Session {
             ui.horizontal_wrapped(|ui| {
                 if choice(ui, self.native.is_none(), TITANIUM_CLIENT).clicked() {
                     self.native = None;
+                    self.remember(Choice::Original);
                     self.offline = false;
                     self.ready = false;
                 }
@@ -459,6 +467,9 @@ impl Session {
         seeding: Option<&str>,
     ) -> Action {
         self.poll(ui.ctx());
+        if self.loading_choice(ui) {
+            return Action::Stay;
+        }
         ui.spacing_mut().item_spacing.y = 11.;
         let idle = !self.active()
             && self.review.is_none()
@@ -466,9 +477,13 @@ impl Session {
             && !self.proxy_dialog
             && !self.updating
             && self.ma_dialog.is_none()
-            && self.native.is_none();
+            && (self.native.is_none() || self.managed_client);
         if let Some(task) = &mut self.automatic
-            && task.finished(ui.ctx(), idle)
+            && task.finished(
+                ui.ctx(),
+                idle,
+                self.managed_client.then_some(&mut self.native),
+            )
         {
             self.automatic = None;
         }
@@ -597,9 +612,14 @@ impl Session {
         if let Some(dialog) = &mut self.ma_dialog {
             match dialog.draw(ui.ctx()) {
                 ma_client::Action::Close => self.ma_dialog = None,
-                ma_client::Action::Select(path) => {
+                ma_client::Action::Select(path, managed) => {
                     self.ma_dialog = None;
-                    self.select_client(path);
+                    self.select_client(path.clone());
+                    self.remember(if managed {
+                        Choice::Managed
+                    } else {
+                        Choice::Manual(path)
+                    });
                 }
                 ma_client::Action::Stay => (),
             }

@@ -896,6 +896,10 @@ impl Launcher {
             self.session.resume(root);
         }
         self.bind_sharing(!matches!(source, SelectionSource::Resume));
+        if let Some(file) = &self.preferences {
+            self.session
+                .restore_client(file.with_file_name("clients.json"));
+        }
         if !matches!(source, SelectionSource::Resume)
             && let Some(file) = &self.preferences
         {
