@@ -33,7 +33,7 @@ use std::{
 };
 use view::*;
 
-const DEFAULT_SIZE: egui::Vec2 = egui::vec2(680., 510.);
+const DEFAULT_SIZE: egui::Vec2 = egui::vec2(832., 624.);
 
 fn main() -> eframe::Result {
     if let Some(result) = eq_install::launcher_update::handle_args() {
@@ -455,14 +455,14 @@ fn entry(
             ui.set_min_height((ui.ctx().content_rect().height() / 3. - 100.).clamp(58., 100.));
             brand::icon(ui, icon);
             ui.add_space(6.);
-            let info_width = ui.available_width() - 150.;
+            let info_width = ui.available_width() - 168. - ui.spacing().item_spacing.x;
             ui.allocate_ui_with_layout(
                 egui::vec2(info_width, 60.),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_min_width(info_width);
                     ui.add_space(3.);
-                    ui.label(RichText::new(title).size(20.).strong());
+                    ui.label(RichText::new(title).size(22.).strong());
                     ui.add(egui::Label::new(RichText::new(detail).color(MUTED)).truncate())
                         .on_hover_text(detail);
                 },
@@ -471,7 +471,7 @@ fn entry(
             if featured {
                 button = egui::Button::new(RichText::new(action).strong().color(INK)).fill(GOLD);
             }
-            clicked = ui.add_sized([142., BUTTON_HEIGHT], button).clicked();
+            clicked = ui.add_sized([168., BUTTON_HEIGHT], button).clicked();
         });
     });
     clicked
@@ -1389,7 +1389,7 @@ impl Launcher {
                     .id_salt(page)
                     .show(ui, |ui| {
                         egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(18, inset))
+                            .inner_margin(egui::Margin::symmetric(24, inset))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 self.page(ui);

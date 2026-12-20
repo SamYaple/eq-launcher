@@ -1080,6 +1080,59 @@ fn torrent_updates_recognized_pack_files_only_after_review() -> Result<()> {
 }
 
 #[test]
+fn zone_descriptors_need_explicit_replacement_and_keep_the_original() -> Result<()> {
+    let f = Fixture::new();
+    let paths = [
+        "umbral_chr.txt",
+        "bazaar_assets.txt",
+        "bazaar_EnvironmentEmitters.txt",
+    ];
+    let mut selected = selection(&paths);
+    selected.generation = "titanium".into();
+    for path in paths {
+        fs::write(f.target.join(path), b"old")?;
+    }
+    for file in selection(&[
+        "notes.txt",
+        "eqhost.txt",
+        "user_assets.txt",
+        "maps/umbral_chr.txt",
+        "nested/test_chr.txt",
+    ])
+    .files
+    {
+        assert!(!replaceable(&file), "{}", file.path);
+    }
+    let ordinary = torrent::preview(
+        &f.target,
+        &f._tmp.path().join("staging"),
+        &selected,
+        &selected.files,
+        &control(),
+        None,
+    )?;
+    assert!(ordinary.replacements().is_empty() && ordinary.additions().is_empty());
+    let preview = damaged_stock_preview(&f, &paths)?;
+    assert_eq!(preview.replacements().len(), paths.len());
+    let stage = preview.create_stage()?;
+    for path in paths {
+        assert_eq!(fs::read(f.target.join(path))?, b"old");
+        fs::write(stage.path().join(path), b"abc")?;
+    }
+    let verified = torrent::staged(&preview, stage.path(), &control())?;
+    assert_eq!(apply(&verified, &control())?, paths.len());
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(fs::read(f.target.join(path))?, b"abc");
+        assert_eq!(
+            fs::read(repair_folder(&f.target).join(format!("{i}.original")))?,
+            b"old"
+        );
+    }
+    assert!(damaged_stock_preview(&f, &paths)?.replacements().is_empty());
+    Ok(())
+}
+
+#[test]
 fn torrent_replacement_requires_matching_original_review_and_verified_stage() -> Result<()> {
     let f = Fixture::new();
     let scratch = f._tmp.path().join("staging");

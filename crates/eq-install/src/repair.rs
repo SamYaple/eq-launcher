@@ -389,11 +389,9 @@ fn replaceable(entry: &Entry) -> bool {
                     | "mod"
                     | "lay"
                     | "emt"
-            )
-        ) || matches!(
-            path.as_str(),
-            "spells_us.txt" | "eqstr_us.txt" | "dbstr_us.txt"
-        ))
+            ) // Apply the same narrow text-file rules to damaged and missing
+              // zone descriptors. Arbitrary notes and player maps stay protected.
+        ) || (path.ends_with(".txt") && torrent::eligible(entry)))
 }
 
 // A path may have multiple signed versions. Keep each size and digest

@@ -314,7 +314,11 @@ impl Wizard {
                         self.message = None;
                     }
                     let discs = matches!(self.media, Media::Cds(_));
-                    if choice(ui, discs, "Physical CDs").clicked() && !discs {
+                    if choice(ui, discs, "Physical CDs")
+                        .on_hover_text("Start with disc 1. Setup will ask you to swap CDs.")
+                        .clicked()
+                        && !discs
+                    {
                         self.media = Media::Cds(None);
                         self.message = None;
                     }
@@ -346,16 +350,6 @@ impl Wizard {
                 self.message = None;
             }
             self.limits.inline(ui);
-            field(ui, "", |ui| {
-                ui.colored_label(
-                    MUTED,
-                    if matches!(self.media, Media::Cds(_)) {
-                        "Select the drive with disc 1. Setup will ask for each CD."
-                    } else {
-                        "Use a matching five-disc set you’re authorized to install."
-                    },
-                )
-            });
         });
         form_card(ui, |ui| {
             if folder(ui, "Parent folder", &mut self.parent) {
@@ -382,23 +376,22 @@ impl Wizard {
             });
             ui.separator();
             field(ui, "Server files", |ui| {
-                ui.collapsing("Profiles and requirements", |ui| {
-                    ui.label("Use all five Titanium CDs, five local ISOs or Internet Archive. Customize the installation in Files & packs.");
-                    ui.label("Project 1999 needs Titanium and a reviewed P99 package, including dsetup.dll and spells_us.txt.");
-                    ui.label("Titanium Client runs on Windows or Linux with Wine. MA Client requires an x64 Windows or Linux build. Offline viewing needs no server package.");
-                    ui.colored_label(MUTED, "Quarm requires TAKP media. Setup is unavailable.");
-                    ui.colored_label(MUTED, "RoF2 is a separate generation. No setup or launch profile is available.");
-                });
                 if ui.add_enabled(self.release.is_some(), egui::Checkbox::new(&mut self.p99, "Include P99 Files"))
                     .on_disabled_hover_text("No P99 package is listed in the trusted manifest.")
                     .on_hover_text("Install the Project 1999 server files with the game. Clear for stock Titanium.")
                     .changed() {
                     self.message = None;
                 }
+                ui.collapsing("Profiles and requirements", |ui| {
+                    ui.label("Use a matching five-disc Titanium set you’re authorized to install. For CDs, start with disc 1 and swap discs when prompted.");
+                    ui.label("Project 1999 needs the P99 files. For stock Titanium, clear the checkbox. You can add packs later in Files & packs.");
+                    ui.label("Titanium Client needs Windows or Wine. Offline viewing with MA Client needs no server files.");
+                    ui.colored_label(MUTED, "Quarm needs TAKP media. This installer supports neither TAKP nor RoF2.");
+                });
             });
         });
         let needed = if matches!(self.media, Media::Cds(None)) {
-            Some("Choose the root folder of disc 1.")
+            Some("Choose the drive with disc 1. Setup will ask for each CD.")
         } else if matches!(&self.media,Media::Isos(paths) if paths.len()!=5) {
             Some("Couldn’t find a full set. Select all five ISOs together.")
         } else if self.parent.is_none() {

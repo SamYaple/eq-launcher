@@ -389,7 +389,7 @@ fn render_compact(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(680., 510.),
+                crate::DEFAULT_SIZE,
             )),
             events,
             ..Default::default()
@@ -398,6 +398,26 @@ fn render_compact(
     );
     out.textures_delta.clear();
     out
+}
+
+#[test]
+fn compact_install_shows_the_whole_review_button_for_each_medium() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut app = crate::Launcher::new()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let isos = (1..=5)
+        .map(|n| temp.path().join(format!("{n}.iso")))
+        .collect();
+    for media in [Media::Archive, Media::Isos(isos), Media::Cds(None)] {
+        let mut wizard = Wizard::with_preferences(Ok(temp.path().join("transfers.json")));
+        wizard.media = media;
+        app.install = Some(wizard);
+        render_compact(&mut app, &ctx, vec![]);
+        let out = render_compact(&mut app, &ctx, vec![]);
+        crate::tests::assert_button_visible(&out, crate::DEFAULT_SIZE, "Review installation");
+    }
+    Ok(())
 }
 
 fn button(out: &egui::FullOutput, name: &str) -> egui::Pos2 {

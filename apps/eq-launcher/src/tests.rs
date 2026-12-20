@@ -343,7 +343,7 @@ fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
             .unwrap_or_else(|| panic!("Missing {label}"))
     };
     let mut app = Launcher::new()?;
-    let larger = egui::vec2(800., 600.);
+    let larger = egui::vec2(1024., 768.);
     for size in [DEFAULT_SIZE, larger] {
         let out = frame(&mut app, size);
         let play = visible(&out, "Choose folder");
@@ -368,6 +368,68 @@ fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
         let out = frame(&mut app, size);
         visible(&out, "Back to launcher");
         visible(&out, "Review installation");
+    }
+    Ok(())
+}
+
+pub(super) fn assert_button_visible(out: &egui::FullOutput, size: egui::Vec2, label: &str) {
+    // A caption can still fit when the lower edge of its button is clipped.
+    let mut shapes = out.shapes.iter().rev();
+    let center = shapes
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("Missing {label} at {size:?}"));
+    let (rect, clip) = shapes
+        .find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.rect.contains(center) => Some((r.rect, s.clip_rect)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("Missing button behind {label}"));
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    assert_eq!(rect.height(), BUTTON_HEIGHT, "{label}");
+    assert!(
+        screen.intersect(clip).contains_rect(rect),
+        "{label} at {rect:?} clipped by {clip:?} or {size:?}"
+    );
+}
+
+#[test]
+fn download_review_actions_stay_visible_after_shrinking() -> Result<()> {
+    for (packs, action) in [
+        (true, "Download and install"),
+        (false, "Download and repair"),
+    ] {
+        let mut app = Launcher::new()?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        // Keep the same scroll state. The summary fits at first, then pushes
+        // the actions below the fold without a fresh preview or focus change.
+        for size in [egui::vec2(1280., 960.), DEFAULT_SIZE] {
+            let frame = |app: &mut Launcher| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_space(DEFAULT_SIZE.y + 60.);
+                        app.review_download(ui, packs);
+                    });
+                })
+            };
+            // Let egui finish the scroll and scrollbar layout after resizing.
+            for _ in 0..4 {
+                frame(&mut app).textures_delta.clear();
+            }
+            let mut out = frame(&mut app);
+            out.textures_delta.clear();
+            assert_button_visible(&out, size, "Cancel");
+            assert_button_visible(&out, size, action);
+        }
     }
     Ok(())
 }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 pub const TITANIUM_CLIENT: &str = "Titanium Client";
 pub const MA_CLIENT: &str = "MA Client";
-pub const BUTTON_HEIGHT: f32 = 30.;
+pub const BUTTON_HEIGHT: f32 = 34.;
 
 pub const GOLD: Color32 = Color32::from_rgb(240, 201, 130);
 pub const MINT: Color32 = Color32::from_rgb(129, 220, 191);
@@ -12,7 +12,7 @@ pub const MUTED: Color32 = Color32::from_rgb(168, 185, 203);
 pub const PANEL: Color32 = Color32::from_rgb(26, 36, 49);
 const LABEL_PANEL: Color32 = Color32::from_rgb(20, 29, 41);
 const PANEL_EDGE: Color32 = Color32::from_rgb(44, 61, 79);
-const LABEL_WIDTH: f32 = 120.;
+const LABEL_WIDTH: f32 = 136.;
 const COLUMN_PADDING: f32 = 12.;
 pub const INK: Color32 = Color32::from_rgb(15, 23, 34);
 
@@ -21,15 +21,15 @@ pub fn theme(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.all_styles_mut(|s| {
         for (kind, size) in [
-            (TextStyle::Body, 14.),
-            (TextStyle::Button, 14.),
-            (TextStyle::Heading, 22.),
-            (TextStyle::Small, 12.),
+            (TextStyle::Body, 16.),
+            (TextStyle::Button, 16.),
+            (TextStyle::Heading, 24.),
+            (TextStyle::Small, 13.),
         ] {
             s.text_styles.insert(kind, FontId::proportional(size));
         }
-        s.spacing.item_spacing = vec2(8., 6.);
-        s.spacing.icon_spacing = 8.;
+        s.spacing.item_spacing = vec2(10., 7.);
+        s.spacing.icon_spacing = 10.;
         s.spacing.button_padding = vec2(11., 5.);
         s.spacing.interact_size.y = BUTTON_HEIGHT;
         s.spacing.window_margin = egui::Margin::same(16);
@@ -124,10 +124,28 @@ fn download_summary(
     budgets: &[eq_install::space::VolumeBudget],
     error: Option<&str>,
 ) {
-    ui.strong(format!("Download {} via {method}", capacity(total)));
-    for (name, size) in downloads {
-        ui.label(format!("{name}  ·  {}", capacity(*size)));
-    }
+    ui.scope(|ui| {
+        // Compact rows for text only. Keep every interactive control full height.
+        ui.spacing_mut().interact_size.y = ui.text_style_height(&egui::TextStyle::Body);
+        ui.horizontal(|ui| {
+            ui.strong(format!("Download via {method}"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.colored_label(MINT, RichText::new(capacity(total)).strong());
+            });
+        });
+        ui.separator();
+        for (name, size) in downloads {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.colored_label(MUTED, capacity(*size));
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(name).truncate())
+                            .on_hover_text(name);
+                    });
+                });
+            });
+        }
+    });
     ui.separator();
     if let Some(message) = error {
         ui.colored_label(GOLD, message);
@@ -248,7 +266,7 @@ pub fn torrent_issues(ui: &mut Ui, preview: &crate::torrents::Preview) {
 }
 
 pub fn download_actions(ui: &mut Ui, action: &str, ready: bool) -> Option<bool> {
-    ui.horizontal(|ui| {
+    let row = ui.horizontal(|ui| {
         let cancel = ui.button("Cancel");
         let approve = ui.add_enabled(
             ready,
@@ -263,8 +281,26 @@ pub fn download_actions(ui: &mut Ui, action: &str, ready: bool) -> Option<bool> 
         } else {
             None
         }
-    })
-    .inner
+    });
+    // A larger window can reset the containing scroll area's offset. Keep
+    // visible actions in view as it shrinks, without overriding manual scroll.
+    let size = ui.ctx().content_rect().size();
+    let id = ui.id().with(("download actions", action));
+    let visible = ui.clip_rect().contains_rect(row.response.rect);
+    let previous = ui.data_mut(|data| {
+        let last = data.get_temp::<(egui::Vec2, bool)>(id);
+        data.insert_temp(id, (size, visible));
+        last
+    });
+    if !visible && previous.is_some_and(|(old, shown)| shown && (size.y < old.y || size.x < old.x))
+    {
+        ui.scroll_to_rect_animation(
+            row.response.rect.expand(15.),
+            None,
+            egui::style::ScrollAnimation::none(),
+        );
+    }
+    row.inner
 }
 
 /// Report a committed edit. Writing settings on every pixel of a drag
@@ -277,7 +313,7 @@ pub fn transfer_fields(
     let speed = ui.label("Download");
     let rate = ui
         .add_sized(
-            [91., BUTTON_HEIGHT],
+            [104., BUTTON_HEIGHT],
             egui::DragValue::new(&mut limits.max_download_mb_per_sec)
                 .range(0..=max)
                 .update_while_editing(false)
@@ -389,7 +425,7 @@ fn panel() -> egui::Frame {
         .fill(PANEL)
         .stroke((1., PANEL_EDGE))
         .corner_radius(9)
-        .inner_margin(14)
+        .inner_margin(16)
 }
 
 pub fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
@@ -564,7 +600,7 @@ pub fn folder(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bool {
     let mut changed = false;
     field(ui, label, |ui| {
         ui.horizontal(|ui| {
-            let space = (ui.available_width() - 98.).max(80.);
+            let space = (ui.available_width() - 100. - ui.spacing().item_spacing.x).max(80.);
             let text = path.as_ref().map_or_else(
                 || "Choose a folder".to_string(),
                 |p| p.display().to_string(),
@@ -579,7 +615,7 @@ pub fn folder(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bool {
                 },
             );
             if ui
-                .add_sized([90., BUTTON_HEIGHT], egui::Button::new("Browse"))
+                .add_sized([100., BUTTON_HEIGHT], egui::Button::new("Browse"))
                 .clicked()
                 && let Some(p) = pick_folder(label)
             {
