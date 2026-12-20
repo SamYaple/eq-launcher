@@ -27,10 +27,28 @@
     "page": "https://www.project1999.com/forums/showthread.php?t=28335"
   },
   "skin-rustle": {
-    "page": "https://www.eqinterface.com/downloads/fileinfo.php?id=6828"
+    "page": "https://www.eqinterface.com/downloads/fileinfo.php?id=6828",
+    "archives": [
+      {
+        "url": "https://drive.usercontent.google.com/download?id=1vGvdqytF0BRPzcFkBDPI3sSIANUjUOeV&export=download&confirm=t",
+        "sha256": "6059d02ba6f604923991b223d233600dc19a2138b3db127dede0a2397401d26e",
+        "size": 2063825,
+        "strip_prefix": "rustle2",
+        "destination": "uifiles/rustle2"
+      }
+    ]
   },
   "skin-rustle-4k": {
-    "page": "https://www.eqinterface.com/downloads/fileinfo.php?id=6829"
+    "page": "https://www.eqinterface.com/downloads/fileinfo.php?id=6829",
+    "archives": [
+      {
+        "url": "https://drive.usercontent.google.com/download?id=11HKJ0A3BxBU8bSr8CWbt3ykciKIa1rYe&export=download&confirm=t",
+        "sha256": "3f5b770f8e5dc51c5a284e597bef28140e75727a902f0887c9c8459176989cd8",
+        "size": 3042184,
+        "strip_prefix": "rustle2.4k",
+        "destination": "uifiles/rustle2.4k"
+      }
+    ]
   },
   "eq-classic-hd": {
     "page": "https://www.project1999.com/forums/showthread.php?t=280545"

@@ -132,9 +132,18 @@ fn hex(s: &str, len: usize) -> bool {
 fn archive(a: &Archive) -> Result<()> {
     let url = https(&a.url)?;
     let path = url.path();
-    let approved = match url.domain().unwrap() {
-        "www.eqmaps.info" | "www.eqinterface.com" => path.ends_with(".zip"),
-        "codeload.github.com" => {
+    let approved = match (url.domain().unwrap(), url.query()) {
+        ("www.eqmaps.info" | "www.eqinterface.com", None) => path.ends_with(".zip"),
+        ("drive.usercontent.google.com", Some(query)) if path == "/download" => query
+            .strip_prefix("id=")
+            .and_then(|rest| rest.strip_suffix("&export=download&confirm=t"))
+            .is_some_and(|id| {
+                id.len() == 33
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            }),
+        ("codeload.github.com", None) => {
             let parts = path.split('/').collect::<Vec<_>>();
             matches!(parts.as_slice(), ["", owner, repo, "zip", commit]
             if hex(commit,40) && [owner, repo].iter().all(|part| {
@@ -143,10 +152,7 @@ fn archive(a: &Archive) -> Result<()> {
         }
         _ => false,
     };
-    ensure!(
-        approved && url.query().is_none(),
-        "Expected a direct approved ZIP source"
-    );
+    ensure!(approved, "Expected a direct approved ZIP source");
     ensure!(
         hex(&a.sha256, 64) && (1..=8u64 << 30).contains(&a.size),
         "Invalid publisher ZIP pin"
@@ -269,6 +275,42 @@ mod tests {
             .unwrap()
             .publisher
             .unwrap())
+    }
+
+    #[test]
+    fn rustle_sources_use_only_canonical_drive_downloads() -> Result<()> {
+        let sources: BTreeMap<String, Publisher> =
+            serde_json::from_slice(include_bytes!("../../../../manifests/publishers.json"))?;
+        for (key, prefix) in [("skin-rustle", "rustle2"), ("skin-rustle-4k", "rustle2.4k")] {
+            let publisher = &sources[key];
+            page(&publisher.page, &[])?;
+            assert_eq!(publisher.archives.len(), 1);
+            let a = &publisher.archives[0];
+            archive(a)?;
+            assert_eq!(a.strip_prefix, prefix);
+            assert_eq!(a.destination, format!("uifiles/{prefix}"));
+            assert!(page(&a.url, &[]).is_err());
+            let mut invalid = a.clone();
+            for url in [
+                a.url
+                    .replace("drive.usercontent.google.com", "drive.google.com"),
+                a.url.replace(".com/", ".com.example.org/"),
+                a.url.replace("/download?", "/download/?"),
+                a.url.replace("id=", "id=x"),
+                a.url.replace("id=1", "id=/"),
+                a.url.replace("id=1", "id=%31"),
+                a.url
+                    .replace("&export=download&confirm=t", "&confirm=t&export=download"),
+                a.url.replace("&confirm=t", ""),
+                a.url.replace("confirm=t", "confirm=other"),
+                format!("{}&id=1", a.url),
+                format!("{}&token=secret", a.url),
+            ] {
+                invalid.url = url;
+                assert!(archive(&invalid).is_err(), "Accepted {}", invalid.url);
+            }
+        }
+        Ok(())
     }
 
     #[test]
