@@ -371,6 +371,34 @@ fn unsigned_manifest_cannot_install_programs_or_configure_git() {
 }
 
 #[test]
+fn torrent_rechecks_space_before_next_layer_and_reserves_publication() -> Result<()> {
+    let f = Fixture::new();
+    let selected = selection(&["one.eqg", "two.s3d"]);
+    let plan = torrent::preview(
+        &f.target,
+        &f.donor,
+        &selected,
+        &selected.files,
+        &control(),
+        None,
+    )?;
+    assert_eq!(plan.additions().len(), 2);
+    let remaining = std::collections::HashSet::from(["two.s3d"]);
+    let initial = plan.budgets()[0].required;
+    crate::space::with_available(&[initial - 1, crate::space::MARGIN], || {
+        plan.recheck_layer(&remaining).unwrap();
+        assert!(
+            plan.recheck_layer(&remaining)
+                .unwrap_err()
+                .to_string()
+                .contains("shortfall")
+        );
+    });
+    assert!(!f.target.join("one.eqg").exists());
+    Ok(())
+}
+
+#[test]
 fn torrent_authorizes_only_missing_eligible_data_then_reuses_local_approval() -> Result<()> {
     let f = Fixture::new();
     let staging = f.donor.join("prefs/cache");

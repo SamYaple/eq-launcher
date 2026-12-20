@@ -139,7 +139,7 @@ fn read_body(
         if n == 0 {
             break;
         }
-        pace.charge(n);
+        pace.charge(n, control)?;
         ensure!(
             n <= cap - bytes.len(),
             "Project 1999 response exceeds {cap} bytes"

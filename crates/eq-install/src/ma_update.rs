@@ -281,7 +281,9 @@ impl Read for Download<'_> {
             );
         }
         let n = self.response.as_mut().unwrap().read(&mut buf[..count])?;
-        self.pace.charge(n);
+        self.pace
+            .charge(n, self.control)
+            .map_err(io::Error::other)?;
         Ok(n)
     }
 }

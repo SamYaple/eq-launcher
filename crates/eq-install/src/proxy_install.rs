@@ -258,7 +258,7 @@ fn copy_verified(
         let request = pace.limit(control, buffer.len().min(length - done), std::thread::sleep)?;
         let n = source.read(&mut buffer[..request])?;
         ensure!(n != 0, "Truncated proxy package or executable");
-        pace.charge(n);
+        pace.charge(n, control)?;
         out.write_all(&buffer[..n])?;
         done += n;
         (control.progress)(offset + done, total);

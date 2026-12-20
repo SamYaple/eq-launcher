@@ -63,6 +63,19 @@ impl Plan {
     // existing target directories. Transport-specific extra files or piece
     // buffers on disk must be budgeted separately by the transport.
     fn budget(&self) -> Result<Vec<space::VolumeBudget>> {
+        self.budget_for(None)
+    }
+
+    /// The files staged by previous layers already occupy disk. Reserve the
+    /// outstanding scratch bytes plus the entire final publication.
+    pub fn recheck_layer(&self, remaining: &HashSet<&str>) -> Result<()> {
+        self.target.check()?;
+        self.base.check()?;
+        self.budget_for(Some(remaining))?;
+        Ok(())
+    }
+
+    fn budget_for(&self, remaining: Option<&HashSet<&str>>) -> Result<Vec<space::VolumeBudget>> {
         if self.additions().is_empty() {
             return Ok(Vec::new());
         }
@@ -74,7 +87,9 @@ impl Plan {
             present: 0,
         };
         for entry in self.additions() {
-            cost.scratch.push(allocation(&self.base, entry.size));
+            if remaining.is_none_or(|paths| paths.contains(entry.path.as_str())) {
+                cost.scratch.push(allocation(&self.base, entry.size));
+            }
             cost.additions.push(allocation(&self.target, entry.size));
             for (end, _) in entry.path.match_indices('/') {
                 dirs.insert(&entry.path[..end]);

@@ -208,7 +208,7 @@ impl Release {
                 }
             }
             ensure!(wanted.next().is_none(), "Inconsistent file selection");
-            ready.push((group.layer.id(), input, selection));
+            ready.push((group.layer.id(), input, selection, group.files));
         }
 
         // create_stage repeats the plan's destination and disk checks. The
@@ -218,7 +218,14 @@ impl Release {
         let stage = approved.create_stage()?;
         check_stage(stage.path())?;
         let mut offset = 0;
-        for (layer, input, selection) in ready {
+        let mut remaining = approved
+            .additions()
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        for (layer, input, selection, files) in ready {
+            active(control.cancel)?;
+            approved.recheck_layer(&remaining)?;
             let length = selection.total;
             receive(
                 input.metainfo,
@@ -231,6 +238,9 @@ impl Release {
             )
             .with_context(|| format!("Could not download layer {layer}"))?;
             offset += length;
+            for file in files {
+                remaining.remove(file.path.as_str());
+            }
         }
         // Donor verification reports file counts. Do not mix those with
         // download bytes or permit the caller to apply a partial selection.

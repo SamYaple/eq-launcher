@@ -36,6 +36,27 @@ fn preflight_counts_the_zip_only_until_the_verified_images_exist() -> Result<()>
 }
 
 #[test]
+fn archive_retry_and_failed_zip_cleanup_require_fresh_space() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dest = tmp.path().join("new");
+    let plan = space::with_available(&[u64::MAX], || preview(&dest, Source::Archive))?;
+    space::with_available(&[u64::MAX, 0], || {
+        plan.archive_budget(0).unwrap();
+        let error = plan.archive_budget(8192).unwrap_err();
+        assert!(error.to_string().contains("shortfall"));
+    });
+    let locked = tmp.path().join("locked.zip");
+    fs::create_dir(&locked)?;
+    space::with_available(&[0], || {
+        let error = plan.release_zip(&locked).unwrap_err();
+        assert!(format!("{error:#}").contains("shortfall"));
+    });
+    space::with_available(&[u64::MAX], || plan.release_zip(&locked))?;
+    assert!(locked.is_dir() && !dest.exists());
+    Ok(())
+}
+
+#[test]
 fn even_a_racing_empty_directory_must_survive_publication() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;

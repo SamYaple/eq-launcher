@@ -99,13 +99,32 @@ impl Plan {
         self.stage_budget(remaining)
     }
     fn stage_budget(&self, remaining: Remaining) -> Result<VolumeBudget> {
-        let mut plan = allocation_plan(&self.parent, remaining);
+        self.check_remaining(allocation_plan(&self.parent, remaining))
+    }
+    fn check_remaining(&self, mut plan: space::Plan) -> Result<VolumeBudget> {
         if let Some(pkg) = &self.p99 {
             p99::budget(&mut plan, &self.parent, pkg);
         }
         space::check(&plan)?
             .pop()
             .context("Cannot establish storage requirements")
+    }
+    fn archive_budget(&self, present: u64) -> Result<()> {
+        self.recheck()?;
+        let mut cost = allocation_plan(&self.parent, Remaining::All);
+        cost.zip[0].present = present;
+        self.check_remaining(cost)?;
+        Ok(())
+    }
+
+    fn release_zip(&self, zip: &Path) -> Result<()> {
+        if let Err(error) = fs::remove_file(zip) {
+            // The retained ZIP already occupies space. Charge only the
+            // remaining work alongside it and keep TempDir cleanup armed.
+            self.stage_budget(Remaining::Cabinets)
+                .with_context(|| format!("Cannot release temporary ZIP space ({error})"))?;
+        }
+        Ok(())
     }
     pub fn settings(&self) -> crate::transfers::Settings {
         self.settings
@@ -306,8 +325,11 @@ fn read_images(
     match &plan.source {
         Source::Isos(paths) => {
             let mut ordered = [const { None }; 5];
+            let mut cost = allocation_plan(&plan.parent, Remaining::Images);
             for (i, (path, size)) in paths.iter().zip(image_sizes(paths)?).enumerate() {
                 stage("Copying and checking local discs");
+                plan.recheck()?;
+                plan.check_remaining(cost.clone())?;
                 let private = dir.join(format!("{i}.iso"));
                 copy_input(path, &private, size, control)?;
                 let hash = hash_file(&private, control)?;
@@ -316,6 +338,7 @@ fn read_images(
                     .position(|d| d.2 == hash)
                     .context("Unrecognized Titanium disc")?;
                 ensure!(ordered[index].replace(private).is_none(), "Duplicate disc");
+                cost.isos[index].present = size;
             }
             return ordered
                 .into_iter()
@@ -328,7 +351,9 @@ fn read_images(
         }
         Source::Archive => {
             stage("Downloading Titanium from Internet Archive");
-            fetch::download(&zip, control, plan.settings.bytes_per_second())?;
+            fetch::download(&zip, control, plan.settings.bytes_per_second(), |present| {
+                plan.archive_budget(present)
+            })?;
         }
     }
     active(control)?;
@@ -341,7 +366,7 @@ fn read_images(
     budget(&plan.parent, Remaining::UnpackOnly)?;
     stage("Extracting and verifying five discs");
     let paths = images::unpack(&zip, &dir, control)?;
-    fs::remove_file(zip).context("Cannot release temporary ZIP space")?;
+    plan.release_zip(&zip)?;
     Ok(paths)
 }
 

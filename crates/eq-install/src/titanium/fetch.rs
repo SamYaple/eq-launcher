@@ -108,6 +108,7 @@ fn validate(status: StatusCode, headers: &HeaderMap, start: u64, end: u64) -> Re
 /// Keep at most 50 ms of credit (at least one byte), even after a stall.
 /// Credit uses billionths of a byte to retain fractions between short reads.
 pub(crate) struct Pace {
+    budget: crate::transfers::DownloadBudget,
     rate: Option<u64>,
     credit: u128,
     measured: Duration,
@@ -121,6 +122,7 @@ impl Pace {
     pub(crate) fn new(rate: Option<u64>) -> Result<Self> {
         ensure!(rate != Some(0), "Download rate must be positive");
         Ok(Self {
+            budget: crate::transfers::DownloadBudget::new(rate)?,
             rate,
             credit: 0,
             measured: Duration::ZERO,
@@ -164,10 +166,15 @@ impl Pace {
         Err(Duration::from_nanos(nanos as u64))
     }
 
-    pub(crate) fn charge(&mut self, bytes: usize) {
+    pub(crate) fn charge(&mut self, bytes: usize, control: &Control<'_>) -> Result<()> {
         if self.rate.is_some() {
             self.credit -= bytes as u128 * Self::BYTE;
+            let start = Instant::now();
+            self.budget
+                .charge(bytes, || control.cancel.load(Ordering::Relaxed))?;
+            self.paused += start.elapsed();
         }
+        Ok(())
     }
 
     pub(crate) fn limit(
@@ -220,7 +227,7 @@ fn transfer<R: Read>(
                 Ok(n) => n,
             };
             pace.check(control)?;
-            pace.charge(n);
+            pace.charge(n, control)?;
             ensure!(
                 n <= size - done,
                 "Internet Archive sent more than the expected ZIP size"
@@ -240,12 +247,14 @@ pub(super) fn download(
     dest: &Path,
     control: &Control<'_>,
     bytes_per_second: Option<u64>,
+    preflight: impl Fn(u64) -> Result<()>,
 ) -> Result<()> {
     let pace = Pace::new(bytes_per_second)?;
     pace.check(control)?;
     let client = client()?;
     let mut output = File::create_new(dest)?;
     transfer(&mut output, control, ZIP_SIZE, pace, |start| {
+        preflight(start)?;
         request(&client, start, ZIP_SIZE)
     })?;
     output.sync_all()?;
@@ -292,7 +301,7 @@ mod tests {
             unlimited.allowance(Duration::ZERO, 128 * 1024),
             Ok(128 * 1024)
         );
-        unlimited.charge(128 * 1024);
+        unlimited.charge(128 * 1024, &control()).unwrap();
         assert_eq!(unlimited.allowance(Duration::ZERO, 10), Ok(10));
         assert!(Pace::new(Some(0)).is_err());
     }
@@ -304,14 +313,37 @@ mod tests {
         assert_eq!(pace.allowance(ms(0), 256), Err(ms(25)));
         assert_eq!(pace.allowance(ms(25), 256), Ok(25));
         // A short read before an interruption charges only bytes received.
-        pace.charge(20);
+        pace.charge(20, &control()).unwrap();
         assert_eq!(pace.allowance(ms(25), 256), Err(ms(20)));
         assert_eq!(pace.allowance(ms(45), 256), Ok(25));
         // A long reconnect cannot bank an unlimited burst.
         assert_eq!(pace.allowance(ms(60_000), 256), Ok(50));
-        pace.charge(50);
+        pace.charge(50, &control()).unwrap();
         assert_eq!(pace.allowance(ms(60_000), 5), Err(ms(5)));
         assert_eq!(pace.allowance(ms(60_010), 5), Ok(5));
+    }
+
+    #[test]
+    fn concurrent_http_and_torrent_payloads_share_the_limit() -> Result<()> {
+        let rate = Some(1_000_000);
+        let start = Instant::now();
+        let peer = std::thread::spawn(move || -> Result<()> {
+            let budget = crate::transfers::DownloadBudget::new(rate)?;
+            for _ in 0..16 {
+                budget.charge(16_000, || false)?;
+            }
+            Ok(())
+        });
+        transfer(
+            std::io::sink(),
+            &control(),
+            256_000,
+            Pace::new(rate)?,
+            |offset| Ok(std::io::repeat(1).take(256_000 - offset)),
+        )?;
+        peer.join().unwrap()?;
+        assert!(start.elapsed() >= Duration::from_millis(512));
+        Ok(())
     }
 
     #[test]
@@ -471,7 +503,8 @@ mod tests {
                     cancel: &cancelled,
                     progress: &|_, _| {}
                 },
-                None
+                None,
+                |_| panic!("cancelled job attempted a request")
             )
             .is_err()
         );

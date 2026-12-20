@@ -62,6 +62,10 @@ impl Plan {
     }
 
     fn budget(&self) -> Result<Vec<space::VolumeBudget>> {
+        self.remaining_budget(true)
+    }
+
+    fn remaining_budget(&self, include_cache: bool) -> Result<Vec<space::VolumeBudget>> {
         if self.switches.is_empty() {
             return Ok(Vec::new());
         }
@@ -76,7 +80,7 @@ impl Plan {
         // replacement and rollback files while the installed bytes remain.
         costs.scratch.extend([allocation(0), allocation(0)]);
         for item in self.cache.values() {
-            if !matches!(item.source, Source::Cached) {
+            if include_cache && !matches!(item.source, Source::Cached) {
                 costs.backups.push(allocation(item.file.size));
                 for (i, _) in item.file.path.match_indices('/') {
                     dirs.insert(&item.file.path[..i]);
@@ -423,6 +427,7 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
     lock.try_lock()
         .context("Another graphics switch is running")?;
     populate_cache(plan, control)?;
+    plan.remaining_budget(false)?;
     let mut staged = Vec::with_capacity(plan.switches.len());
     for switch in &plan.switches {
         check_switch(plan, switch, control)?;

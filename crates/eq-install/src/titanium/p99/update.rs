@@ -55,6 +55,10 @@ impl Plan {
     }
 
     fn budget(&self) -> Result<Vec<VolumeBudget>> {
+        self.remaining_budget(true)
+    }
+
+    fn remaining_budget(&self, include_stage: bool) -> Result<Vec<VolumeBudget>> {
         let alloc = |bytes| Allocation {
             directory: self.root.path.clone(),
             bytes,
@@ -62,10 +66,12 @@ impl Plan {
         };
         let mut costs = space::Plan::default();
         // The full archive is staged, including files that won't be installed.
-        for item in self.package.items.iter() {
-            costs.additions.push(alloc(item.size));
+        if include_stage {
+            for item in self.package.items.iter() {
+                costs.additions.push(alloc(item.size));
+            }
+            costs.additions.push(alloc(self.document.len() as u64));
         }
-        costs.additions.push(alloc(self.document.len() as u64));
         for change in &self.replacements {
             costs.backups.push(alloc(change.before.size));
         }
@@ -332,6 +338,7 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<()> {
     root.check()?;
     staged.check()?;
     File::create_new(staged.path.join(INVENTORY))?.write_all(&plan.document)?;
+    plan.remaining_budget(false)?;
     let mut saved = tempfile::Builder::new()
         .prefix(&format!(".eq-launcher-p99-v{}-backup-", plan.previous))
         .tempdir_in(&root.path)?;
@@ -459,6 +466,22 @@ mod tests {
             })
             .map(|e| e.path())
             .collect()
+    }
+
+    #[test]
+    fn lost_backup_reserve_preserves_originals() -> Result<()> {
+        let dir = install()?;
+        let root = dir.path();
+        let old = fs::read(root.join(INVENTORY))?;
+        let plan = preview(root, package(63, &PATCH)?, &control())?;
+        let result = space::with_available(&[u64::MAX, 0], || apply(&plan, &control()));
+        assert!(result.unwrap_err().to_string().contains("shortfall"));
+        assert_eq!(fs::read(root.join(INVENTORY))?, old);
+        assert!(backup_dirs(root).is_empty());
+        for path in &PATCH[..2] {
+            assert_eq!(fs::read(root.join(path))?, b"old");
+        }
+        Ok(())
     }
 
     #[test]

@@ -288,7 +288,7 @@ fn body(
         if size == 0 {
             break;
         }
-        pace.charge(size);
+        pace.charge(size, control)?;
         ensure!(size <= limit - bytes.len(), "Oversized repair metadata");
         bytes.extend_from_slice(&buf[..size]);
     }

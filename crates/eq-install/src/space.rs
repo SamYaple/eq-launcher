@@ -175,7 +175,40 @@ impl Costs {
 /// Reject unknown free space, inconsistent resume counts, overflow or a
 /// shortfall on any writing volume. An empty plan needs no space checks.
 pub fn check(plan: &Plan) -> Result<Vec<VolumeBudget>> {
+    #[cfg(test)]
+    if let Some(available) = FAKE_SPACE.with(|values| values.borrow_mut().pop_front()) {
+        return check_with(plan, |path| {
+            Ok(Volume {
+                available,
+                ..probe(path)?
+            })
+        });
+    }
     check_with(plan, probe)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAKE_SPACE: std::cell::RefCell<std::collections::VecDeque<u64>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Override only the free bytes for consecutive checks on this test thread.
+#[cfg(test)]
+pub(crate) fn with_available<T>(values: &[u64], f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FAKE_SPACE.with(|q| q.borrow_mut().clear());
+        }
+    }
+    let _guard = Guard;
+    FAKE_SPACE.with(|q| q.borrow_mut().extend(values));
+    let out = f();
+    assert!(
+        FAKE_SPACE.with(|q| q.borrow().is_empty()),
+        "Expected space probe did not run"
+    );
+    out
 }
 
 fn check_with(
