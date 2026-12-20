@@ -19,15 +19,21 @@ use std::{
 };
 
 struct Local {
-    current: Option<(Asset, PathBuf)>,
+    current: Result<Option<(Asset, PathBuf)>>,
     previous: Option<Asset>,
     mode: Option<UpdateMode>,
 }
 
 impl Local {
     fn read(control: &Control<'_>) -> Result<Self> {
+        // Rollback verifies the previous release independently of this file.
+        let current = ma_update::current(control);
+        ensure!(
+            !control.cancel.load(Ordering::Relaxed),
+            "Operation cancelled."
+        );
         Ok(Self {
-            current: ma_update::current(control)?,
+            current,
             previous: ma_update::previous()?,
             // An unreadable preference must never prevent local use.
             mode: ma_update::update_mode().ok(),
@@ -320,14 +326,26 @@ impl Dialog {
         }
         ui.heading("MA Client");
         let configured = ma_update::configured();
-        if let Some(local) = &mut self.local
-            && let Some((asset, path)) = &local.current
+        if let Some(local) = &self.local
+            && !matches!(local.current, Ok(None))
         {
-            ui.colored_label(MINT, format!("Installed  ·  {} verified", asset.release));
-            super::Session::path_line(ui, path);
-            let mut select = false;
+            match &local.current {
+                Ok(Some((asset, path))) => {
+                    ui.colored_label(MINT, format!("Installed  ·  {} verified", asset.release));
+                    super::Session::path_line(ui, path);
+                }
+                Err(error) => {
+                    ui.colored_label(GOLD, format!("Installed MA Client unavailable. {error:#}"));
+                }
+                Ok(None) => {}
+            }
+            let mut selected = None;
             ui.horizontal_wrapped(|ui| {
-                select = primary(ui, "Use installed version", true);
+                if let Ok(Some((_, path))) = &local.current
+                    && primary(ui, "Use installed version", true)
+                {
+                    selected = Some(path.clone());
+                }
                 if let Some(previous) = &local.previous
                     && ui
                         .button(format!("Roll back to {}", previous.release))
@@ -336,9 +354,13 @@ impl Dialog {
                     self.review = Some(Review::Rollback);
                 }
             });
-            if select {
-                return Action::Select(path.clone(), true);
+            if let Some(path) = selected {
+                return Action::Select(path, true);
             }
+        }
+        if let Some(local) = &mut self.local
+            && matches!(local.current, Ok(Some(_)))
+        {
             if let Some(mut mode) = local.mode {
                 let signed = ma_update::signed_updates_available();
                 if signed || mode != UpdateMode::Manual {
@@ -373,7 +395,7 @@ impl Dialog {
             let check = if self
                 .local
                 .as_ref()
-                .is_some_and(|local| local.current.is_some())
+                .is_some_and(|local| matches!(local.current, Ok(Some(_))))
             {
                 "Check for updates"
             } else {
@@ -474,7 +496,7 @@ mod tests {
     fn local_dialog() -> Dialog {
         Dialog {
             local: Some(Local {
-                current: Some((asset("1.0.1"), "synthetic-client.exe".into())),
+                current: Ok(Some((asset("1.0.1"), "synthetic-client.exe".into()))),
                 previous: Some(asset("1.0.0")),
                 mode: Some(UpdateMode::Manual),
             }),
@@ -503,6 +525,27 @@ mod tests {
         out
     }
 
+    fn click(output: &egui::FullOutput, label: &str) -> Vec<egui::Event> {
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("visible action");
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        events
+    }
+
     #[test]
     fn selecting_installed_copy_uses_p99_without_launching_or_confirming_sso() {
         let mut s = Session {
@@ -516,27 +559,69 @@ mod tests {
         crate::view::theme(&ctx);
         frame(&mut s, &ctx, vec![]);
         let output = frame(&mut s, &ctx, vec![]);
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(t) if t.galley.text() == "Use installed version" => {
-                    Some(t.visual_bounding_rect().center())
-                }
-                _ => None,
-            })
-            .expect("installed copy action");
-        let mut events = vec![egui::Event::PointerMoved(pos)];
-        events.extend([true, false].map(|pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        }));
-        frame(&mut s, &ctx, events);
+        frame(&mut s, &ctx, click(&output, "Use installed version"));
         assert!(s.ma_dialog.is_none());
         assert_eq!(s.native, Some("synthetic-client.exe".into()));
         assert!(!s.offline && !s.ready && !s.active() && s.proxy_child.is_none());
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    fn missing_or_corrupt_current_allows_only_reviewed_recovery() -> Result<()> {
+        use eq_install::ma_store;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let control = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        };
+        let previous = Asset {
+            release: "1.0.0".into(),
+            target: ma_store::host_target()?.into(),
+            size: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        };
+        let next = Asset {
+            release: "1.0.1".into(),
+            ..previous.clone()
+        };
+        let old = ma_store::install(root, &previous, &b"abc"[..], &control)?;
+        let active = ma_store::install(root, &next, &b"abc"[..], &control)?;
+        for missing in [false, true] {
+            if missing {
+                std::fs::remove_file(&active)?;
+            } else {
+                std::fs::write(&active, b"bad")?;
+            }
+            let current = ma_store::current(root, &control);
+            assert!(current.is_err());
+            let mut s = Session {
+                ma_dialog: Some(Dialog {
+                    local: Some(Local {
+                        current,
+                        previous: Some(previous.clone()),
+                        mode: Some(UpdateMode::Manual),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            crate::view::theme(&ctx);
+            frame(&mut s, &ctx, vec![]);
+            let output = frame(&mut s, &ctx, vec![]);
+            assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text() == "Use installed version"
+            )));
+            frame(&mut s, &ctx, click(&output, "Roll back to 1.0.0"));
+            let dialog = s.ma_dialog.as_mut().unwrap();
+            assert!(matches!(dialog.review, Some(Review::Rollback)));
+            dialog.answer(false);
+            assert!(dialog.job.is_none() && s.native.is_none());
+            assert!(ma_store::current(root, &control).is_err());
+        }
+        assert_eq!(ma_store::rollback(root, &control)?, old);
+        Ok(())
     }
 
     #[test]
@@ -545,7 +630,10 @@ mod tests {
         dialog.review = Some(Review::Rollback);
         dialog.answer(false);
         assert!(dialog.job.is_none() && dialog.review.is_none());
-        assert_eq!(dialog.local.unwrap().current.unwrap().0.release, "1.0.1");
+        assert_eq!(
+            dialog.local.unwrap().current.unwrap().unwrap().0.release,
+            "1.0.1"
+        );
     }
 
     #[test]
