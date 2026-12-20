@@ -1,6 +1,6 @@
 //! Local overrides change the review list, never the scanner's evidence.
 use crate::view::{GOLD, MINT, MUTED, choice, state};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use eframe::egui::{self, RichText, Ui};
 use eq_install::{Entry, Finding, Report, Selection, State, allow::Rules};
 use std::{
@@ -13,6 +13,18 @@ mod tests;
 
 pub fn config_path() -> Result<PathBuf> {
     Ok(eq_install::config_dir()?.join("allowed-files.json"))
+}
+
+/// Missing-only plans cannot write over a local difference. A replacement
+/// plan must be able to consult the installation's allowances first.
+pub fn repair_config(path: Result<PathBuf>, include_damaged: bool) -> Result<Option<PathBuf>> {
+    if include_damaged {
+        Ok(Some(path.context(
+            "Cannot check local allowances for replacement",
+        )?))
+    } else {
+        Ok(path.ok())
+    }
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]

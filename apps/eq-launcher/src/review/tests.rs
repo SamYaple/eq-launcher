@@ -3,6 +3,21 @@ use eq_install::{Control, manifest, repair, scan};
 use std::fs;
 
 #[test]
+fn unavailable_allowances_block_replacements_only() -> Result<()> {
+    let unavailable = || Err(anyhow::anyhow!("No user settings directory"));
+    assert!(repair_config(unavailable(), true).is_err());
+    assert_eq!(repair_config(unavailable(), false)?, None);
+    let path = PathBuf::from("settings/allowed-files.json");
+    for replace in [false, true] {
+        assert_eq!(
+            repair_config(Ok(path.clone()), replace)?,
+            Some(path.clone())
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn allow_some_all_restart_revoke_and_detect_new_edits() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("install");

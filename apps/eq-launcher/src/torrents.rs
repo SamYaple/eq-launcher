@@ -105,7 +105,7 @@ impl Bundle {
             selected,
             catalog.available(),
             control,
-            crate::review::config_path().ok().as_deref(),
+            crate::review::repair_config(crate::review::config_path(), include_damaged)?.as_deref(),
         )?;
         let names = catalog
             .group(plan.additions())?

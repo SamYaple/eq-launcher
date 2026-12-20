@@ -82,7 +82,8 @@ impl Request {
                 ));
             }
             Self::Preview(source) => {
-                let path = crate::review::config_path().ok();
+                let path =
+                    crate::review::repair_config(crate::review::config_path(), include_damaged)?;
                 let preview = if include_damaged {
                     repair::preview_with_replacements
                 } else {
