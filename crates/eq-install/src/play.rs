@@ -3,6 +3,8 @@
 //! guards against changes after preview. The installation and executable
 //! directories must remain trusted during the final check and launch.
 mod active;
+mod maps;
+pub use maps::{installed_map_pack, validate_map_pack_ids};
 pub mod choice;
 pub use active::{check_idle, check_ma_idle, check_ma_store_idle};
 
@@ -26,6 +28,7 @@ struct FileSnapshot {
     handle: Arc<Handle>,
     digest: String,
     managed: bool,
+    map_packs: bool,
 }
 
 // Compare directory identities to cover aliases and Windows case differences.
@@ -39,13 +42,13 @@ fn contains(directory: &Path, child: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn managed_digest(
+fn managed_asset(
     store: &Path,
     game: &Path,
     parent: &Path,
     selected: &Handle,
     control: &Control<'_>,
-) -> Result<Option<String>> {
+) -> Result<Option<ma_store::Asset>> {
     if !store.try_exists()? || !contains(store, parent)? {
         return Ok(None);
     }
@@ -59,7 +62,7 @@ fn managed_digest(
         *selected == Handle::from_path(path)?,
         "Select the current managed MA Client release"
     );
-    Ok(Some(asset.sha256))
+    Ok(Some(asset))
 }
 
 fn check_path(path: &Path) -> Result<()> {
@@ -130,12 +133,12 @@ impl FileSnapshot {
         };
         // current() has already hashed the managed file. Bind that result
         // to our open handle rather than reading the whole binary twice.
-        let (digest, managed) = if let Some((store, game)) = native
-            && let Some(digest) = managed_digest(store, game, &parent, &handle, &control)?
+        let (digest, managed, map_packs) = if let Some((store, game)) = native
+            && let Some(asset) = managed_asset(store, game, &parent, &handle, &control)?
         {
-            (digest, true)
+            (asset.sha256, true, asset.map_packs)
         } else {
-            (hash_file(path, &control)?, false)
+            (hash_file(path, &control)?, false, false)
         };
         ensure!(
             *handle == Handle::from_path(path)?,
@@ -146,6 +149,7 @@ impl FileSnapshot {
             handle,
             digest,
             managed,
+            map_packs,
         })
     }
 
@@ -174,6 +178,7 @@ pub struct Plan {
     program: FileSnapshot,
     wine_game: Option<FileSnapshot>,
     args: Vec<OsString>,
+    map_packs: Vec<String>,
     used: Arc<AtomicBool>,
     native: Option<NativeMode>,
     store: Option<PathBuf>,
@@ -186,6 +191,12 @@ impl Plan {
     fn command(&self) -> Command {
         let mut cmd = crate::independent_command(self.executable());
         cmd.args(self.args()).current_dir(self.root());
+        // Managed Linux builds are AppImages. The embedded runtime can
+        // extract privately, including on desktops without FUSE.
+        #[cfg(target_os = "linux")]
+        if self.program.managed {
+            cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+        }
         for key in [
             "EQ_ACCOUNT",
             "EQ_PASSWORD",
@@ -235,6 +246,16 @@ pub fn preview(root: &Path, native: Option<&Path>) -> Result<Plan> {
 
 /// Use the interactive login screen. Never supply account credentials or --online.
 pub fn preview_native(root: &Path, executable: &Path, mode: NativeMode) -> Result<Plan> {
+    preview_native_with_maps(root, executable, mode, &[])
+}
+
+/// Only verified releases declaring map support receive the ordered selection.
+pub fn preview_native_with_maps(
+    root: &Path,
+    executable: &Path,
+    mode: NativeMode,
+    map_packs: &[String],
+) -> Result<Plan> {
     let mut plan = preview(root, Some(executable))?;
     match mode {
         NativeMode::Proxy(addr) => ensure!(
@@ -245,6 +266,18 @@ pub fn preview_native(root: &Path, executable: &Path, mode: NativeMode) -> Resul
         NativeMode::P99 => {}
     }
     plan.native = Some(mode);
+    if !map_packs.is_empty() {
+        ensure!(
+            plan.program.map_packs,
+            "Update to an MA Client with map pack support or clear the map selection."
+        );
+        maps::check(&plan.root, map_packs)?;
+        for id in map_packs {
+            plan.args.push("--map-pack".into());
+            plan.args.push(id.into());
+        }
+        plan.map_packs = map_packs.to_vec();
+    }
     Ok(plan)
 }
 
@@ -321,6 +354,7 @@ fn prepare(
         program,
         wine_game,
         args,
+        map_packs: Vec::new(),
         used: Arc::new(AtomicBool::new(false)),
         native: native.map(|_| NativeMode::default()),
         store,
@@ -349,6 +383,7 @@ pub fn launch(plan: &Plan) -> Result<Child> {
         "EQ directory changed since preview"
     );
     let _graphics = crate::repair::graphics::launch_guard(plan.root())?;
+    maps::check(plan.root(), &plan.map_packs)?;
     check_idle(plan.root())?;
     let child = plan
         .command()
@@ -390,6 +425,7 @@ mod tests {
                 progress: &|_, _| {},
             };
             let asset = ma_store::Asset {
+                map_packs: false,
                 release: release.into(),
                 target: ma_store::host_target()?.into(),
                 sha256: hash_file(client, &control)?,

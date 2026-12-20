@@ -36,6 +36,9 @@ pub struct Asset {
     pub target: String,
     pub sha256: String,
     pub size: u64,
+    /// Retain the signed capability with this exact release across rollback.
+    #[serde(default)]
+    pub map_packs: bool,
 }
 
 impl Asset {
@@ -62,6 +65,10 @@ impl Asset {
         ensure!(
             parts.next().is_none(),
             "Expected a stable MA Client release"
+        );
+        ensure!(
+            !self.map_packs || version > [0, 1, 0],
+            "Unsupported MA map pack capability"
         );
         Ok(version)
     }
@@ -394,6 +401,7 @@ mod tests {
         }
         Asset {
             release: release.into(),
+            map_packs: false,
             target: host_target().unwrap().into(),
             sha256,
             size: data.len() as u64,

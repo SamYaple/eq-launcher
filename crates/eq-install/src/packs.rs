@@ -51,7 +51,7 @@ pub fn validate_pack_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_filename(file: &str) -> Result<(&str, Option<&str>)> {
+pub(crate) fn parse_filename(file: &str) -> Result<(&str, Option<&str>)> {
     let (stem, ext) = file.rsplit_once('.').context("missing map extension")?;
     ensure!(ext.eq_ignore_ascii_case("txt"), "expected a .txt map");
     let (zone, number) = match stem.rsplit_once('_') {

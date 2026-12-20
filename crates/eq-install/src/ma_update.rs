@@ -209,10 +209,12 @@ impl Plan {
 }
 
 fn filename(release: &str, target: &str) -> String {
-    format!(
-        "eq-client-v{release}-{target}{}",
-        std::env::consts::EXE_SUFFIX
-    )
+    let suffix = match target {
+        trust::WINDOWS_TARGET => ".exe",
+        trust::LINUX_TARGET => ".AppImage",
+        _ => "",
+    };
+    format!("eq-client-v{release}-{target}{suffix}")
 }
 
 fn authenticate(
@@ -282,6 +284,7 @@ fn verified_asset(
         target: target.into(),
         size: file.size(),
         sha256: file.sha256().into(),
+        map_packs: file.map_packs(),
     };
     if let Some(pin) = pin {
         let release = semver::Version::parse(&asset.release)?;

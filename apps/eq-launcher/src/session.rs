@@ -11,6 +11,7 @@ use std::{
 };
 
 mod ma_client;
+mod maps;
 mod remembered;
 #[cfg(test)]
 mod tests;
@@ -38,6 +39,9 @@ pub struct Session {
     updating: bool,
     transfer_editor: Option<crate::transfer_limits::Editor>,
     native: Option<PathBuf>,
+    map_options: Vec<maps::Pack>,
+    map_packs: Vec<String>,
+    map_check: Option<maps::Check>,
     client_file: Option<PathBuf>,
     restoring: Option<remembered::Load>,
     managed_client: bool,
@@ -82,6 +86,7 @@ impl Session {
 
     fn select_client(&mut self, path: PathBuf) {
         self.native = Some(path);
+        self.map_check = None;
         self.offline = false;
         self.message = None;
     }
@@ -113,9 +118,12 @@ impl Session {
         if self.root != root {
             *self = Self {
                 root: root.to_owned(),
+                // Only the verified list of choices is common to installations.
+                map_options: std::mem::take(&mut self.map_options),
                 ..Default::default()
             };
         }
+        self.map_check = None;
         self.updating = false;
         self.visible = true;
     }
@@ -147,7 +155,8 @@ impl Session {
             } else {
                 play::NativeMode::P99
             };
-            play::preview_native(&self.root, client, mode)
+            self.check_map_selection()?;
+            play::preview_native_with_maps(&self.root, client, mode, &self.map_packs)
         } else {
             play::preview(&self.root, None)
         }
@@ -274,6 +283,7 @@ impl Session {
                     self.remember(Choice::Managed);
                 } else if self.managed_client {
                     self.native = Some(path);
+                    self.map_check = None;
                 } else {
                     return;
                 }
@@ -301,6 +311,7 @@ impl Session {
             ui.horizontal_wrapped(|ui| {
                 if choice(ui, self.native.is_none(), TITANIUM_CLIENT).clicked() {
                     self.native = None;
+                    self.map_check = None;
                     self.remember(Choice::Original);
                     self.offline = false;
                 }
@@ -330,6 +341,7 @@ impl Session {
                     }
                 })
             });
+            self.map_ui(ui);
         }
     }
 
@@ -471,6 +483,7 @@ impl Session {
             return Action::Stay;
         }
         if action == Action::Seeding || (can_navigate && action != Action::Stay) {
+            self.map_check = None;
             return action;
         }
         ui.add_enabled_ui(enabled, |ui| {

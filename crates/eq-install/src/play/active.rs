@@ -171,6 +171,7 @@ mod tests {
             "EQ-CLIENT.EXE",
             "ma-client-1.0.2.exe",
             "eq-client-v0.1.0-x86_64-unknown-linux-gnu",
+            "eq-client-v0.2.0-x86_64-unknown-linux-gnu.AppImage",
             "eq-client-v0.1.0-x86_64-pc-windows-msvc.exe",
         ] {
             assert_eq!(classify(OsStr::new(name)), Some(Client::Native));

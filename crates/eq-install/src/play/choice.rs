@@ -1,4 +1,4 @@
-//! Remember a UI selection only. Never store launch arguments, account data,
+//! Remember a client choice and ordered map pack IDs only. Never store launch arguments, account data,
 //! proxy details or the offline switch. A restored choice still requires
 //! ordinary preview, managed-release validation and explicit launch.
 use super::{FileSnapshot, check_path};
@@ -26,6 +26,8 @@ struct Saved {
     directory: String,
     choice: Choice,
     sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    map_packs: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Eq, PartialEq)]
@@ -44,7 +46,10 @@ fn hash(value: &str) -> bool {
 
 pub(super) fn client_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".appimage"))
+        .unwrap_or(&lower);
     if matches!(stem, "eq-client" | "ma-client") {
         return true;
     }
@@ -93,6 +98,7 @@ impl Preference for Settings {
                 hash(&entry.location) && hash(&entry.directory) && seen.insert(&entry.location),
                 "Invalid or duplicate installation"
             );
+            super::validate_map_pack_ids(&entry.map_packs)?;
             match (&entry.choice, &entry.sha256) {
                 (Choice::Manual(path), Some(digest)) if hash(digest) => manual(path)?,
                 (Choice::Original | Choice::Managed, None) => {}
@@ -104,6 +110,10 @@ impl Preference for Settings {
 }
 
 pub fn load(settings_path: &Path, root: &Path) -> Result<Option<Choice>> {
+    Ok(load_with_maps(settings_path, root)?.map(|(client, _)| client))
+}
+
+pub fn load_with_maps(settings_path: &Path, root: &Path) -> Result<Option<(Choice, Vec<String>)>> {
     let (folder, location, directory) = identity(root)?;
     let entry = read_settings::<Settings>(settings_path, &folder)?.and_then(|settings| {
         settings
@@ -120,16 +130,52 @@ pub fn load(settings_path: &Path, root: &Path) -> Result<Option<Choice>> {
         );
     }
     folder.check()?;
-    Ok(Some(entry.choice))
+    Ok(Some((entry.choice, entry.map_packs)))
+}
+
+/// Changing maps must neither re-pin a manual executable nor change the client.
+pub fn save_maps(settings_path: &Path, root: &Path, ids: &[String]) -> Result<()> {
+    super::validate_map_pack_ids(ids)?;
+    let (folder, location, directory) = identity(root)?;
+    let mut settings = read_settings::<Settings>(settings_path, &folder)?
+        .ok_or_else(|| anyhow::anyhow!("Select the game client again before saving maps."))?;
+    let entry = settings
+        .choices
+        .iter_mut()
+        .find(|s| s.location == location && s.directory == directory)
+        .ok_or_else(|| {
+            anyhow::anyhow!("This game folder changed. Select the game client again.")
+        })?;
+    entry.map_packs = ids.to_vec();
+    folder.check()?;
+    preferences::save(settings_path, &settings)?;
+    folder.check()
 }
 
 pub fn save(settings_path: &Path, root: &Path, choice: &Choice) -> Result<()> {
+    save_and_restore_maps(settings_path, root, choice).map(|_| ())
+}
+
+/// Return this installation's saved order even if a missing client prevented
+/// restoring the selection at startup. Reuse the settings read for this save.
+pub fn save_and_restore_maps(
+    settings_path: &Path,
+    root: &Path,
+    choice: &Choice,
+) -> Result<Vec<String>> {
     let (folder, location, directory) = identity(root)?;
     let mut settings = read_settings::<Settings>(settings_path, &folder)?.unwrap_or(Settings {
         version: 1,
         choices: vec![],
     });
+    let map_packs = settings
+        .choices
+        .iter()
+        .find(|s| s.location == location && s.directory == directory)
+        .map(|entry| entry.map_packs.clone())
+        .unwrap_or_default();
     let mut entry = Saved {
+        map_packs: map_packs.clone(),
         location,
         directory,
         choice: choice.clone(),
@@ -150,7 +196,8 @@ pub fn save(settings_path: &Path, root: &Path, choice: &Choice) -> Result<()> {
     settings.choices.push(entry);
     folder.check()?;
     preferences::save(settings_path, &settings)?;
-    folder.check()
+    folder.check()?;
+    Ok(map_packs)
 }
 
 #[cfg(test)]
@@ -180,6 +227,35 @@ mod tests {
         fs::write(&prefs, r#"{"version":1,"choices":[],"args":["--online"]}"#)?;
         assert!(load(&prefs, &a).is_err());
         assert!(save(&prefs, &b, &Choice::Managed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn map_order_survives_client_switches_but_not_a_replaced_folder() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let prefs = temp.path().join("settings/clients.json");
+        let a = temp.path().join("A");
+        let b = temp.path().join("B");
+        fs::create_dir(&a)?;
+        fs::create_dir(&b)?;
+        save(&prefs, &a, &Choice::Managed)?;
+        save(&prefs, &b, &Choice::Managed)?;
+        let order = vec!["zulu".to_owned(), "alpha".to_owned()];
+        save_maps(&prefs, &a, &order)?;
+        save(&prefs, &a, &Choice::Original)?;
+        save(&prefs, &a, &Choice::Managed)?;
+        for invalid in [
+            vec!["../player".into()],
+            vec!["alpha".into(), "alpha".into()],
+        ] {
+            assert!(save_maps(&prefs, &a, &invalid).is_err());
+        }
+        assert_eq!(load_with_maps(&prefs, &a)?, Some((Choice::Managed, order)));
+        assert_eq!(load_with_maps(&prefs, &b)?, Some((Choice::Managed, vec![])));
+        fs::rename(&a, temp.path().join("old"))?;
+        fs::create_dir(&a)?;
+        save(&prefs, &a, &Choice::Managed)?;
+        assert_eq!(load_with_maps(&prefs, &a)?, Some((Choice::Managed, vec![])));
         Ok(())
     }
 

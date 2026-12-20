@@ -49,6 +49,7 @@ impl Launcher {
             // A verified offline fallback is a successful refresh. On a hard
             // failure a previously loaded DLL pin must no longer be offered.
             self.update_p99(None);
+            self.session.set_map_options(None);
             self.inventory_error = Some(format!("{e:#}"));
         }
     }
@@ -70,6 +71,7 @@ impl Launcher {
             (Some(Bundle::Signed(old)), Bundle::Signed(new)) => old.version() != new.version(),
             _ => true,
         };
+        self.session.set_map_options(Some(&next));
         if changed
             || first
                 && (self.catalog.name == DEMO_NAME || self.catalog.profiles.is_empty())

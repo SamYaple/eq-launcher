@@ -15,6 +15,10 @@ The first managed release, Windows x64 v0.1.0, requires the x64 Visual C++
 runtime and a separate EQ installation. On Linux, open **More** →
 **MA Client options** to choose a trusted local executable until a signed
 Linux asset is available. Local executables stay outside managed updates.
+Linux builds remain unsupported during development. The x86-64 AppImage
+expects glibc 2.28 or newer, the GCC runtime, ALSA, working graphics drivers
+and X11 or XWayland. On Linux the launcher sets
+`APPIMAGE_EXTRACT_AND_RUN=1` for managed copies so FUSE is optional.
 
 Once a managed copy is installed, the launcher checks for updates in the
 background at startup and when you select **MA Client**. **Launch EQ**
@@ -33,16 +37,56 @@ New installations and upgrades require a current signed MA Client index.
 An unavailable, invalid or expired index stops the check.
 A verified installed client remains available offline.
 
+## Verifying the release offline
+
+The original Windows-only v0.1.0 has five files. Its exact build record
+is pinned to [run 50594106727](https://github.com/eq-p99-tools/eq-client/actions/runs/50594106727).
+Use only the Windows target for that release. It cannot accept map packs.
+
+For each newer stable release, verify the tag, source commit, inherited
+Cargo version, successful Windows signing and Linux smoke jobs, and the
+GitHub attestations independently. Keep the seven assets in their own
+directory. `SHA256SUMS` must cover these six files in order, with lowercase
+hex, two spaces, the basename and an LF on each line.
+
+1. `eq-client-vX.Y.Z-x86_64-pc-windows-msvc.exe`
+2. `eq-client-vX.Y.Z-x86_64-unknown-linux-gnu.AppImage`
+3. `LICENSE`
+4. `THIRD-PARTY-NOTICES.md`
+5. `SOURCE_COMMIT`
+6. `eq-client-release.json`
+
+The [offline checker](check_release.py) reproduces the client collector's
+exact JSON from the expected run identity and measured bytes. Each download
+is itself the installed executable. The checker never starts either file.
+
+Use the reviewed build's version, commit and run ID in these shell commands.
+Run the first command only on the trusted build output. Preserve the exact
+record outside the release and protect its SHA-256 independently. Supply
+that digest as `RECORD_SHA256` for the downloaded draft or public release.
+
+```sh
+set -- --product eq-client --tag "v$VERSION" --version "$VERSION" \
+  --commit "$COMMIT" --run-id "$RUN_ID" \
+  --target x86_64-pc-windows-msvc --target x86_64-unknown-linux-gnu
+python3 tools/check_release.py "$BUILD" "$@" --record > "$RECORD"
+python3 tools/check_release.py "$DOWNLOAD" "$@" \
+  --provenance "$RECORD" --provenance-sha256 "$RECORD_SHA256" --ma-index-assets
+```
+
+The second command prints the unsigned `release` and `assets` fields for
+review. Only after confirming support for repeated `--map-pack` arguments
+on a specific executable, append `--map-packs x86_64-pc-windows-msvc` or
+`--map-packs x86_64-unknown-linux-gnu` to that command. Repeat for both
+verified targets as needed. The release sidecar cannot enable this feature.
+
 ## Publishing an update
 
 1. Review the client source commit, Cargo version, tag `vX.Y.Z`, build
    provenance and exact executable bytes. Confirm compatibility with the
-   interactive `--eq-dir` and P99 launch contract. Publish the verified
-   raw asset to the matching [client release](https://github.com/eq-p99-tools/eq-client/releases).
-   Use the corresponding filename below.
-
-   * `eq-client-vX.Y.Z-x86_64-pc-windows-msvc.exe`
-   * `eq-client-vX.Y.Z-x86_64-unknown-linux-gnu` once independently qualified
+   interactive `--eq-dir` and P99 launch contract. After approval, publish
+   the verified [client release](https://github.com/eq-p99-tools/eq-client/releases)
+   and confirm the public assets still match the pinned build record.
 
    The current schema recognizes raw macOS target names but has no DMG
    installer. P99 Login Proxy has its own signed resource list and DMG
@@ -65,7 +109,8 @@ A verified installed client remains available offline.
 | `issued_at`, `expires_at` | UTC Unix seconds, lifetime at most 31 days |
 | `release` | Stable X.Y.Z without leading v or build metadata |
 | `notes` | Plain text, up to 2,048 bytes |
-| `assets` | One to four objects with unique `target` and `name`, integer byte `size` up to 512 MiB and lowercase `sha256` |
+| `assets` | Use the verified targets above with unique `target` and `name`, integer byte `size` up to 512 MiB and lowercase `sha256` |
+| `assets[].map_packs` | Optional boolean. Include `true` only for a reviewed executable with map pack support. Omission disables it. |
 
 3. Sign the exact JSON bytes offline with the dedicated MA Client key.
    Preserve any final newline. Place the 64 raw Ed25519 signature bytes

@@ -119,6 +119,13 @@ fn classify(
 /// Exclude root settings and the exact proxy files verified separately.
 /// Never skip entire folders or hide extra files in the signed Mac app.
 pub fn local_setting(path: &str) -> bool {
+    // MA saves the player's own labels here, separate from all pack layers.
+    if path
+        .get(.."maps/player/".len())
+        .is_some_and(|s| s.eq_ignore_ascii_case("maps/player/"))
+    {
+        return true;
+    }
     if path.contains('/') {
         return cfg!(target_os = "macos")
             && matches!(

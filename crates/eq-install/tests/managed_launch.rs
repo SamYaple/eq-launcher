@@ -5,7 +5,7 @@
 use anyhow::Result;
 use eq_install::{
     Control, hash_file, ma_store, ma_update,
-    play::{NativeMode, launch, preview_native},
+    play::{NativeMode, launch, preview_native, preview_native_with_maps},
 };
 use std::{
     env, fs,
@@ -20,6 +20,7 @@ fn install(store: &Path, client: &Path, release: &str) -> Result<PathBuf> {
         progress: &|_, _| {},
     };
     let asset = ma_store::Asset {
+        map_packs: release != "1.0.0",
         release: release.into(),
         target: ma_store::host_target()?.into(),
         sha256: hash_file(client, &control)?,
@@ -57,7 +58,12 @@ fn offline_launch_running_guard_failed_upgrade_and_explicit_rollback() -> Result
         use std::{env, fs, path::Path, time::Duration};
         fn main() {
             let args: Vec<_> = env::args_os().skip(1).collect();
-            assert_eq!(args.len(), 3);
+            if args.len() != 3 {
+                assert_eq!(&args[3..], ["--map-pack", "goods", "--map-pack", "brewalls"]);
+                fs::write("ordered", b"goods,brewalls").unwrap();
+            }
+            #[cfg(target_os="linux")]
+            assert_eq!(env::var("APPIMAGE_EXTRACT_AND_RUN").unwrap(), "1");
             assert_eq!(args[0], "--eq-dir");
             assert_eq!(Path::new(&args[1]).canonicalize().unwrap(),
                        env::current_dir().unwrap().canonicalize().unwrap());
@@ -130,6 +136,28 @@ fn offline_launch_running_guard_failed_upgrade_and_explicit_rollback() -> Result
     assert!(!game.join("started").exists());
     assert!(start()?.wait()?.success());
     assert_eq!(fs::read(game.join("started"))?, b"offline");
+    wait_until_idle()?;
+    let selected = ["goods".to_owned(), "brewalls".to_owned()];
+    let with_maps =
+        |path: &Path| preview_native_with_maps(&game, path, NativeMode::Offline, &selected);
+    for id in &selected {
+        let folder = game.join("maps/packs").join(id);
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("commons_4.txt"), id)?;
+    }
+    assert!(
+        with_maps(&first).is_err(),
+        "rollback must restore capability flags"
+    );
+    let current = install(store, &first, "1.0.3")?;
+    let plan = with_maps(&current)?;
+    let missing = game.join("maps/packs/goods/commons_4.txt");
+    fs::remove_file(&missing)?;
+    assert!(launch(&plan).is_err(), "removed pack after preview");
+    assert!(!game.join("ordered").exists());
+    fs::write(missing, "goods")?;
+    assert!(launch(&with_maps(&current)?)?.wait()?.success());
+    assert_eq!(fs::read(game.join("ordered"))?, b"goods,brewalls");
     assert_eq!(fs::read(original)?, b"original stays intact");
     Ok(())
 }

@@ -204,6 +204,23 @@ Updates require approval. You can keep the installed version.
 Project 1999 opens the interactive login screen by default. Choose
 **Offline viewer** to start offline. The launcher never supplies credentials.
 
+### Choose maps for MA Client
+
+Install Brewall’s or Good’s maps under **Zones & packs**. With a supported
+managed MA Client, expand **Map packs** on the Play screen and check the
+installed packs you want to use. **Move up** changes the drawing order.
+The launcher remembers it for this EQ folder, including when you switch
+to Titanium and back. Clear the choices to use standard maps.
+
+If neither selected pack covers a zone, MA uses its standard maps.
+In pack mode the client saves your own labels under `maps/player/`.
+Verification and repair leave those edits alone. The original v0.1.0
+release and manually selected executables cannot load packs through the
+launcher. If a selected pack becomes unavailable, reinstall it or clear
+its checkbox before launching.
+
+### P99 Login Proxy
+
 **Use P99 Login Proxy** installs the version selected by the
 [signed resource list](https://github.com/eq-p99-tools/eq-launcher-data/tree/main/resources)
 if absent. Look beside `eqgame.exe` for `P99LoginProxy.exe` on Windows,

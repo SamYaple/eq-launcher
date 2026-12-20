@@ -79,12 +79,129 @@ class CheckRelease(unittest.TestCase):
         self.args = self.args[:-2]
         self.call(*flags)
 
-    def test_ma_windows_only(self):
+    def test_ma_bootstrap_refuses_substitute_even_with_complete_sums(self):
         self.args += ["--product", "eq-client"]
         self.call("--record")
         win = self.win.rename(self.assets / f"eq-client-v0.1.0-{WINDOWS}.exe")
-        self.checksums(win)
-        self.call(*self.pinned(), valid=True)
+        self.checksums(win, self.assets / "LICENSE", self.assets / "THIRD-PARTY-NOTICES.md",
+                       self.assets / "SOURCE_COMMIT")
+        self.call("--record")
+        self.call("--record", "--target", LINUX)
+
+    def ma_release(self, version="0.1.1"):
+        self.args[1], self.args[3] = f"v{version}", version
+        self.args += ["--product", "eq-client", "--target", LINUX]
+        prefix = f"eq-client-v{version}-"
+        self.win = self.win.rename(self.assets / f"{prefix}{WINDOWS}.exe")
+        self.app = self.assets / f"{prefix}{LINUX}.AppImage"
+        app = bytearray(executable(LINUX))
+        app[8:11] = b"AI\x02"
+        self.app.write_bytes(app)
+        self.meta = self.assets / "eq-client-release.json"
+        self.ordered = [self.win, self.app, self.assets / "LICENSE",
+                        self.assets / "THIRD-PARTY-NOTICES.md", self.assets / "SOURCE_COMMIT",
+                        self.meta]
+        self.write_metadata()
+
+    def write_metadata(self):
+        packages = []
+        for path, target, kind in [(self.win, WINDOWS, "exe"), (self.app, LINUX, "appimage")]:
+            size, digest = path.stat().st_size, sha(path.read_bytes())
+            packages.append({
+                "target": target, "triples": [target], "format": kind,
+                "name": path.name, "size": size, "sha256": digest,
+                "executable": {"path": path.name, "size": size, "sha256": digest},
+            })
+        raw = json.dumps({
+            "schema": 1, "product": "eq-client", "version": self.args[3], "tag": self.args[1],
+            "commit": self.commit, "run_id": "123", "assets": packages,
+        }, indent=2)
+        self.meta.write_bytes((raw + "\n").encode())
+        self.checksums(*self.ordered)
+
+    def test_ma_index_requires_external_provenance_and_review(self):
+        self.call(*self.pinned(), "--ma-index-assets")
+        self.ma_release()
+        flags = self.pinned()
+        self.call(*flags, valid=True)
+        self.call("--record", "--ma-index-assets")
+        self.call(*flags, "--map-packs", WINDOWS)
+        self.call(*flags[:-1], "0" * 64, "--ma-index-assets")
+        self.call(*flags, "--ma-index-assets", "--map-packs", WINDOWS, "--map-packs", WINDOWS)
+        flags.append("--ma-index-assets")
+        bare = json.loads(self.call(*flags, valid=True))
+        record = json.loads(self.record.read_bytes())
+        self.assertEqual(bare, {"release": "0.1.1", "assets": record["assets"]})
+        self.assertEqual([a["target"] for a in bare["assets"]], [WINDOWS, LINUX])
+        self.assertEqual(len(record["files"]), 5)
+        for a in bare["assets"]:
+            self.assertEqual(set(a), {"name", "target", "size", "sha256"})
+        flags.extend(["--map-packs", LINUX])
+        bare["assets"][1]["map_packs"] = True
+        self.assertEqual(json.loads(self.call(*flags, valid=True)), bare)
+        bare["assets"][0]["map_packs"] = True
+        self.assertEqual(json.loads(self.call(*flags, "--map-packs", WINDOWS, valid=True)), bare)
+
+    def test_ma_inventory_and_target_set(self):
+        self.ma_release()
+        self.call("--record", "--target", LINUX)
+        self.args = self.args[:-2]
+        self.call("--record")
+        self.args += ["--target", LINUX]
+        extra = self.assets / "extra"
+        extra.write_bytes(b"extra")
+        self.call("--record")
+        extra.unlink()
+        for path in self.ordered:
+            data = path.read_bytes()
+            path.unlink()
+            self.call("--record")
+            path.write_bytes(data)
+        self.app.rename(self.app.with_suffix(""))
+        self.call("--record")
+
+    def test_ma_exact_checksum_list(self):
+        self.ma_release()
+        checks = self.sums.read_bytes()
+        for other in [self.ordered[:-1], self.ordered[::-1], self.ordered + [self.meta]]:
+            self.checksums(*other)
+            self.call("--record")
+        for other in [checks[:-1], checks.replace(b"\n", b"\r\n"), checks.upper()]:
+            self.sums.write_bytes(other)
+            self.call("--record")
+
+    def test_ma_stale_or_ambiguous_metadata(self):
+        self.ma_release()
+        raw = self.meta.read_bytes()
+        for old, new in [(b'"run_id": "123"', b'"run_id": "124"'),
+                         (b'"schema": 1', b'"schema": 1, "schema": 1'),
+                         (b'"schema": 1', b'"schema": true'),
+                         (b'"path": "', b'"path": "../'),
+                         (b'"appimage"', b'"elf"'), (self.commit.encode(), b"0" * 40),
+                         (b'"version": "0.1.1"', b'"version": "0.1.0"'),
+                         (b'"format": "exe"', b'"map_packs": true, "format": "exe"')]:
+            changed = raw.replace(old, new, 1)
+            self.assertNotEqual(changed, raw)
+            self.meta.write_bytes(changed)
+            self.checksums(*self.ordered)
+            self.call("--record")
+
+    def test_ma_package_replacement(self):
+        self.ma_release()
+        flags = self.pinned()
+        for path in (self.win, self.app):
+            path.write_bytes(path.read_bytes() + b"new")
+            self.checksums(*self.ordered)
+            self.call("--record")
+            self.write_metadata()
+            self.call(*flags, "--ma-index-assets")
+        self.app.write_bytes(executable(LINUX))
+        self.write_metadata()
+        self.call("--record")
+
+    def test_ma_stable_only(self):
+        self.ma_release("0.1.1-rc.1")
+        self.call("--record")
 
     def test_coordinated_replacement(self):
         flags = self.pinned()

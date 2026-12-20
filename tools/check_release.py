@@ -22,7 +22,12 @@ WINDOWS = "x86_64-pc-windows-msvc"
 LINUX = "x86_64-unknown-linux-gnu"
 COMPANIONS = ("LICENSE", "SHA256SUMS", "SOURCE_COMMIT", "THIRD-PARTY-NOTICES.md")
 NUMBER = r"(?:0|[1-9][0-9]*)"
-VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-rc\.{NUMBER})?"
+STABLE = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
+VERSION = rf"{STABLE}(?:-rc\.{NUMBER})?"
+MA_METADATA = "eq-client-release.json"
+# Canonical --record from eq-client run 50594106727. Pins the complete five-file
+# Windows release including its original commit, workflow, size and checksums.
+MA_BOOTSTRAP_PIN = "83f944e6534a53e9467e8a8d3a7cdfa8975e9923886c9989d6697d19f35290af"
 
 
 def require(ok, reason):
@@ -59,6 +64,8 @@ def check_header(stream, target):
         require(len(head) == 64 and head[:7] == b"\x7fELF\x02\x01\x01"
                 and head[16:18] in (b"\x02\0", b"\x03\0") and head[18:20] == b"\x3e\0",
                 "expected x86-64 ELF executable or PIE")
+        if stream.name.endswith(".AppImage"):
+            require(head[8:11] == b"AI\x02", "expected a type 2 AppImage")
     stream.seek(0)
 
 
@@ -96,36 +103,92 @@ def check_sums(raw, assets, files):
     require(not any(row["name"] in expected for row in assets), "missing executable checksum")
 
 
+def ma_layout(args):
+    require(len(args.version) <= 64 and re.fullmatch(STABLE, args.version),
+            "MA Client requires a stable version")
+    version = tuple(map(int, args.version.split(".")))
+    require(version >= (0, 1, 0) and max(version) < 2**64, "unsupported MA Client version")
+    prefix = f"eq-client-{args.tag}-"
+    binaries = {prefix + WINDOWS + ".exe": WINDOWS}
+    companions = ("LICENSE", "THIRD-PARTY-NOTICES.md", "SOURCE_COMMIT")
+    if args.version != "0.1.0":
+        binaries[prefix + LINUX + ".AppImage"] = LINUX
+        companions += (MA_METADATA,)
+    require(set(args.target) == set(binaries.values()), "wrong MA Client target set")
+    return binaries, companions + ("SHA256SUMS",)
+
+
+def check_ma_metadata(args, raw, assets):
+    # Recreate contrib/release_metadata.py's canonical output from measured
+    # packages. Unknown fields, duplicate keys and substituted paths all fail.
+    packages = []
+    for row in assets:
+        target, name = row["target"], row["name"]
+        measured = {"size": row["size"], "sha256": row["sha256"]}
+        packages.append({
+            "target": target, "triples": [target],
+            "format": "exe" if target == WINDOWS else "appimage",
+            "name": name, **measured,
+            "executable": {"path": name, **measured},
+        })
+    expected = {
+        "schema": 1, "product": "eq-client", "version": args.version, "tag": args.tag,
+        "commit": args.commit, "run_id": args.run_id, "assets": packages,
+    }
+    require(raw == (json.dumps(expected, indent=2) + "\n").encode(),
+            "MA Client metadata differs from expected release or measured executables")
+
+
 def snapshot(args):
     require(re.fullmatch(VERSION, args.version) and args.tag == "v" + args.version,
             "invalid version or mismatched tag")
     require(re.fullmatch("[0-9a-f]{40}", args.commit), "expected full lowercase commit")
     require(re.fullmatch("[1-9][0-9]*", args.run_id), "invalid run ID")
     require(len(set(args.target)) == len(args.target), "duplicate target")
-    binaries = {f"{args.product}-{args.tag}-{target}" + (".exe" if target == WINDOWS else ""):
-                target for target in sorted(args.target)}
+    if args.product == "eq-client":
+        binaries, companions = ma_layout(args)
+    else:
+        binaries = {f"{args.product}-{args.tag}-{target}" + (".exe" if target == WINDOWS else ""):
+                    target for target in sorted(args.target)}
+        companions = COMPANIONS
     root = args.directory.absolute()
     check_path(root, directory=True)
-    names = set(binaries).union(COMPANIONS)
+    names = set(binaries).union(companions)
     require({p.name for p in root.iterdir()} == names, "unexpected or missing draft assets")
 
     files = []
-    for name in COMPANIONS:
-        row, data = inspect(root / name, capture=name in ("SOURCE_COMMIT", "SHA256SUMS"))
+    for name in companions:
+        row, data = inspect(root / name, capture=name in ("SOURCE_COMMIT", "SHA256SUMS", MA_METADATA))
         files.append(row)
         if name == "SOURCE_COMMIT":
             require(data == (args.commit + "\n").encode(), "SOURCE_COMMIT mismatch")
         if name == "SHA256SUMS":
             sums = data
+        if name == MA_METADATA:
+            metadata = data
     assets = [inspect(root / name, target)[0] for name, target in binaries.items()]
-    check_sums(sums, assets, files)
+    if args.product == "eq-client":
+        require(all(a["size"] <= 512 * 1024 * 1024 for a in assets), "oversized MA Client")
+        expected = "".join(f"{a['sha256']}  {a['name']}\n" for a in assets + files[:-1])
+        require(sums == expected.encode(), "MA Client checksums differ from ordered inventory")
+        if MA_METADATA in companions:
+            check_ma_metadata(args, metadata, assets)
+        else:
+            # Preserve the byte order of the original --record.
+            files.sort(key=lambda row: row["name"])
+    else:
+        check_sums(sums, assets, files)
     record = {
         "schema": 1, "repository": f"eq-p99-tools/{args.product}",
         "workflow": ".github/workflows/release.yml",
         "tag": args.tag, "version": args.version, "commit": args.commit,
         "run_id": args.run_id, "assets": assets, "files": files,
     }
-    return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    raw = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    if args.product == "eq-client" and args.version == "0.1.0":
+        require(hashlib.sha256(raw).hexdigest() == MA_BOOTSTRAP_PIN,
+                "MA Client v0.1.0 differs from the pinned bootstrap")
+    return raw
 
 
 def main():
@@ -139,8 +202,19 @@ def main():
     mode.add_argument("--record", action="store_true", help="emit trusted build record to stdout")
     mode.add_argument("--provenance", type=Path, help="external canonical JSON from --record")
     parser.add_argument("--provenance-sha256")
+    parser.add_argument("--ma-index-assets", action="store_true",
+                        help="emit unsigned release and assets fields after MA provenance verification")
+    parser.add_argument("--map-packs", action="append", choices=(WINDOWS, LINUX), default=[],
+                        help="mark this reviewed MA target as supporting --map-pack (repeat per target)")
     args = parser.parse_args()
     try:
+        if args.ma_index_assets:
+            require(args.product == "eq-client" and args.provenance is not None,
+                    "MA index output requires MA provenance verification")
+        if args.map_packs:
+            require(args.ma_index_assets and args.version != "0.1.0"
+                    and len(set(args.map_packs)) == len(args.map_packs),
+                    "map packs require a newer MA index and distinct reviewed targets")
         if args.record:
             require(args.provenance_sha256 is None, "unexpected provenance pin while recording")
             sys.stdout.buffer.write(snapshot(args))
@@ -151,6 +225,13 @@ def main():
         require(row["sha256"] == args.provenance_sha256, "missing or incorrect provenance pin")
         # Exact comparison also rejects duplicates, ambiguous JSON and extra fields.
         require(trusted == snapshot(args), "assets or release identity differ from trusted build")
+        if args.ma_index_assets:
+            assets = json.loads(trusted)["assets"]
+            for asset in assets:
+                if asset["target"] in args.map_packs:
+                    asset["map_packs"] = True
+            print(json.dumps({"release": args.version, "assets": assets}, indent=2))
+            return
         print("Draft matches the pinned build record.")
     except (ValueError, OSError) as exc:
         parser.exit(1, f"Release check failed: {exc}\n")
