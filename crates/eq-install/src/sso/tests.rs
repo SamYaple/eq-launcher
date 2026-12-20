@@ -1,0 +1,197 @@
+use super::*;
+use tempfile::{TempDir, tempdir};
+
+struct Fixture {
+    root: TempDir,
+    exe: PathBuf,
+    target: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let root = tempdir()?;
+        let base = root.path().canonicalize()?;
+        let target = base.join("Selected EQ");
+        fs::create_dir(&target)?;
+        let exe = base.join(if cfg!(windows) {
+            "P99LoginProxy-2.0.1.exe"
+        } else {
+            "P99LoginProxy-2.0.1-x86_64.AppImage"
+        });
+        // Header-shaped fixtures only. Never start a proxy or game here.
+        fs::write(&exe, if cfg!(windows) { b"MZ000" } else { b"\x7fELF0" })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self { root, exe, target })
+    }
+
+    fn config(&self, text: &str) -> Result<()> {
+        fs::write(self.root.path().join("proxyconfig.ini"), text)?;
+        Ok(())
+    }
+
+    fn setup(&self, text: &str) -> Result<Settings> {
+        self.config(&format!(
+            "[DEFAULT]\r\neq_directory = {}\r\n{text}",
+            self.target.display()
+        ))?;
+        inspect(&self.exe, &self.target)
+    }
+
+    fn background(&self, settings: &Settings) -> Result<Command> {
+        background_command(&self.exe, &self.target, settings)
+    }
+}
+
+#[test]
+fn first_setup_is_only_a_user_approved_foreground_handoff() -> Result<()> {
+    let f = Fixture::new()?;
+    assert!(inspect(&f.exe, &f.target).is_err());
+    let approved = validate(&f.exe)?;
+    assert_eq!(approved.path(), f.exe);
+    let cmd = foreground_command(&approved)?;
+    assert_eq!(cmd.get_program(), f.exe);
+    assert_eq!(cmd.get_current_dir(), f.exe.parent());
+    assert_eq!(cmd.get_args().len(), 0);
+    assert!(!f.root.path().join("proxyconfig.ini").exists());
+    Ok(())
+}
+
+#[test]
+fn only_public_launch_options_reach_the_decision_and_command() -> Result<()> {
+    let f = Fixture::new()?;
+    let ini = format!(
+        "; portable configuration\r\n[DEFAULT]\r\neq_directory = {}\r\nproxy_enabled = yes\r\nproxy_only = OFF\r\nlaunch_admin = 0\r\nlaunch_startup = False\r\nuser_api_token = private-marker\r\n[api_tokens]\r\nlaunch_startup = True\r\n[encryption]\r\nkey = private-marker\r\n",
+        f.target.display()
+    );
+    f.config(&ini)?;
+    let settings = inspect(&f.exe, &f.target)?;
+    settings.check_sso()?;
+    assert!(!settings.launch_startup && !settings.launch_admin);
+    assert!(!format!("{settings:?}").contains("private-marker"));
+    let cmd = f.background(&settings)?;
+    assert_eq!(cmd.get_program(), f.exe);
+    assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--background"]);
+    assert_eq!(
+        fs::read_to_string(f.root.path().join("proxyconfig.ini"))?,
+        ini
+    );
+    Ok(())
+}
+
+#[test]
+fn portable_defaults_and_active_client_match_proxy() -> Result<()> {
+    let f = Fixture::new()?;
+    let default = f.setup("")?;
+    default.check_sso()?;
+    assert!(!default.launch_startup && default.launch_admin);
+    f.config(&format!(
+        "eq_directory={}\nlaunch_startup=on\n",
+        f.target.display()
+    ))?;
+    let automatic = inspect(&f.exe, &f.target)?;
+    assert!(automatic.launch_startup);
+    assert!(f.background(&automatic).is_err());
+    fs::write(f.target.join("eqgame.exe"), "dummy")?;
+    assert_eq!(f.background(&automatic)?.get_args().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn wrong_or_missing_primary_directory_and_disabled_sso_block_background() -> Result<()> {
+    let f = Fixture::new()?;
+    for primary in [
+        String::new(),
+        "relative".into(),
+        f.root.path().display().to_string(),
+    ] {
+        f.config(&format!(
+            "[DEFAULT]\neq_directory={primary}\neq_secondary_directory={}\n",
+            f.target.display()
+        ))?;
+        let settings = inspect(&f.exe, &f.target)?;
+        assert!(!settings.matches_target);
+        assert!(f.background(&settings).is_err());
+    }
+    for option in ["proxy_enabled=no", "proxy_only=1"] {
+        let settings = f.setup(option)?;
+        assert!(settings.check_sso().is_err());
+        assert!(f.background(&settings).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn ambiguous_config_is_rejected_without_exposing_values() -> Result<()> {
+    let f = Fixture::new()?;
+    for text in [
+        "launch_startup=private-marker",
+        "launch_startup=true\nlaunch_startup=false",
+        "eq_directory=",
+        "[DEFAULT]\nlaunch_startup=true",
+        "launch_startup:true",
+        "Launch_Startup=yes",
+        "unknown=\"value\n[other]\nlaunch_startup=yes",
+        "[default]",
+        "proxy_only=false\rlaunch_startup=true",
+    ] {
+        let error = f.setup(text).unwrap_err();
+        assert!(!format!("{error:#}").contains("private-marker"));
+    }
+    f.config(&"x".repeat(1024 * 1024 + 1))?;
+    assert!(inspect(&f.exe, &f.target).is_err());
+    Ok(())
+}
+
+#[test]
+fn reviewed_settings_cannot_authorize_another_program_directory_or_launch_mode() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.target.join("eqgame.exe"), "dummy")?;
+    let approved = f.setup("launch_startup=false")?;
+    f.setup("launch_startup=true")?;
+    assert!(f.background(&approved).is_err());
+    f.setup("launch_admin=false")?;
+    assert!(f.background(&approved).is_err());
+    let other = Fixture::new()?;
+    other.setup("")?;
+    assert!(other.background(&approved).is_err());
+    f.setup("")?;
+    let exe = validate(&f.exe)?;
+    let mut changed = fs::read(&f.exe)?;
+    changed[4] = b'1';
+    fs::write(&f.exe, changed)?;
+    assert!(foreground_command(&exe).is_err());
+    assert!(f.background(&approved).is_err());
+    Ok(())
+}
+
+#[test]
+fn reject_other_programs_and_invalid_executables() -> Result<()> {
+    let f = Fixture::new()?;
+    let game = f.exe.with_file_name("eqgame.exe");
+    fs::copy(&f.exe, &game)?;
+    assert!(validate(&game).is_err());
+    assert!(validate(&f.exe.with_extension("cmd")).is_err());
+    assert!(validate(Path::new("P99LoginProxy.exe")).is_err());
+    fs::write(&f.exe, "wrong format")?;
+    assert!(validate(&f.exe).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn refuse_symlinks_and_non_executable_appimages() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new()?;
+    symlink(&f.exe, f.root.path().join("proxyconfig.ini"))?;
+    assert!(inspect(&f.exe, &f.target).is_err());
+    let alias = f.exe.with_file_name("P99LoginProxy.AppImage");
+    symlink(&f.exe, &alias)?;
+    assert!(validate(&alias).is_err());
+    fs::set_permissions(&f.exe, fs::Permissions::from_mode(0o600))?;
+    assert!(validate(&f.exe).is_err());
+    Ok(())
+}
