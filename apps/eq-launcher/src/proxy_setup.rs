@@ -1,0 +1,397 @@
+//! Optional portable proxy installation. Choosing or installing a package
+//! does not start a process or change any login settings.
+use crate::view::{GOLD, MUTED, card, confirmation, folder, primary, storage};
+use anyhow::{Context, Result, ensure};
+use eframe::egui::{self, Ui};
+use eq_install::{Control, proxy_install, transfers};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, TryRecvError},
+    },
+    time::Duration,
+};
+
+const FOLDER: &str = "P99 Login Proxy";
+
+fn outside_game(parent: &Path, game_root: &Path) -> Result<()> {
+    let game = game_root
+        .canonicalize()
+        .context("Check the selected EQ folder")?;
+    let folder = parent
+        .canonicalize()
+        .context("Check the proxy parent folder")?;
+    ensure!(game.is_dir(), "Choose an existing EQ folder");
+    let mut nested = folder.starts_with(&game);
+    #[cfg(windows)]
+    {
+        nested |= folder
+            .ancestors()
+            .any(|ancestor| ancestor.as_os_str().eq_ignore_ascii_case(game.as_os_str()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let root = game.metadata()?;
+        for ancestor in folder.ancestors() {
+            let dir = ancestor.metadata()?;
+            nested |= (root.dev(), root.ino()) == (dir.dev(), dir.ino());
+        }
+    }
+    ensure!(
+        !nested,
+        "Choose a parent folder outside the EQ installation"
+    );
+    Ok(())
+}
+
+struct Review {
+    plan: proxy_install::Plan,
+    local: Option<PathBuf>,
+    limit: u32,
+}
+
+impl Review {
+    fn confirm(&self, ctx: &egui::Context) -> Option<bool> {
+        let action = if self.local.is_some() {
+            "Install local package"
+        } else {
+            "Download and install"
+        };
+        confirmation(ctx, action, |ui| {
+            ui.heading("Install P99 Login Proxy v2.0.1?");
+            ui.label("Setup verifies SHA-256 before installing. It won't start the proxy.");
+            egui::ScrollArea::vertical()
+                .max_height(235.)
+                .show(ui, |ui| {
+                    ui.strong(self.plan.package_name());
+                    if let Some(local) = &self.local {
+                        ui.label(local.display().to_string());
+                    } else {
+                        ui.label("Download from GitHub · eq-p99-tools/p99-login-proxy");
+                        if self.limit == 0 {
+                            ui.label("No download limit");
+                        } else {
+                            ui.label(format!("Download limit · {} MB/s", self.limit));
+                        }
+                    }
+                    ui.strong("New folder");
+                    ui.label(self.plan.destination().display().to_string());
+                    storage(ui, self.plan.budgets(), None);
+                });
+        })
+    }
+}
+
+struct Job {
+    cancel: Arc<AtomicBool>,
+    percent: Arc<AtomicUsize>,
+    result: mpsc::Receiver<Result<PathBuf>>,
+}
+
+impl Job {
+    fn start(review: Review, game_root: PathBuf) -> Result<Self> {
+        let (send, result) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let percent = Arc::new(AtomicUsize::new(0));
+        let progress = percent.clone();
+        std::thread::Builder::new().spawn(move || {
+            let install = || {
+                let parent = review
+                    .plan
+                    .destination()
+                    .parent()
+                    .context("Missing parent folder")?;
+                outside_game(parent, &game_root)?;
+                proxy_install::install(
+                    &review.plan,
+                    review.limit,
+                    &Control {
+                        cancel: &stop,
+                        progress: &|done, total| {
+                            progress
+                                .store(done.saturating_mul(100) / total.max(1), Ordering::Relaxed);
+                        },
+                    },
+                )
+            };
+            let _ = send.send(install());
+        })?;
+        Ok(Self {
+            cancel,
+            percent,
+            result,
+        })
+    }
+
+    fn draw(&self, ui: &mut Ui) {
+        ui.label("Installing and verifying P99 Login Proxy…");
+        let fraction = self.percent.load(Ordering::Relaxed) as f32 / 100.;
+        ui.add(egui::ProgressBar::new(fraction).show_percentage());
+        if self.cancel.load(Ordering::Relaxed) {
+            ui.label("Cancelling…");
+        } else if ui.button("Cancel installation").clicked() {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+pub struct Setup {
+    parent: Option<PathBuf>,
+    local: Option<PathBuf>,
+    review: Option<Review>,
+    job: Option<Job>,
+    error: Option<String>,
+}
+
+impl Setup {
+    pub fn busy(&self) -> bool {
+        self.review.is_some() || self.job.is_some()
+    }
+
+    fn preview(
+        &self,
+        game_root: &Path,
+        preferences: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<Review> {
+        let parent = self.parent.as_deref().context("Choose a parent folder")?;
+        outside_game(parent, game_root)?;
+        let limit = if self.local.is_some() {
+            0
+        } else {
+            preferences().and_then(|path| transfers::load(&path))
+                .context("Cannot read the saved download limit. Check transfer settings or use a local package.")?
+                .max_download_mb_per_sec
+        };
+        let plan = proxy_install::preview(&parent.join(FOLDER), self.local.as_deref())?;
+        ensure!(
+            !plan.budgets().is_empty(),
+            "Could not check available space"
+        );
+        Ok(Review {
+            plan,
+            local: self.local.clone(),
+            limit,
+        })
+    }
+
+    fn choices(&mut self, ui: &mut Ui, game_root: &Path) {
+        ui.strong("Install P99 Login Proxy · v2.0.1");
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.local.is_none(), "GitHub release")
+                .clicked()
+            {
+                self.local = None;
+                self.error = None;
+            }
+            let (label, ext) = if cfg!(windows) {
+                ("Local ZIP…", "zip")
+            } else {
+                ("Local AppImage…", "AppImage")
+            };
+            if ui.selectable_label(self.local.is_some(), label).clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("P99 Login Proxy v2.0.1", &[ext])
+                    .pick_file()
+            {
+                self.local = Some(path);
+                self.error = None;
+            }
+        });
+        if let Some(local) = &self.local {
+            ui.label(local.display().to_string());
+        }
+        if folder(ui, "Parent folder", &mut self.parent) {
+            self.error = None;
+        }
+        ui.colored_label(
+            MUTED,
+            "Setup creates a new “P99 Login Proxy” folder outside EQ. It won’t start the proxy.",
+        );
+        if primary(ui, "Review proxy installation…", self.parent.is_some()) {
+            self.error = None;
+            match self.preview(game_root, eq_install::transfer_settings_path) {
+                Ok(review) => self.review = Some(review),
+                Err(error) => self.error = Some(format!("{error:#}")),
+            }
+        }
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui, game_root: &Path) -> Option<PathBuf> {
+        if let Some(job) = &self.job {
+            let result = match job.result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => {
+                    card(ui, |ui| job.draw(ui));
+                    return None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    Err(anyhow::anyhow!("Proxy installer stopped unexpectedly"))
+                }
+            };
+            self.job = None;
+            match result {
+                Ok(executable) => return Some(executable),
+                Err(error) => self.error = Some(format!("{error:#}")),
+            }
+        }
+        card(ui, |ui| {
+            ui.add_enabled_ui(self.review.is_none(), |ui| self.choices(ui, game_root));
+            if let Some(error) = &self.error {
+                ui.colored_label(GOLD, error);
+            }
+        });
+        let approved = self.review.as_ref()?.confirm(ui.ctx())?;
+        let review = self.review.take()?;
+        if approved {
+            match Job::start(review, game_root.to_owned()) {
+                Ok(job) => self.job = Some(job),
+                Err(error) => self.error = Some(format!("Cannot start proxy installer. {error:#}")),
+            }
+            ui.ctx().request_repaint();
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Key::{self, Enter, Escape, Tab};
+    use std::{fs, time::Instant};
+
+    fn frame(
+        ctx: &egui::Context,
+        setup: &mut Setup,
+        game: &Path,
+        key: Option<Key>,
+    ) -> Option<PathBuf> {
+        let mut input = egui::RawInput::default();
+        if let Some(key) = key {
+            for pressed in [true, false] {
+                input.events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let mut installed = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            if let Some(path) = setup.draw(ui, game) {
+                assert!(installed.replace(path).is_none());
+            }
+        });
+        output.textures_delta.clear();
+        installed
+    }
+
+    #[test]
+    fn reject_game_tree_and_unreadable_limits_before_downloading() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("game");
+        let nested = game.join("subfolder");
+        fs::create_dir_all(&nested)?;
+        let prefs = temp.path().join("prefs.json");
+        let mut setup = Setup::default();
+        for path in [&game, &nested] {
+            setup.parent = Some(path.clone());
+            assert!(setup.preview(&game, || Ok(prefs.clone())).is_err());
+        }
+        setup.parent = Some(temp.path().to_owned());
+        fs::write(&prefs, b"bad json")?;
+        assert!(setup.preview(&game, || Ok(prefs.clone())).is_err());
+        fs::remove_file(&prefs)?;
+        transfers::save(
+            &prefs,
+            transfers::Settings {
+                max_download_mb_per_sec: 5,
+                ..Default::default()
+            },
+        )?;
+        let review = setup.preview(&game, || Ok(prefs))?;
+        assert_eq!(review.limit, 5);
+        let destination = review.plan.destination().to_owned();
+        setup.review = Some(review);
+        let ctx = egui::Context::default();
+        for key in [None, None, Some(Escape)] {
+            assert_eq!(frame(&ctx, &mut setup, &game, key), None);
+        }
+        assert!(!setup.busy());
+        assert!(!destination.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn local_release_requires_confirmation_and_reports_executable_once() -> Result<()> {
+        let Some(local) = std::env::var_os("EQ_PROXY_PACKAGE") else {
+            return Ok(());
+        };
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("My EQ");
+        fs::create_dir(&game)?;
+        let mut setup = Setup {
+            parent: Some(temp.path().to_owned()),
+            local: Some(local.into()),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        for approve in [false, true] {
+            let review =
+                setup.preview(&game, || panic!("Local install uses no network settings"))?;
+            assert!(!review.plan.destination().exists());
+            setup.review = Some(review);
+            for key in [None, None] {
+                assert_eq!(frame(&ctx, &mut setup, &game, key), None);
+            }
+            assert!(setup.busy() && setup.job.is_none());
+            if approve {
+                for key in [Some(Tab), None] {
+                    assert_eq!(frame(&ctx, &mut setup, &game, key), None);
+                }
+            }
+            assert_eq!(frame(&ctx, &mut setup, &game, Some(Enter)), None);
+            assert_eq!(setup.busy(), approve);
+            if !approve {
+                assert!(!temp.path().join(FOLDER).exists());
+                assert_eq!(frame(&ctx, &mut setup, &game, None), None);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let executable = loop {
+            if let Some(path) = frame(&ctx, &mut setup, &game, None) {
+                break path;
+            }
+            assert!(
+                setup.busy() && Instant::now() < deadline,
+                "{:?}",
+                setup.error
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            executable,
+            temp.path()
+                .join(FOLDER)
+                .join(proxy_install::executable_name())
+        );
+        assert!(executable.is_file() && !setup.busy());
+        assert_eq!(frame(&ctx, &mut setup, &game, None), None);
+        assert_eq!(fs::read_dir(&game)?.count(), 0);
+        Ok(())
+    }
+}
