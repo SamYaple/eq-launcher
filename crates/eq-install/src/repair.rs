@@ -396,11 +396,14 @@ fn replaceable(entry: &Entry) -> bool {
         ))
 }
 
+// A path may have multiple signed versions. Keep each size and digest
+// paired with the original path, including during the final staged check.
+type PackVersions<'a> = HashSet<(&'a str, u64, &'a str)>;
+
 #[derive(Clone, Copy, Default)]
 struct Replacements<'a> {
     damaged: bool,
-    // A previous signed digest during preview or the approved digest at staging.
-    packs: Option<&'a HashMap<String, Fingerprint>>,
+    packs: Option<&'a PackVersions<'a>>,
 }
 
 impl Replacements<'_> {
@@ -455,7 +458,9 @@ fn target_candidate(
         }
         let update = matches!(entry.kind, crate::Kind::Map | crate::Kind::Skin)
             && torrent::eligible(entry)
-            && replace.packs.and_then(|known| known.get(&entry.path)) == Some(&actual);
+            && replace.packs.is_some_and(|known| {
+                known.contains(&(entry.path.as_str(), actual.size, actual.sha256.as_str()))
+            });
         if update || (replace.damaged && replaceable(entry)) {
             return (Action::Add, Some(actual));
         }

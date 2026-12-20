@@ -417,15 +417,7 @@ pub fn preview_current(
         .previous
         .iter()
         .filter(|file| matches!(file.kind, Kind::Map | Kind::Skin) && eligible(file))
-        .map(|file| {
-            (
-                file.path.clone(),
-                Fingerprint {
-                    size: file.size,
-                    sha256: file.sha256.clone(),
-                },
-            )
-        })
+        .map(|file| (file.path.as_str(), file.size, file.sha256.as_str()))
         .collect();
     preview_impl(
         target,
@@ -574,6 +566,12 @@ pub fn staged(plan: &Plan, staged_root: &Path, control: &Control<'_>) -> Result<
         check_cancel(control)?;
         check_mounts(&stage, entry)?;
     }
+    // Only the exact bytes approved for each path remain eligible now.
+    let approved = plan
+        .before
+        .iter()
+        .map(|(path, fp)| (path.as_str(), fp.size, fp.sha256.as_str()))
+        .collect();
     let verified = super::preview_impl(
         &plan.target.path,
         &stage.path,
@@ -582,7 +580,7 @@ pub fn staged(plan: &Plan, staged_root: &Path, control: &Control<'_>) -> Result<
         None,
         Replacements {
             damaged: !plan.before.is_empty(),
-            packs: Some(&plan.before),
+            packs: Some(&approved),
         },
     )?;
     // A same-length edit, or an addition becoming a replacement, changes

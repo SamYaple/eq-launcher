@@ -22,6 +22,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fmt,
     fs::{self, File},
     path::{Path, PathBuf},
@@ -45,6 +46,13 @@ const DIRECTORY: Option<&str> =
 const MIN_VERSION: u64 = 2;
 const CHANNEL: &str = "stable";
 const LIFETIME: u64 = 31 * 86400;
+// Retain the existing slot on upgrade. Only signed metadata is kept.
+const HISTORY: [&str; 4] = [
+    "previous.json",
+    "previous-2.json",
+    "previous-3.json",
+    "previous-4.json",
+];
 
 pub fn configured() -> bool {
     !KEYS.is_empty() && DIRECTORY.is_some()
@@ -223,18 +231,44 @@ impl Release {
 
 impl Repository<'_> {
     fn previous_packs(&self, current: &Release) -> Result<Vec<crate::Entry>> {
-        let Some(old) = preferences::load::<Record>(&self.directory.join("previous.json"))? else {
+        let mut seen = HashSet::from([current.catalog_sha256().to_owned()]);
+        let mut packs = Vec::new();
+        let mut invalid = None;
+        for slot in HISTORY {
+            match self.read_history(slot, current, &mut seen) {
+                Ok(files) => packs.extend(files),
+                Err(error) => invalid = Some(error),
+            }
+        }
+        // A damaged slot cannot authorize a replacement or disable separate,
+        // independently verified evidence from another version.
+        if packs.is_empty()
+            && let Some(error) = invalid
+        {
+            return Err(error);
+        }
+        Ok(packs)
+    }
+
+    fn read_history(
+        &self,
+        slot: &str,
+        current: &Release,
+        seen: &mut HashSet<String>,
+    ) -> Result<Vec<crate::Entry>> {
+        let Some(old) = preferences::load::<Record>(&self.directory.join(slot))? else {
             return Ok(vec![]);
         };
-        old.validate()?;
-        ensure!(
-            (self.minimum..current.version()).contains(&old.checkpoint.version),
-            "Invalid pack history"
-        );
+        let index = serde_json::from_str::<Index<Pins>>(&old.index)?;
+        if !(self.minimum..current.version()).contains(&old.checkpoint.version)
+            || seen.contains(&index.content.catalog_sha256)
+        {
+            return Ok(vec![]);
+        }
         // Validate historical evidence at issuance. Only the current release
         // (checked separately at real time) may authorize new bytes.
         let mut policy = self.policy(Some(&old.checkpoint))?;
-        policy.now = serde_json::from_str::<Index<Pins>>(&old.index)?.issued_at;
+        policy.now = index.issued_at;
         let verified = super::verify(
             &policy,
             old.index.as_bytes(),
@@ -242,12 +276,48 @@ impl Repository<'_> {
             old.manifest.as_bytes(),
             old.catalog.as_bytes(),
         )?;
-        Ok(catalog::parse(verified.catalog())?
+        let parsed = catalog::parse(verified.catalog())?;
+        seen.insert(verified.catalog_sha256().to_owned());
+        Ok(parsed
             .available()
             .iter()
             .filter(|f| matches!(f.kind, crate::Kind::Map | crate::Kind::Skin))
             .cloned()
             .collect())
+    }
+
+    // Caller holds the writer lock. Reuse the incoming catalog's old slot
+    // on A -> B -> A, then prefer free space or the oldest prior version.
+    // Leave malformed slots alone. Their content is never trusted on read.
+    fn remember(&self, old: &Record, current: &Release) -> Result<()> {
+        if old.catalog == current.record.catalog
+            || !(self.minimum..current.version()).contains(&old.checkpoint.version)
+        {
+            return Ok(());
+        }
+        let mut best = None;
+        for slot in HISTORY {
+            let path = self.directory.join(slot);
+            let score = match preferences::load::<Record>(&path) {
+                Ok(Some(record))
+                    if record.catalog == old.catalog
+                        || record.catalog == current.record.catalog =>
+                {
+                    (0, 0)
+                }
+                Ok(None) => (1, 0),
+                Ok(Some(record)) => (2, record.checkpoint.version),
+                Err(_) => continue,
+            };
+            if best.as_ref().is_none_or(|(rank, _)| score < *rank) {
+                best = Some((score, path));
+            }
+        }
+        if let Some((_, path)) = best {
+            reserve(&self.directory, Record::MAX_BYTES)?;
+            preferences::save(&path, old)?;
+        }
+        Ok(())
     }
 
     fn path(&self) -> PathBuf {
@@ -420,11 +490,10 @@ impl Repository<'_> {
         );
         active(control)?;
         if current.as_ref() != Some(release.record.as_ref()) {
-            reserve(&self.directory, Record::MAX_BYTES)?;
-            if let Some(old) = current.filter(|old| old.catalog != release.record.catalog) {
-                preferences::save(&self.directory.join("previous.json"), &old)?;
-                reserve(&self.directory, Record::MAX_BYTES)?;
+            if let Some(old) = current {
+                self.remember(&old, &release)?;
             }
+            reserve(&self.directory, Record::MAX_BYTES)?;
             preferences::save(&path, release.record.as_ref())?;
         }
         Ok(release)

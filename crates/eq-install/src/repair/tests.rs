@@ -792,6 +792,15 @@ fn torrent_updates_recognized_pack_files_only_after_review() -> Result<()> {
         file.size = previous.size;
         file.sha256.clone_from(&previous.sha256);
     }
+    // Later signed versions of the same path must not mask the installed
+    // version, authorize a different path, or expand an approved plan.
+    for bytes in [b"personal", b"re-edits"] {
+        let file = f._tmp.path().join("version");
+        fs::write(&file, bytes)?;
+        let mut later = old[0].clone();
+        later.sha256 = crate::fingerprint(&file, &control())?.sha256;
+        old.push(later);
+    }
     let plan = torrent::preview_current(
         &f.target,
         &scratch,

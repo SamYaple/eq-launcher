@@ -183,6 +183,67 @@ fn historical_catalog_identifies_old_maps_but_cannot_supply_downloads() -> Resul
     Ok(())
 }
 
+fn publish_map(f: &Fixture, version: u64, content: u8) -> Result<Release> {
+    f.write(version, |_, m, c| {
+        let file = json!({"path":"maps/example.txt","kind":"map","component":"base",
+            "size":1,"sha256":sha256(&[content])});
+        m["files"].as_array_mut().unwrap().push(file.clone());
+        c["layers"][0]["files"].as_array_mut().unwrap().push(file);
+    })?;
+    refresh(&f.repo())
+}
+
+#[test]
+fn skipped_pack_release_preserves_older_evidence_and_isolates_bad_signatures() -> Result<()> {
+    let f = Fixture::new("test")?;
+    let mut repo = f.repo();
+    let a = publish_map(&f, 1, b'A')?;
+    let b = publish_map(&f, 2, b'B')?;
+    let c = publish_map(&f, 3, b'C')?;
+    assert!(repo.recheck(&a, &control()).is_err());
+    assert!(repo.recheck(&b, &control()).is_err());
+    let history = repo.previous_packs(&c)?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].sha256, sha256(b"A"));
+    assert_eq!(history[1].sha256, sha256(b"B"));
+    repo.minimum = 2;
+    assert_eq!(repo.previous_packs(&c)?, history[1..]);
+    repo.minimum = 1;
+    let path = repo.directory.join(HISTORY[1]);
+    let mut old = preferences::load::<Record>(&path)?.unwrap();
+    old.signature[0] ^= 1;
+    preferences::save(&path, &old)?;
+    assert_eq!(repo.previous_packs(&c)?, history[..1]);
+    repo.recheck(&c, &control())?;
+    Ok(())
+}
+
+#[test]
+fn pack_history_bounds_distinct_catalogs_and_ignores_renewals() -> Result<()> {
+    let f = Fixture::new("test")?;
+    let repo = f.repo();
+    for (i, content) in b"ABACDEFGG".iter().enumerate() {
+        let current = publish_map(&f, (i + 1) as u64, *content)?;
+        let files = repo.previous_packs(&current)?;
+        assert!(files.len() <= 4);
+        assert!(files.iter().all(|e| e.sha256 != sha256(&[*content])));
+        let unique: HashSet<_> = files.iter().map(|e| e.sha256.as_str()).collect();
+        assert_eq!(files.len(), unique.len());
+        if i >= 7 {
+            assert_eq!(files.len(), 4);
+            for c in b"CDEF" {
+                assert!(unique.contains(sha256(&[*c]).as_str()));
+            }
+        }
+    }
+    assert!(repo.directory.read_dir()?.all(|row| {
+        let name = row.unwrap().file_name();
+        let name = name.to_str().unwrap();
+        matches!(name, "stable.json" | "stable.lock") || HISTORY.contains(&name)
+    }));
+    Ok(())
+}
+
 #[test]
 fn same_signed_index_reuses_only_verified_payloads() -> Result<()> {
     let f = Fixture::new("signer")?;
