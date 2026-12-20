@@ -1,7 +1,8 @@
 //! The fixed Internet Archive item only. The caller verifies the complete
-//! ZIP digest before opening the archive and owns failed-job cleanup.
+//! ZIP digest before opening the archive after a resumable transfer.
 //! The optional byte rate limits response body reads. TLS and socket buffers
 //! may read ahead, and headers, retransmissions and other traffic are extra.
+pub(super) mod resume;
 use super::{URL, ZIP_SIZE};
 use crate::Control;
 use anyhow::{Context, Result, ensure};
@@ -12,9 +13,7 @@ use reqwest::{
     redirect,
 };
 use std::{
-    fs::File,
-    io::{Read, Write},
-    path::Path,
+    io::Read,
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
@@ -57,19 +56,93 @@ fn client() -> Result<Client> {
         .build()?)
 }
 
-fn request(client: &Client, start: u64, end: u64) -> Result<Response> {
+fn strong(value: &str) -> bool {
+    (2..=256).contains(&value.len())
+        && value.starts_with('"')
+        && value.ends_with('"')
+        && value.as_bytes()[1..value.len() - 1]
+            .iter()
+            .all(|b| b.is_ascii_graphic() && *b != b'"')
+}
+
+fn date(value: &str) -> bool {
+    // Only forward a single, printable IMF-fixdate, never arbitrary saved headers.
+    let template = b"AAA, 00 AAA 0000 00:00:00 GMT";
+    value.len() == template.len()
+        && value.bytes().zip(template).all(|(b, token)| match token {
+            b'A' => b.is_ascii_alphabetic(),
+            b'0' => b.is_ascii_digit(),
+            c => b == *c,
+        })
+}
+
+fn valid_validator(value: &str) -> bool {
+    strong(value) || date(value)
+}
+
+enum Reply<R> {
+    Restart,
+    Body(R, Option<String>),
+}
+
+fn request(client: &Client, start: u64, validator: Option<&str>) -> Result<Reply<Response>> {
     let url = Url::parse(URL)?;
     ensure!(
-        permitted(&url) && start < end && end <= ZIP_SIZE,
+        permitted(&url) && start < ZIP_SIZE,
         "invalid archive request"
     );
     let mut req = client.get(url).header(header::ACCEPT_ENCODING, "identity");
-    if start != 0 || end != ZIP_SIZE {
-        req = req.header(header::RANGE, format!("bytes={start}-{}", end - 1));
+    if start > 0 {
+        req = req.header(header::RANGE, format!("bytes={start}-{}", ZIP_SIZE - 1));
+        if let Some(value) = validator {
+            ensure!(valid_validator(value), "Invalid resume validator");
+            req = req.header(header::IF_RANGE, value);
+        }
     }
     let response = req.send().map_err(|error| error.without_url())?;
-    validate(response.status(), response.headers(), start, end)?;
-    Ok(response)
+    let headers = response.headers().clone();
+    qualify(response.status(), &headers, start, validator, response)
+}
+
+fn qualify<R>(
+    status: StatusCode,
+    headers: &HeaderMap,
+    start: u64,
+    prior: Option<&str>,
+    body: R,
+) -> Result<Reply<R>> {
+    // An ignored range or failed If-Range must never be appended. Recheck
+    // free space before making an entirely new request from byte zero.
+    if start > 0 && matches!(status, StatusCode::OK | StatusCode::RANGE_NOT_SATISFIABLE) {
+        return Ok(Reply::Restart);
+    }
+    for key in [
+        header::CONTENT_RANGE,
+        header::CONTENT_LENGTH,
+        header::CONTENT_ENCODING,
+        header::ETAG,
+        header::LAST_MODIFIED,
+    ] {
+        ensure!(
+            headers.get_all(key).iter().count() <= 1,
+            "Repeated Archive response header"
+        );
+    }
+    validate(status, headers, start, ZIP_SIZE)?;
+    let validator = headers
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| strong(s))
+        .or_else(|| {
+            headers
+                .get(header::LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| date(s))
+        });
+    if start > 0 && prior != validator {
+        return Ok(Reply::Restart);
+    }
+    Ok(Reply::Body(body, validator.map(str::to_owned)))
 }
 
 fn validate(status: StatusCode, headers: &HeaderMap, start: u64, end: u64) -> Result<()> {
@@ -198,73 +271,105 @@ impl Pace {
     }
 }
 
-/// Only retry interrupted reads within this job. Never reuse bytes from an
-/// earlier download. A resumed response must cover precisely the remainder.
-fn transfer<R: Read>(
-    mut output: impl Write,
+// Read exactly one bounded response. A short response can be continued
+// with a new request. Never append an overrun, even before final hashing.
+fn pump(
+    mut input: impl Read,
+    mut append: impl FnMut(&[u8]) -> Result<()>,
     control: &Control<'_>,
-    total: u64,
-    mut pace: Pace,
-    mut open: impl FnMut(u64) -> Result<R>,
-) -> Result<()> {
-    let size = usize::try_from(total)?;
+    size: usize,
+    mut done: usize,
+    pace: &mut Pace,
+) -> Result<bool> {
     let mut buffer = vec![0; 128 * 1024];
-    let mut done = 0;
-    let mut reported = 0;
+    let mut reported = done;
     let report_step = pace.rate.unwrap_or(u64::MAX).min(256 * 1024) as usize;
-    (control.progress)(0, size);
-    for attempt in 0..3 {
-        pace.check(control)?;
-        let mut input = open(done as u64).context("Could not fetch the Titanium ZIP")?;
-        loop {
-            let max = buffer.len().min((size - done).saturating_add(1));
-            let limit = pace.limit(control, max, std::thread::sleep)?;
-            let n = match input.read(&mut buffer[..limit]) {
-                Ok(0) if done == size => return pace.check(control),
-                Ok(0) | Err(_) if attempt < 2 && done < size => break,
-                Ok(0) => anyhow::bail!("Internet Archive transfer ended early after {done} bytes"),
-                Err(e) => return Err(e).context("Could not read the Titanium ZIP"),
-                Ok(n) => n,
-            };
-            pace.check(control)?;
-            pace.charge(n, control)?;
-            ensure!(
-                n <= size - done,
-                "Internet Archive sent more than the expected ZIP size"
-            );
-            output.write_all(&buffer[..n])?;
-            done += n;
-            if done == size || done - reported >= report_step {
-                (control.progress)(done, size);
-                reported = done;
+    (control.progress)(done, size);
+    loop {
+        let max = buffer.len().min((size - done).saturating_add(1));
+        let limit = pace.limit(control, max, std::thread::sleep)?;
+        let n = match input.read(&mut buffer[..limit]) {
+            Ok(0) => {
+                pace.check(control)?;
+                return Ok(done == size);
             }
+            Err(_) if done < size => return Ok(false),
+            Err(e) => return Err(e).context("Could not read the Titanium ZIP"),
+            Ok(n) => n,
+        };
+        pace.check(control)?;
+        pace.charge(n, control)?;
+        ensure!(
+            n <= size - done,
+            "Internet Archive sent more than the expected ZIP size"
+        );
+        append(&buffer[..n])?;
+        done += n;
+        if done == size || done - reported >= report_step {
+            (control.progress)(done, size);
+            reported = done;
         }
     }
-    anyhow::bail!("archive download interrupted")
 }
 
 pub(super) fn download(
-    dest: &Path,
+    plan: &super::Plan,
+    dest: &std::path::Path,
     control: &Control<'_>,
-    bytes_per_second: Option<u64>,
-    preflight: impl Fn(u64) -> Result<()>,
+    stage: &dyn Fn(&'static str),
 ) -> Result<()> {
-    let pace = Pace::new(bytes_per_second)?;
+    let pace = Pace::new(plan.settings.bytes_per_second())?;
     pace.check(control)?;
     let client = client()?;
-    let mut output = File::create_new(dest)?;
-    transfer(&mut output, control, ZIP_SIZE, pace, |start| {
-        preflight(start)?;
-        request(&client, start, ZIP_SIZE)
-    })?;
-    output.sync_all()?;
-    Ok(())
+    resume::Job {
+        parent: &plan.parent,
+        reviewed: plan.saved.as_ref(),
+        dest,
+        control,
+        stage,
+        size: ZIP_SIZE,
+        expected: super::ZIP_HASH,
+    }
+    .run(pace, |offset, validator| {
+        plan.archive_budget(offset)?;
+        request(&client, offset, validator)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::io::Write;
+
+    fn transfer<R: Read>(
+        mut output: impl Write,
+        control: &Control<'_>,
+        total: u64,
+        mut pace: Pace,
+        mut open: impl FnMut(u64) -> Result<R>,
+    ) -> Result<()> {
+        let mut offset = 0;
+        for _ in 0..3 {
+            pace.check(control)?;
+            let start = offset;
+            if pump(
+                open(start as u64)?,
+                |bytes| {
+                    output.write_all(bytes)?;
+                    offset += bytes.len();
+                    Ok(())
+                },
+                control,
+                total as usize,
+                start,
+                &mut pace,
+            )? {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("archive download interrupted")
+    }
     use std::sync::atomic::AtomicBool;
 
     fn control() -> Control<'static> {
@@ -496,15 +601,19 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let zip = tmp.path().join("archive.zip");
         let cancelled = AtomicBool::new(true);
+        let plan = crate::space::with_available(&[u64::MAX], || {
+            crate::titanium::preview(&tmp.path().join("new"), crate::titanium::Source::Archive)
+        })
+        .unwrap();
         assert!(
             download(
+                &plan,
                 &zip,
                 &Control {
                     cancel: &cancelled,
                     progress: &|_, _| {}
                 },
-                None,
-                |_| panic!("cancelled job attempted a request")
+                &|_| panic!("cancelled job attempted a request")
             )
             .is_err()
         );

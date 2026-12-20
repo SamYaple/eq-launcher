@@ -13,7 +13,29 @@ absent. For a completed stock install compare every path, size and SHA-256
 in `Titanium.inventory.json` against an independent reference. The game
 group has 4,867 files totaling 3,777,223,461 bytes before optional updates.
 
+## Internet Archive recovery
+
+Retry with **Internet Archive** and the same parent folder. Review shows
+the saved amount and an estimated remainder. To release the space instead,
+choose **Discard the saved ZIP instead of installing** and confirm. The
+launcher never removes a user-selected ZIP or disc image.
+
+During transfer the launcher keeps `.eq-launcher-titanium-download` in
+the selected parent. A cancellation or network error saves the downloaded
+prefix. A forced exit can lose the last 8 MiB. Setup verifies that prefix
+before a range request, checks any saved strong ETag or Last-Modified
+validator, and starts over if the source changes or refuses ranges.
+A complete transfer still has to match the built-in ZIP hash and all five
+ISO hashes. The checkpoint cannot authorize media or change the source URL.
+Setup moves the completed ZIP into private staging and removes it after
+verifying the ISOs. If the checkpoint metadata itself is unreadable,
+close setup and move the cache directory aside before retrying.
+
 ## Offline tests
+
+`cargo test --locked --offline -p eq-install --lib titanium::fetch`
+uses synthetic responses and private scratch folders. It covers retries,
+cancellation, resume, invalid ranges, damaged prefixes and cleanup.
 
 Run `cargo test --locked --offline -p eq-install --lib titanium::discs` after
 fetching the locked dependencies. These tests generate small fixtures in

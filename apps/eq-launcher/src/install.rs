@@ -167,6 +167,7 @@ pub struct Wizard {
     name: String,
     media: Media,
     plan: Option<Plan>,
+    discard_saved: bool,
     message: Option<String>,
     worker: Option<Worker>,
     installed: Option<PathBuf>,
@@ -211,6 +212,7 @@ impl Wizard {
             name: "EverQuest Titanium".into(),
             media: Media::Archive,
             plan: None,
+            discard_saved: false,
             message: None,
             worker: None,
             installed: None,
@@ -254,6 +256,7 @@ impl Wizard {
                 .ok_or_else(|| anyhow::anyhow!("No P99 release in the trusted file list."))?;
             plan = plan.request_p99(release)?;
         }
+        self.discard_saved = false;
         self.plan = Some(plan);
         Ok(())
     }
@@ -288,8 +291,11 @@ impl Wizard {
                 });
                 match &self.media {
                     Media::Archive => {
-                        ui.colored_label(MUTED, "3.38 GiB download after confirmation")
-                            .on_hover_text(titanium::URL);
+                        ui.colored_label(
+                            MUTED,
+                            "Up to 3.38 GiB. Retry in the same folder to resume.",
+                        )
+                        .on_hover_text(titanium::URL);
                     }
                     Media::Isos(paths) => {
                         ui.collapsing(format!("Selected disc images ({})", paths.len()), |ui| {
@@ -411,7 +417,15 @@ impl Wizard {
                         });
                         ui.separator();
                         field(ui, "Download", |ui| {
-                            if download > 0 {
+                            let saved = plan.saved_archive_bytes();
+                            if saved > 0 {
+                                ui.label(format!("{} saved · {} remaining if valid",capacity(saved),capacity(download-saved)));
+                                ui.colored_label(MUTED, format!(
+                                    "Setup checks the saved ZIP and can restart the download (up to {}).",
+                                    capacity(download)
+                                ));
+                                ui.checkbox(&mut self.discard_saved, "Discard the saved ZIP instead of installing");
+                            } else if download > 0 {
                                 ui.label(capacity(download));
                             } else {
                                 ui.label("None");
@@ -433,7 +447,9 @@ impl Wizard {
                 if opening {
                     cancel.request_focus();
                 }
-                let label = if download > 0 {
+                let label = if self.discard_saved {
+                    "Discard saved ZIP"
+                } else if download > 0 {
                     "Download and install"
                 } else {
                     "Install from media"
@@ -456,7 +472,16 @@ impl Wizard {
         if dialog.should_close() || dialog.inner == Some(false) {
             self.plan = None;
         } else if dialog.is_top_modal && !dialog.any_popup_open && dialog.inner == Some(true) {
-            self.worker = self.plan.take().map(Worker::start);
+            if self.discard_saved {
+                if let Some(plan) = self.plan.take() {
+                    self.message = Some(match plan.discard_archive() {
+                        Ok(()) => "Saved Titanium download discarded.".to_owned(),
+                        Err(err) => format!("Could not discard the download. {err:#}"),
+                    });
+                }
+            } else {
+                self.worker = self.plan.take().map(Worker::start);
+            }
             ctx.request_repaint();
         }
     }

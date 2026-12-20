@@ -96,6 +96,7 @@ pub struct Plan {
     p99: Option<p99::Package>,
     pending: Option<(manifest::P99Release, Option<PathBuf>)>,
     budget: VolumeBudget,
+    saved: Option<fetch::resume::Record>,
     settings: crate::transfers::Settings,
 }
 
@@ -126,6 +127,19 @@ impl Plan {
             .map(|(r, _)| r.version)
             .or_else(|| self.p99.as_ref().map(p99::Package::version))
     }
+    /// Checkpoint hint only. The transfer verifies it before sending any Range request.
+    pub fn saved_archive_bytes(&self) -> u64 {
+        self.saved.as_ref().map_or(0, |record| record.bytes)
+    }
+
+    /// Remove only the reviewed checkpoint and partial download, never local media.
+    pub fn discard_archive(self) -> Result<()> {
+        self.recheck()?;
+        let record = self.saved.as_ref().context("No saved Titanium download")?;
+        fetch::resume::discard(&self.parent, record)
+    }
+
+    /// Upper bound for a complete download, including if a resume is refused.
     pub fn download_bytes(&self) -> u64 {
         let media = if matches!(self.source, Source::Archive) {
             ZIP_SIZE
@@ -351,6 +365,11 @@ pub fn preview_with_settings(
         Source::Archive => Remaining::All,
     };
     Ok(Plan {
+        saved: if matches!(source, Source::Archive) {
+            fetch::resume::review(&parent)?
+        } else {
+            None
+        },
         pending: None,
         settings,
         p99: None,
@@ -431,10 +450,7 @@ fn read_images(
             copy_input(path, &zip, ZIP_SIZE, control)?;
         }
         Source::Archive => {
-            stage("Downloading Titanium from Internet Archive");
-            fetch::download(&zip, control, plan.settings.bytes_per_second(), |present| {
-                plan.archive_budget(present)
-            })?;
+            fetch::download(plan, &zip, control, stage)?;
         }
     }
     active(control)?;
@@ -518,7 +534,8 @@ fn publish_new(payload: &Path, destination: &Path) -> Result<()> {
 }
 
 /// Consumes the reviewed plan. The caller must obtain explicit consent first.
-/// A failed or cancelled job drops only its own temporary tree.
+/// A cancelled transfer keeps its private checkpoint for a later review.
+/// Other temporary installation data is discarded on failure.
 pub fn install(plan: Plan, control: &Control<'_>, stage: &dyn Fn(&'static str)) -> Result<()> {
     install_with_discs(plan, control, stage, &mut |_, _| {
         anyhow::bail!("Choose the interactive CD installation to change discs")
