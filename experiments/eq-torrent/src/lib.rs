@@ -1,4 +1,5 @@
-//! Download-only prototype for trusted private v1 repair torrents.
+//! Offline public/private v1 catalog checks and a private-only, loopback
+//! download prototype. Public metainfo must never reach a transport session.
 //!
 //! Call from a dedicated synchronous worker. Before calling, verify the SHA-256
 //! pin of the complete metainfo and the manifest's repair eligibility rules.
@@ -93,26 +94,64 @@ struct Selection {
     total: usize,
 }
 
+const TRACKER: &[u8] = b"https://tracker.p99loginproxy.net/announce";
+
+#[derive(Clone, Copy)]
+enum Visibility {
+    Private,
+    Public,
+}
+
+// librqbit accepts extra fields and decodes an omitted private flag as false.
+// Check the publisher's exact canonical bencoding against the parsed fields,
+// including the absence of announce-list, other discovery data and private=0.
+fn consume(input: &mut &[u8], expected: &[u8]) -> Result<()> {
+    *input = input
+        .strip_prefix(expected)
+        .context("Noncanonical repair metainfo")?;
+    Ok(())
+}
+
 fn select(bytes: &[u8], files: &[(&str, u64)]) -> Result<Selection> {
+    select_for(bytes, files, Visibility::Private)
+}
+
+fn select_for(bytes: &[u8], files: &[(&str, u64)], visibility: Visibility) -> Result<Selection> {
     ensure!(
         !files.is_empty() && bytes.len() <= 16 << 20,
         "Empty selection or oversized metainfo"
     );
     let torrent = torrent_from_bytes(bytes).context("Invalid metainfo")?;
     let info = torrent.info.data;
+    let announce = torrent.announce.as_ref().map(|url| url.0);
+    match visibility {
+        Visibility::Private => ensure!(
+            info.private && announce.is_none_or(|url| url == TRACKER),
+            "Expected private metainfo with no tracker or the project tracker"
+        ),
+        Visibility::Public => ensure!(
+            !info.private && announce == Some(TRACKER),
+            "Expected public metainfo with the project tracker"
+        ),
+    }
     ensure!(
-        torrent
-            .announce
-            .as_ref()
-            .is_none_or(|url| url.0 == b"https://tracker.p99loginproxy.net/announce")
-            && torrent.announce_list.is_empty()
-            && info.private
+        torrent.announce_list.is_empty()
             && info.name.as_ref().map(|v| v.0) == Some(&b"eq-repair"[..])
             && info.attr.is_none()
             && info.symlink_path.is_none()
             && info.length.is_none(),
-        "Expected a private eq-repair torrent with no tracker or the project tracker"
+        "Expected an eq-repair torrent"
     );
+    let mut input = bytes;
+    consume(&mut input, b"d")?;
+    if announce.is_some() {
+        consume(
+            &mut input,
+            format!("8:announce{}:", TRACKER.len()).as_bytes(),
+        )?;
+        consume(&mut input, TRACKER)?;
+    }
+    consume(&mut input, b"4:infod5:filesl")?;
     ensure!(
         info.piece_length.is_power_of_two() && (16384..=4194304).contains(&info.piece_length),
         "Unsupported piece length"
@@ -141,10 +180,16 @@ fn select(bytes: &[u8], files: &[(&str, u64)]) -> Result<Selection> {
         length = length
             .checked_add(f.length)
             .context("Torrent length overflow")?;
+        consume(
+            &mut input,
+            format!("d6:lengthi{}e4:pathl", f.length).as_bytes(),
+        )?;
         let mut path = String::new();
         for part in &f.path {
             let value = std::str::from_utf8(part.0)?;
             component(value)?;
+            consume(&mut input, format!("{}:", value.len()).as_bytes())?;
+            consume(&mut input, value.as_bytes())?;
             if !path.is_empty() {
                 let key = path.to_ascii_lowercase();
                 ensure!(
@@ -157,6 +202,7 @@ fn select(bytes: &[u8], files: &[(&str, u64)]) -> Result<Selection> {
             path.push_str(value);
             ensure!(path.len() <= 4096, "Excessive path length");
         }
+        consume(&mut input, b"ee")?;
         let key = path.to_ascii_lowercase();
         ensure!(
             !directories.contains_key(&key) && seen.insert(key),
@@ -170,6 +216,20 @@ fn select(bytes: &[u8], files: &[(&str, u64)]) -> Result<Selection> {
         }
     }
     ensure!(wanted.is_empty(), "File absent from torrent");
+    consume(
+        &mut input,
+        format!(
+            "e4:name9:eq-repair12:piece lengthi{}e6:pieces{}:",
+            info.piece_length,
+            info.pieces.0.len()
+        )
+        .as_bytes(),
+    )?;
+    consume(&mut input, info.pieces.0)?;
+    if info.private {
+        consume(&mut input, b"7:privatei1e")?;
+    }
+    ensure!(input == b"ee", "Unexpected fields in repair metainfo");
     ensure!(
         length > 0 && length.div_ceil(info.piece_length.into()) * 20 == info.pieces.0.len() as u64,
         "Unexpected piece count"

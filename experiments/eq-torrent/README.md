@@ -1,4 +1,4 @@
-# Private torrent repair experiment
+# Torrent metadata checks and private repair experiment
 
 This standalone Rust crate tests a download-only path with synthetic peers on
 127.0.0.1. It cannot join a public swarm. Tests use disposable directories and
@@ -24,11 +24,26 @@ cargo fmt --check
 From this directory run
 `cargo run --locked --offline --example check_catalog -- RELEASE_DIR EXPECTED_PIN`
 using a local metadata directory and a separately trusted catalog SHA-256.
-This checks the entire catalog and the individual path, length, SHA-256
+This checks the entire catalog and the ordered file paths, lengths, SHA-256
 metainfo pin, infohash and file count for every layer. Use the Python
 publisher's separate seed check to hash the actual payload files.
-The project HTTPS announce URL is accepted as metadata only. Tracker
-requests stay disabled in this experiment.
+The default accepts only private torrents (`private=1`) with the project
+tracker or no tracker. To verify a public release, explicitly choose
+
+```
+cargo run --locked --offline --example check_catalog -- --public RELEASE_DIR EXPECTED_PIN
+```
+
+Every public layer must omit the `private` key and specify exactly
+`https://tracker.p99loginproxy.net/announce`. The checker rejects mixed
+catalogs, `private=0`, extra discovery fields, alternate URLs and
+noncanonical bencoding. Changing visibility changes the infohash and requires
+a newly trusted catalog pin. Neither verification mode contacts a tracker.
+
+In Rust, use `Release::verify_public_files` for public catalogs and
+`Release::verify_files` for private ones. Only the latter format is
+eligible for loopback transfers. Public metadata cannot enter the prototype
+engine because private mode is what suppresses peer exchange.
 
 ## Integration contract
 
@@ -58,8 +73,9 @@ may now exist. Keep the private tree free of concurrent modifications.
   paths with slash separators and sizes for the missing subset only. Validate
   all staged content against the manifest SHA-256 values before asking the
   normal no-clobber repair process to add files.
-- Use private v1 multifile metadata named `eq-repair` with no trackers, links,
-  web seeds or padding. Limit metadata to 16 MiB, 100,000 entries, 32 path
+- Use private v1 multifile metadata named `eq-repair` with no tracker or only
+  the project tracker. Exclude links, web seeds and padding.
+  Limit metadata to 16 MiB, 100,000 entries, 32 path
   components, 4096 ASCII path bytes and power-of-two pieces from 16 KiB to
   4 MiB. The release tool produces 256 KiB pieces.
 - Progress is in selected bytes. Disk usage is the selected files plus the

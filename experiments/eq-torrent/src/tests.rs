@@ -42,6 +42,99 @@ fn recognizes_only_the_project_announce_url_without_network() {
     }
 }
 
+fn public_fixture() -> Vec<u8> {
+    let (private, _) = fixture();
+    let mut public = format!("d8:announce{}:", TRACKER.len()).into_bytes();
+    public.extend_from_slice(TRACKER);
+    public.extend_from_slice(private[1..].strip_suffix(b"7:privatei1eee").unwrap());
+    public.extend_from_slice(b"ee");
+    public
+}
+
+#[test]
+fn public_validation_requires_exact_project_metadata() -> Result<()> {
+    let public = public_fixture();
+    let request = [(TARGET, PIECE as u64)];
+    let check = |data: &[u8]| select_for(data, &request, Visibility::Public);
+    let selected = check(&public)?;
+    let offset = public.windows(6).position(|s| s == b"4:info").unwrap() + 6;
+    let info = &public[offset..public.len() - 1];
+    assert_eq!(selected.infohash, format!("{:x}", Sha1::digest(info)));
+    assert_eq!(selected.file_count, 3);
+    assert!(select(&public, &request).is_err());
+    assert!(check(&fixture().0).is_err());
+    let untracked = [b"d4:info".as_slice(), info, b"e"].concat();
+    assert!(check(&untracked).is_err());
+    for url in [
+        "https://tracker.p99loginproxy.net/announce?x",
+        "http://tracker.p99loginproxy.net/announce",
+    ] {
+        let mut other = format!("d8:announce{}:{url}", url.len()).into_bytes();
+        other.extend_from_slice(&untracked[1..]);
+        assert!(check(&other).is_err());
+    }
+    for (suffix, insert) in [
+        (b"ee".as_slice(), b"7:privatei0e".as_slice()),
+        (b"ee", b"7:privatei1e"),
+        (b"ee", b"7:unknowni1e"),
+        (b"e", b"8:url-listle"),
+        (b"e", b"5:nodesle"),
+        (b"", b"e"),
+    ] {
+        let altered = [public.strip_suffix(suffix).unwrap(), insert, suffix].concat();
+        assert!(check(&altered).is_err());
+    }
+    let extra = [
+        &public[..offset - 6],
+        b"13:announce-listle",
+        &public[offset - 6..],
+    ]
+    .concat();
+    assert!(check(&extra).is_err());
+    Ok(())
+}
+
+#[test]
+fn public_catalog_needs_separate_opt_in_and_matching_infohash() -> Result<()> {
+    fn pin(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+    let mut info =
+        b"d5:filesld6:lengthi1e4:pathl5:a.dateee4:name9:eq-repair12:piece lengthi16384e6:pieces20:"
+            .to_vec();
+    info.extend_from_slice(&Sha1::digest(b"a"));
+    info.push(b'e');
+    let mut meta = format!("d8:announce{}:", TRACKER.len()).into_bytes();
+    meta.extend_from_slice(TRACKER);
+    meta.extend_from_slice(b"4:info");
+    meta.extend_from_slice(&info);
+    meta.push(b'e');
+    let release = |infohash: &str| {
+        let doc = format!(
+            r#"{{"schema":1,"layers":[{{"id":"base","version":"1",
+            "torrent":"base.torrent","sha256":"{}","infohash":"{infohash}",
+            "files":[{{"path":"a.dat","size":1,"sha256":"{}","kind":"required","component":"base"}}]}}]}}"#,
+            pin(&meta),
+            pin(b"a")
+        );
+        layers::Release::authenticate(doc.as_bytes(), &pin(doc.as_bytes()))
+    };
+    let publisher = release(&format!("{:x}", Sha1::digest(&info)))?;
+    assert_eq!(publisher.verify_public_files(|_| Ok(meta.clone()))?, 1);
+    assert!(publisher.verify_files(|_| Ok(meta.clone())).is_err());
+    assert!(publisher.verify_public_files(|_| Ok(vec![0])).is_err());
+    assert!(
+        release(&"0".repeat(40))?
+            .verify_public_files(|_| Ok(meta.clone()))
+            .is_err()
+    );
+    Ok(())
+}
+
 fn accept(listener: &TcpListener) -> Result<TcpStream> {
     listener.set_nonblocking(true)?;
     let start = Instant::now();
@@ -291,9 +384,7 @@ fn reject_invalid_input_before_writing_or_connecting() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dest = temp.path().canonicalize()?;
     let (torrent, _) = fixture();
-    let mut public = torrent.clone();
-    let flag = public.len() - 4;
-    public[flag] = b'0';
+    let public = public_fixture();
     let mut bad = torrent.clone();
     let index = bad.windows(4).position(|s| s == b"maps").unwrap();
     bad[index..index + 4].copy_from_slice(b"../x");

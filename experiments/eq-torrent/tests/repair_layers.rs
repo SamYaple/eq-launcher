@@ -135,6 +135,11 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
         4
     );
     assert!(publisher.verify_files(|_| Ok(Vec::new())).is_err());
+    assert!(
+        publisher
+            .verify_public_files(|layer| Ok(fs::read(release.join(layer.torrent()))?))
+            .is_err()
+    );
 
     let target = temp.path().join("target");
     let scratch = temp.path().join("scratch");

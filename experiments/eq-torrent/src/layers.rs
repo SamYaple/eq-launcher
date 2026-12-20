@@ -1,6 +1,8 @@
-//! Authenticate a private release before preview. Only call [Release::prepare]
+//! Authenticate a release before preview. Only call [Release::prepare]
 //! on a synchronous worker after explicit approval of the resulting plan.
-use crate::{Limits, active, check_peers, check_stage, options, receive, select};
+use crate::{
+    Limits, Visibility, active, check_peers, check_stage, options, receive, select, select_for,
+};
 use anyhow::{Result, ensure};
 use eq_install::{
     Control,
@@ -56,14 +58,31 @@ impl Release {
         &self.0
     }
 
-    /// Verify exact membership with the same parser used for transfer.
+    /// Verify private membership with the same parser used for transfer.
     /// This operation does not open a session or contact any peers.
-    pub fn verify_files(&self, mut read: impl FnMut(&Layer) -> Result<Vec<u8>>) -> Result<usize> {
+    pub fn verify_files(&self, read: impl FnMut(&Layer) -> Result<Vec<u8>>) -> Result<usize> {
+        self.verify(Visibility::Private, read)
+    }
+
+    /// Check a wholly public catalog offline. This does not enable public
+    /// transfers, tracker requests, peer discovery, or uploads.
+    pub fn verify_public_files(
+        &self,
+        read: impl FnMut(&Layer) -> Result<Vec<u8>>,
+    ) -> Result<usize> {
+        self.verify(Visibility::Public, read)
+    }
+
+    fn verify(
+        &self,
+        visibility: Visibility,
+        mut read: impl FnMut(&Layer) -> Result<Vec<u8>>,
+    ) -> Result<usize> {
         let mut count = 0;
         for group in self.0.group(self.0.available())? {
             let data = read(group.layer)?;
             group.layer.verify(&data)?;
-            let selection = select(&data, &group.requests())?;
+            let selection = select_for(&data, &group.requests(), visibility)?;
             ensure!(
                 selection.infohash == group.layer.infohash(),
                 "Layer infohash mismatch"
@@ -71,6 +90,15 @@ impl Release {
             ensure!(
                 selection.file_count == group.files.len(),
                 "Unlisted torrent files"
+            );
+            ensure!(
+                group.files.iter().enumerate().all(|(id, file)| {
+                    selection
+                        .paths
+                        .get(&id)
+                        .is_some_and(|path| path == std::path::Path::new(&file.path))
+                }),
+                "Torrent file order differs from catalog"
             );
             count += selection.file_count;
         }
