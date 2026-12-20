@@ -29,6 +29,15 @@ use view::*;
 const DEFAULT_SIZE: egui::Vec2 = egui::vec2(680., 510.);
 
 fn main() -> eframe::Result {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!(
+            "eq-launcher {} (git {}, {})",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("EQ_LAUNCHER_COMMIT").unwrap_or("unknown"),
+            env!("LAUNCHER_TARGET")
+        );
+        return Ok(());
+    }
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(DEFAULT_SIZE)
