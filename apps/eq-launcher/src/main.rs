@@ -356,15 +356,8 @@ impl Catalog {
                             toggles.push((index, enabled));
                         }
                     }
-                    if kind.is_none() {
-                        ui.colored_label(
-                            MUTED,
-                            if self.single_graphics {
-                                "Choose one or none"
-                            } else {
-                                "Select any"
-                            },
-                        );
+                    if kind.is_none() && self.single_graphics {
+                        ui.colored_label(MUTED, "Choose one or none");
                     }
                 })
             });

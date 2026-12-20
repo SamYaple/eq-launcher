@@ -221,7 +221,7 @@ impl Sharing {
                     ui.label("If you can spare some upload bandwidth, please leave seeding on. You’ll help other players install and repair EverQuest. Thank you!");
                 }
                 ui.checkbox(&mut choice, RichText::new("Allow seeding while the launcher is open").strong().color(MINT));
-                ui.label("Seeding uses your upload bandwidth to share verified game files from this installation. Other peers can see your IP address and which torrents you share.");
+                ui.label("Seeding shares verified game files from this installation using your upload bandwidth.");
                 if initial {
                     ui.colored_label(MUTED, "To change this later, open More and choose Seeding.");
                 } else {

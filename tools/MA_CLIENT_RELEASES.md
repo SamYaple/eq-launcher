@@ -46,11 +46,13 @@ A verified installed client remains available offline.
    * `eq-client-vX.Y.Z-x86_64-pc-windows-msvc.exe`
    * `eq-client-vX.Y.Z-x86_64-unknown-linux-gnu` once independently qualified
 
-   The index also reserves `eq-client-vX.Y.Z-x86_64-apple-darwin` and
-   `eq-client-vX.Y.Z-aarch64-apple-darwin` for future raw macOS executables.
-   macOS packaging and installation remain untested and disabled. Use
-   a separate digest for each build. The hash of a packaged archive cannot
-   identify the executable inside it.
+   The current schema recognizes raw macOS target names but has no DMG
+   installer. Both MA Client and P99 Login Proxy plan to ship macOS disk
+   images. Keep their managed installs disabled until a package-aware
+   release format records the DMG size and SHA-256, the expected app
+   bundle and executable paths, and the installed executable size and
+   SHA-256. A universal executable has one digest for the entire file.
+   Never put a DMG hash in an executable field.
 
 2. Prepare `ma-client/ma-client-index.json` in the data repository. Use the
    [current JSON](https://github.com/eq-p99-tools/eq-launcher-data/blob/main/ma-client/ma-client-index.json)

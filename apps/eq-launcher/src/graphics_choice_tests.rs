@@ -102,7 +102,8 @@ fn native_accepts_multiple_packs_and_profile_switches_refresh_the_rule() -> Resu
     let ctx = egui::Context::default();
     let out = frame(&mut catalog, &ctx, vec![]);
     label(&out, "MA Client");
-    label(&out, "Select any");
+    assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::Text(t) if t.galley.text()=="Select any")));
     click(&mut catalog, &ctx, "EQ Classic HD (demo)");
     click(&mut catalog, &ctx, "Highres 4X HD (demo)");
     assert_eq!(

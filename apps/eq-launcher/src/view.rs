@@ -224,10 +224,6 @@ pub fn torrent_issues(ui: &mut Ui, preview: &crate::torrents::Preview) {
             plan.budgets(),
             plan.space_error(),
         );
-        ui.colored_label(
-            MUTED,
-            "Public peers and the tracker can see your IP address and the torrents you request.",
-        );
         if let Some(peer) = preview.peer {
             ui.label(format!("This test build also connects to LAN seed {peer}."));
         }
