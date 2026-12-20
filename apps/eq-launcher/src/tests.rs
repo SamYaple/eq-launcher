@@ -103,10 +103,7 @@ fn play_verifies_directly_only_with_a_loaded_inventory() -> Result<()> {
         let frame = |app: &mut Launcher, events| {
             let input = egui::RawInput {
                 events,
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(680., 510.),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, DEFAULT_SIZE)),
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| app.draw(ui));
@@ -198,8 +195,8 @@ fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
             .unwrap_or_else(|| panic!("Missing {label}"))
     };
     let mut app = Launcher::new()?;
-    let default = egui::vec2(680., 510.);
-    for size in [default, egui::vec2(585., 450.)] {
+    let larger = egui::vec2(800., 600.);
+    for size in [DEFAULT_SIZE, larger] {
         let out = frame(&mut app, size);
         let play = visible(&out, "Choose folder");
         for label in ["New install", "Manage files"] {
@@ -207,18 +204,17 @@ fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
         }
     }
     app.files = true;
-    let out = frame(&mut app, default);
+    let out = frame(&mut app, DEFAULT_SIZE);
     visible(&out, "Back to launcher");
     visible(&out, "Verify files");
     visible(&out, "Preview repair");
-    let small = frame(&mut app, egui::vec2(585., 450.));
-    for label in ["Highres 4X HD", "Verify files", "Preview repair"] {
-        visible(&small, label);
-    }
+    visible(&out, "Highres 4X HD");
     app.files = false;
     app.install = Some(install::Wizard::default());
-    let out = frame(&mut app, default);
-    visible(&out, "Review installation");
+    for size in [DEFAULT_SIZE, larger] {
+        let out = frame(&mut app, size);
+        visible(&out, "Review installation");
+    }
     Ok(())
 }
 

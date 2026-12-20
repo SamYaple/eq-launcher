@@ -26,11 +26,13 @@ use std::{
 };
 use view::*;
 
+const DEFAULT_SIZE: egui::Vec2 = egui::vec2(680., 510.);
+
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([680., 510.])
-            .with_min_inner_size([585., 450.]),
+            .with_inner_size(DEFAULT_SIZE)
+            .with_min_inner_size(DEFAULT_SIZE),
         ..Default::default()
     };
     eframe::run_native(
