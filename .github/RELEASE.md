@@ -50,13 +50,15 @@ the build and its source. Apple signing verifies the developer's identity.
 
 ## Mac signing and notarization
 
-Review the exact commit, shared workflow pin, signing scripts and source
-builds before approving the `macos-signing` deployment.
+Review the exact source revision, shared workflow pin and signing scripts
+before pushing the release tag. Signing starts automatically. A maintainer
+separately reviews the resulting draft before publication.
 
 Configure `macos-signing` in each participating repository. Limit deployments
-to version tags (`v*.*.*` for the launcher) and require a trusted reviewer. Keep the signing
-material in this environment only. Anyone able to change the signing job
-and authorize deployment can use the identity across all of its apps.
+to protected version tags (`v*.*.*` for the launcher). Restrict tag creation
+to the release owner and block updates and deletions. Keep signing material
+in this environment only. Anyone who can create a matching tag can run
+the signing workflow from that tag with access to the shared identity.
 
 | Environment secret | Value |
 | --- | --- |
