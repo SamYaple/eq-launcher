@@ -18,6 +18,7 @@ pub mod space;
 pub mod sso;
 pub mod titanium;
 pub mod transfers;
+pub mod trust;
 
 /// Child handles are for observing exit while the launcher is open. Closing
 /// the launcher must leave the game and proxy running independently.
