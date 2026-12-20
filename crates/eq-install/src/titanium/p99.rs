@@ -159,7 +159,7 @@ pub fn check(
     let cwd = std::env::current_dir()?;
     let cache = cached(&cwd)?;
     active(control)?;
-    let latest = download::latest(control);
+    let latest = download::latest_with_settings(settings, control);
     active(control)?;
     let (version, warning) = match latest {
         Ok(v) => {

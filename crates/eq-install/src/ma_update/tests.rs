@@ -5,6 +5,32 @@ use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicBool;
 
 #[test]
+fn index_and_signature_share_budget_and_keep_independent_bounds() -> Result<()> {
+    let stop = AtomicBool::new(false);
+    let control = Control {
+        cancel: &stop,
+        progress: &|_, _| {},
+    };
+    let doc = [0; 4096];
+    let signature = [1; 64];
+    let start = std::time::Instant::now();
+    let mut pace = Pace::new(Some(64_000))?;
+    assert_eq!(
+        read_metadata(&doc[..], doc.len(), &mut pace, &control)?,
+        doc
+    );
+    assert_eq!(
+        read_metadata(&signature[..], 64, &mut pace, &control)?,
+        signature
+    );
+    assert!(start.elapsed() >= std::time::Duration::from_millis(65));
+    assert!(read_metadata(&doc[..], 64, &mut pace, &control).is_err());
+    stop.store(true, Ordering::Relaxed);
+    assert!(read_metadata(&signature[..], 64, &mut pace, &control).is_err());
+    Ok(())
+}
+
+#[test]
 fn signed_check_review_install_update_offline_and_rollback() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let root = folder.path().join("ma-client");

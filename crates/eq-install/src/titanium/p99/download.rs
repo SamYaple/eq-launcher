@@ -18,19 +18,25 @@ const ZIP_LIMIT: usize = 64 * 1024 * 1024;
 const MANUAL: &str = "Open https://www.project1999.com/ in your browser, save the official P99 ZIP in the launcher's working directory with its original filename, then retry.";
 
 pub fn latest(control: &Control<'_>) -> Result<u32> {
-    let page = request(None, None, control)?;
+    active(control)?;
+    let settings = crate::transfers::load(&crate::transfer_settings_path()?)?;
+    latest_with_settings(settings, control)
+}
+
+pub(super) fn latest_with_settings(settings: Settings, control: &Control<'_>) -> Result<u32> {
+    let page = request(None, settings, control)?;
     newest(&page)
 }
 
 /// Fetch this exact version even if the homepage has changed since review.
 pub(super) fn fetch(version: u32, settings: Settings, control: &Control<'_>) -> Result<Vec<u8>> {
-    settings.validate()?;
     ensure!(version > 0, "Invalid P99 files version");
-    request(Some(version), settings.bytes_per_second(), control)
+    request(Some(version), settings, control)
 }
 
-fn request(version: Option<u32>, rate: Option<u64>, control: &Control<'_>) -> Result<Vec<u8>> {
+fn request(version: Option<u32>, settings: Settings, control: &Control<'_>) -> Result<Vec<u8>> {
     active(control)?;
+    settings.validate()?;
     let url = match version {
         None => HOME.to_owned(),
         Some(v) => format!("{HOME}files/P99FilesV{v}.zip"),
@@ -60,7 +66,13 @@ fn request(version: Option<u32>, rate: Option<u64>, control: &Control<'_>) -> Re
         .with_context(|| format!("Could not reach Project 1999. {MANUAL}"))?;
     active(control)?;
     let expected = validate(response.status(), response.headers(), version)?;
-    read_body(response, version, expected, Pace::new(rate)?, control)
+    read_body(
+        response,
+        version,
+        expected,
+        Pace::new(settings.bytes_per_second())?,
+        control,
+    )
 }
 
 fn limit(version: Option<u32>) -> usize {
@@ -253,6 +265,27 @@ fn href(mut attrs: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn version_page_consumes_its_download_budget() -> Result<()> {
+        let control = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        };
+        let mut page = vec![b' '; 80_000];
+        page.extend_from_slice(br#"<a href="files/P99FilesV62.zip">"#);
+        let start = std::time::Instant::now();
+        let bytes = read_body(
+            page.as_slice(),
+            None,
+            None,
+            Pace::new(Some(1_000_000))?,
+            &control,
+        )?;
+        assert_eq!(newest(&bytes)?, 62);
+        assert!(start.elapsed() >= Duration::from_millis(80));
+        Ok(())
+    }
 
     #[test]
     fn newest_official_link_wins_in_any_order() {

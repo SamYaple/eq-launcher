@@ -232,18 +232,36 @@ fn authenticate(
     Ok(plan)
 }
 
-fn metadata(name: &str, max: u64, control: &Control<'_>) -> Result<Vec<u8>> {
+fn metadata(name: &str, max: usize, pace: &mut Pace, control: &Control<'_>) -> Result<Vec<u8>> {
     active(control)?;
-    let mut bytes = Vec::new();
-    github::request(
+    let response = github::request(
         &format!("{REPO}/latest/download/ma-client-index.{name}"),
-        max,
+        max as u64,
         false,
-    )?
-    .take(max + 1)
-    .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= max, "Oversized MA Client metadata");
-    Ok(bytes)
+    )?;
+    read_metadata(response, max, pace, control)
+}
+
+fn read_metadata(
+    mut input: impl Read,
+    max: usize,
+    pace: &mut Pace,
+    control: &Control<'_>,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        let limit = buffer.len().min(max - bytes.len() + 1);
+        let limit = pace.limit(control, limit, std::thread::sleep)?;
+        let n = input.read(&mut buffer[..limit])?;
+        active(control)?;
+        if n == 0 {
+            return Ok(bytes);
+        }
+        pace.charge(n, control)?;
+        ensure!(n <= max - bytes.len(), "Oversized MA Client metadata");
+        bytes.extend_from_slice(&buffer[..n]);
+    }
 }
 
 pub fn check(control: &Control<'_>) -> Result<Plan> {
@@ -257,8 +275,10 @@ pub fn check(control: &Control<'_>) -> Result<Plan> {
             .context("No verified MA Client release yet. Choose an existing executable.")?;
         return bootstrap(&root, control, pin);
     }
-    let doc = metadata("json", trust::MAX_INDEX_BYTES as u64, control)?;
-    let sig = metadata("sig", 64, control)?;
+    let rate = transfers::load(&crate::transfer_settings_path()?)?.bytes_per_second();
+    let mut pace = Pace::new(rate)?;
+    let doc = metadata("json", trust::MAX_INDEX_BYTES, &mut pace, control)?;
+    let sig = metadata("sig", 64, &mut pace, control)?;
     authenticate(&root, control, KEYS, now()?, &doc, &sig)
 }
 

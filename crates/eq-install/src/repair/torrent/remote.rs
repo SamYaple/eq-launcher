@@ -53,6 +53,13 @@ impl fmt::Debug for Source {
 }
 
 impl Source {
+    fn network_rate(&self, settings: Settings) -> Option<u64> {
+        match self {
+            Self::Https(_) => settings.bytes_per_second(),
+            Self::Bundled(_) | Self::Local(_) => None,
+        }
+    }
+
     /// Return the exact pinned bytes. Parse these bytes with [super::catalog::parse]
     /// or pass them to the transfer engine's release authenticator.
     pub fn catalog(&self, pin: &str, settings: Settings, control: &Control<'_>) -> Result<Vec<u8>> {
@@ -162,7 +169,7 @@ impl Reader {
         };
         Ok(Self {
             base,
-            pace: Pace::new(settings.bytes_per_second())?,
+            pace: Pace::new(source.network_rate(settings))?,
         })
     }
 
@@ -329,6 +336,19 @@ mod tests {
             },
         )?;
         Ok((dir, source, pin))
+    }
+
+    #[test]
+    fn local_metadata_does_not_spend_download_credit() {
+        let settings = Settings {
+            max_download_mb_per_sec: 60,
+            ..Settings::default()
+        };
+        assert_eq!(Source::Bundled(&[]).network_rate(settings), None);
+        assert_eq!(Source::Local("release".into()).network_rate(settings), None);
+        let remote = Source::Https("https://example.invalid/release/".into());
+        assert_eq!(remote.network_rate(settings), Some(60_000_000));
+        assert_eq!(remote.network_rate(Settings::default()), None);
     }
 
     #[test]
