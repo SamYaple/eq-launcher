@@ -1,4 +1,5 @@
 use super::*;
+mod lifecycle;
 use sha1::{Digest, Sha1};
 use std::{
     io::{Read, Write},
@@ -149,7 +150,7 @@ fn accept(listener: &TcpListener) -> Result<TcpStream> {
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
-                    && start.elapsed() < Duration::from_secs(5) =>
+                    && start.elapsed() < Duration::from_secs(12) =>
             {
                 thread::sleep(Duration::from_millis(15))
             }
@@ -188,17 +189,47 @@ fn exchange(socket: &mut TcpStream, hash: [u8; 20], pex: Option<u16>) -> Result<
 
 fn message(socket: &mut TcpStream) -> Result<Vec<u8>> {
     let mut len = [0; 4];
-    socket.read_exact(&mut len)?;
+    socket.read_exact(&mut len[..1])?;
+    // Only a clean disconnect at a frame boundary counts as a drained
+    // connection. A short read halfway through a frame is inconclusive.
+    socket
+        .read_exact(&mut len[1..])
+        .map_err(|e| anyhow::anyhow!("Short frame header: {e}"))?;
     let n = u32::from_be_bytes(len) as usize;
     ensure!(n <= PIECE + 32, "oversized frame");
     let mut msg = vec![0; n];
-    socket.read_exact(&mut msg)?;
+    socket
+        .read_exact(&mut msg)
+        .map_err(|e| anyhow::anyhow!("Short frame body: {e}"))?;
     ensure!(
         !matches!(msg.first(), Some(4 | 5 | 7)),
         "client advertised or sent a piece"
     );
     ensure!(!msg.starts_with(&[20, 1]), "client sent peer exchange data");
     Ok(msg)
+}
+
+// Check every frame up to EOF. A timeout, oversized frame, piece payload,
+// bitfield or HAVE is a failure, even while shutting down.
+fn drained(socket: &mut TcpStream) -> Result<()> {
+    loop {
+        match message(socket) {
+            Ok(_) => continue,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    )
+                }) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn send_piece(socket: &mut TcpStream, request: &[u8], data: &[u8]) -> Result<usize> {
@@ -328,25 +359,7 @@ fn reject_upload(visibility: Visibility) -> Result<()> {
             // Ask for the verified piece while the other is still outstanding.
             socket.write_all(&[0, 0, 0, 1, 2, 0, 0, 0, 13])?;
             socket.write_all(&request)?;
-            loop {
-                match message(&mut socket) {
-                    Ok(_) => continue,
-                    Err(e)
-                        if e.downcast_ref::<std::io::Error>().is_some_and(|io| {
-                            matches!(
-                                io.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
-                                    | std::io::ErrorKind::ConnectionAborted
-                            )
-                        }) =>
-                    {
-                        break;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(())
+            drained(&mut socket)
         });
         let outcome = receive(
             &torrent,
@@ -446,6 +459,42 @@ fn reject_invalid_input_before_writing_or_connecting() -> Result<()> {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    Ok(())
+}
+
+// Called from the seed test with its single peer slot occupied. Exercise
+// download itself so removing either worker's guard regresses this check.
+pub(super) fn outbound_waits_for_seeder() -> Result<()> {
+    let (torrent, _) = fixture();
+    let temp = tempfile::tempdir()?;
+    let stage = temp.path().canonicalize()?;
+    let (listener, peer) = local_seed()?;
+    listener.set_nonblocking(true)?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let result = download(
+            &torrent,
+            &[(TARGET, PIECE as u64)],
+            &[peer],
+            &stage,
+            Limits {
+                max_connections: 1,
+                ..LIMITS
+            },
+            &stop,
+            &|_, _| {},
+        );
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+    });
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read_dir(stage)?.count(), 0);
     Ok(())
 }
 

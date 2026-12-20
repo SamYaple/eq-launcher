@@ -4,8 +4,8 @@ This Rust crate offers a public download path after explicit approval and
 a separate private mode restricted to loopback. Tests use disposable directories and
 a small independent TCP peer. They exercise selection across shared pieces,
 an unsolicited piece request, a peer-exchange referral, cancellation, a live
-one-connection cap, configuration limits and invalid input. No game data or
-credentials are necessary.
+one-connection cap, pause and resume, stalled peers, cancellation while
+serving and invalid input. No game data or credentials are necessary.
 
 The end-to-end test also invokes the offline release builder. Install Python
 3 and set `PYTHON` to its executable if it is missing from PATH. From the
@@ -115,11 +115,11 @@ on the host firewall and router.
   at 64 MiB and recycled after verification. This bound excludes engine and
   network buffers. Up to 16 active stage file handles are reused per torrent.
   Transfer size includes whole overlapping pieces and retries.
-- Limits apply to a single active torrent. Choose 1–1000 concurrent peers and
-  0–4294 decimal MB/s. Zero rate means unlimited. The token bucket paces piece
-  requests in bytes per second and allows bursts. Larger values cannot fit
-  librqbit's u32 and are rejected. An idle download with no verified progress
-  times out after 45 seconds.
+- Choose 1–1000 concurrent peers and 0–4294 decimal MB/s. Zero rate means
+  unlimited. Larger values cannot fit librqbit's u32 and are rejected.
+  An idle download with no verified progress times out after 45 seconds.
+  Download and seed sessions take the same process-wide lock. Pending TCP
+  handshakes can briefly occupy sockets before a peer slot is checked.
 - [librqbit 9.1.0](https://docs.rs/crate/librqbit/9.1.0) is Apache-2.0.
   Keep its `disable-upload` feature and runtime flag enabled together for
   every download. Only the seeding session clears the runtime flag.
@@ -128,6 +128,36 @@ on the host firewall and router.
   and metadata serving. BitTorrent handshake and control frames are still
   exchanged. The dependency binds an idle UDP tracker-response socket on an
   ephemeral port even when no trackers are configured.
+
+## Engine decision and limits of the tests
+
+| Candidate | Integration and license | Decision |
+| --- | --- | --- |
+| [librqbit](https://github.com/ikatson/rqbit) | Rust, Apache-2.0 | Use the pinned version. Its separate upload switch, custom storage and in-memory session API let us exercise the wire protocol in the same process as repair. |
+| [libtorrent-rasterbar](https://www.libtorrent.org/) | C++, BSD family, callable through a Rust bridge or a separate process | Useful for an independent seed box. Shipping it in the launcher would add a native binding or IPC boundary. Its download-only behavior and storage isolation would need the same tests. |
+
+The comparison covers integration design. Only librqbit runs in this test
+suite. Review the actual dependency licenses and notices before distribution.
+
+- The independent TCP peer fails a download test on HAVE, BITFIELD or PIECE
+  frames. It requests already verified data during transfer and again after
+  an in-memory pause and resume. A fresh test process after interruption
+  starts with an empty stage. The peer reads through disconnect and checks for
+  idle reconnects. This exercises engine restart. The launcher still
+  discards interrupted jobs and has no durable resume checkpoint.
+- With sharing explicitly enabled, a loopback peer reads verified data.
+  A second peer cannot obtain a slot at a limit of one. Cancellation closes
+  the existing connection and listener. Shut down the seed worker and wait
+  for completion when opting out. Already transmitted or buffered data
+  cannot be recalled. Download limits do not cap uploads.
+- librqbit's request bucket can burst and rounds the per-byte interval down
+  to whole nanoseconds. At 60 MB/s, 16 ns per byte would permit 62.5 MB/s.
+  Staging charges the shared process budget for every byte written, including
+  discarded piece edges and rewrites. Its test interleaves these writes with
+  a second budget user representing HTTP. This bounds application payload
+  across participating providers. Allow 25 ms of idle credit plus transport
+  buffers, control traffic, dropped packets and protocol overhead on the wire.
+  Other processes have separate budgets.
 
 The launcher and engine share the workspace lockfile.
 Keep `librqbit-core` pinned with `librqbit` for the

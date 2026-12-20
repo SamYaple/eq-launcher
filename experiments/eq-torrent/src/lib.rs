@@ -25,10 +25,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroU32,
     path::{Component, Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -98,6 +95,7 @@ struct Selection {
     paths: HashMap<usize, PathBuf>,
     sizes: HashMap<usize, u64>,
     total: usize,
+    stall_timeout: Duration,
 }
 
 const TRACKER: &[u8] = b"https://tracker.p99loginproxy.net/announce";
@@ -250,6 +248,7 @@ fn select_for(bytes: &[u8], files: &[(&str, u64)], visibility: Visibility) -> Re
         paths,
         sizes,
         total: total.try_into()?,
+        stall_timeout: Duration::from_secs(45),
     })
 }
 
@@ -301,6 +300,7 @@ pub fn download(
     options(limits)?;
     check_stage(stage)?;
     let selection = select(metainfo, files)?;
+    let _session = layers::peer_session(&eq_install::Control { cancel, progress })?;
     receive(metainfo, selection, peers, stage, limits, cancel, progress)
 }
 
@@ -359,7 +359,7 @@ fn receive(
     if total == 0 {
         return Ok(());
     }
-    let paths = Arc::new(selection.paths);
+    let storage = storage::Selected::new(selection.paths, opts.ratelimits.download_bps)?;
     let mut ids = selection
         .sizes
         .iter()
@@ -370,7 +370,7 @@ fn receive(
         only_files: Some(ids),
         initial_peers: Some(peers.to_vec()),
         disable_trackers: true,
-        storage_factory: Some(storage::Selected(paths.clone()).boxed()),
+        storage_factory: Some(storage.clone().boxed()),
         ..Default::default()
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -430,19 +430,20 @@ fn receive(
                     return Ok(());
                 }
                 ensure!(
-                    changed.elapsed() < Duration::from_secs(45),
+                    changed.elapsed() < selection.stall_timeout,
                     "No verified progress from approved peers"
                 );
                 tokio::time::sleep(Duration::from_millis(75)).await;
             }
         }
         .await;
+        storage.stop();
         session.stop().await;
         result
     })?;
     drop(runtime);
     active(cancel)?;
-    for (id, path) in paths.iter() {
+    for (id, path) in storage.paths.iter() {
         let meta = fs::symlink_metadata(path)?;
         ensure!(
             meta.is_file() && meta.len() == selection.sizes[id],

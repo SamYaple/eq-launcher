@@ -1,6 +1,7 @@
 //! Keep the edges of shared pieces in bounded memory until verified.
 //! The default file backend creates even unselected torrent paths.
 use anyhow::{Context, Result, ensure};
+use eq_install::transfers::DownloadBudget;
 use librqbit::{
     ManagedTorrentShared, TorrentMetadata,
     storage::{BoxStorageFactory, StorageFactory, StorageFactoryExt, TorrentStorage},
@@ -10,15 +11,37 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
+    num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const MAX_SPILL: usize = 64 << 20;
 const MAX_OPEN_FILES: usize = 16;
 
 #[derive(Clone)]
-pub(super) struct Selected(pub Arc<HashMap<usize, PathBuf>>);
+pub(super) struct Selected {
+    pub paths: Arc<HashMap<usize, PathBuf>>,
+    budget: Arc<DownloadBudget>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Selected {
+    pub fn new(paths: HashMap<usize, PathBuf>, rate: Option<NonZeroU32>) -> Result<Self> {
+        Ok(Self {
+            paths: Arc::new(paths),
+            budget: Arc::new(DownloadBudget::new(rate.map(|v| u64::from(v.get())))?),
+            stopped: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
 
 impl StorageFactory for Selected {
     type Storage = Storage;
@@ -30,10 +53,11 @@ impl StorageFactory for Selected {
             .map(|(id, info)| FileSlot {
                 start: info.offset_in_torrent,
                 len: info.len,
-                selected: self.0.get(&id).cloned(),
+                selected: self.paths.get(&id).cloned(),
             })
             .collect();
         Ok(Storage(Mutex::new(Some(Data {
+            source: self.clone(),
             files,
             piece_size: meta.info.info().piece_length as usize,
             spill: HashMap::new(),
@@ -52,6 +76,7 @@ struct FileSlot {
 }
 
 struct Data {
+    source: Selected,
     files: Vec<FileSlot>,
     piece_size: usize,
     spill: HashMap<u64, Box<[u8]>>,
@@ -149,6 +174,12 @@ impl TorrentStorage for Storage {
         if buf.is_empty() {
             return Ok(());
         }
+        // The engine's request bucket rounds the per-byte time down to
+        // whole nanoseconds. Charge every staged byte, including spill and
+        // retries, on its blocking disk worker before making it available.
+        data.source
+            .budget
+            .charge(buf.len(), || data.source.stopped.load(Ordering::Acquire))?;
         if f.selected.is_some() {
             data.selected_file(id, offset)?.write_all(buf)?;
         } else {
@@ -209,6 +240,7 @@ mod tests {
             selected: None,
         });
         Ok(Storage(Mutex::new(Some(Data {
+            source: Selected::new(HashMap::new(), None)?,
             files,
             piece_size: 16 * 1024,
             spill: HashMap::new(),
@@ -251,6 +283,39 @@ mod tests {
         assert_eq!(&bytes, b"heXXtail");
         drop(moved);
         temp.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_budget_charges_selected_spill_and_retries_at_sixty_mb() -> Result<()> {
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir()?;
+        let storage = fixture(temp.path())?;
+        let spill = MAX_OPEN_FILES + 1;
+        let block = [7; 16 * 1024];
+        let start = Instant::now();
+        let source = Selected::new(HashMap::new(), NonZeroU32::new(60_000_000))?;
+        {
+            let mut guard = storage.lock()?;
+            let data = guard.as_mut().unwrap();
+            data.source = source.clone();
+            data.files[0].len = block.len() as u64;
+            data.files[spill].start = block.len() as u64;
+            data.files[spill].len = block.len() as u64;
+        }
+        // A new provider uses the same process-wide budget. Simulate
+        // concurrent work here without involving a real HTTP source.
+        let http = DownloadBudget::new(Some(60_000_000))?;
+        for _ in 0..256 {
+            storage.pwrite_all(0, 0, &block)?;
+            storage.pwrite_all(spill, 0, &block)?;
+            http.charge(block.len(), || false)?;
+        }
+        // 12,582,912 bytes at 60,000,000 B/s, not 16 ns per byte.
+        assert!(start.elapsed() >= Duration::from_nanos(209_715_200));
+        source.stop();
+        assert!(storage.pwrite_all(0, 0, &[8]).is_err());
+        assert_eq!(std::fs::read(temp.path().join("0.dat"))?, block);
         Ok(())
     }
 

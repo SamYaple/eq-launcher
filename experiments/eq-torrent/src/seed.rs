@@ -99,6 +99,7 @@ impl Release {
             ready(0, 0);
             return Ok(());
         }
+        let _session = crate::layers::peer_session(control)?;
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -381,14 +382,37 @@ mod tests {
         ))
     }
 
-    fn fetch(port: u16, hash: [u8; 20]) -> Result<()> {
+    fn connect(port: u16, hash: [u8; 20], id: u8) -> Result<TcpStream> {
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         let mut hs = [0; 68];
         hs[..20].copy_from_slice(b"\x13BitTorrent protocol");
         hs[28..48].copy_from_slice(&hash);
-        hs[48..].fill(42);
+        hs[48..].fill(id);
         socket.write_all(&hs)?;
+        Ok(socket)
+    }
+
+    fn closed(socket: &mut TcpStream) -> Result<()> {
+        use std::io::ErrorKind;
+        match socket.read(&mut [0; 1]) {
+            Ok(0) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+            Ok(_) => anyhow::bail!("Unexpected data on rejected or stopped connection"),
+        }
+    }
+
+    fn fetch(port: u16, hash: [u8; 20]) -> Result<TcpStream> {
+        let mut socket = connect(port, hash, 42)?;
+        let mut hs = [0; 68];
         socket.read_exact(&mut hs)?;
         assert_eq!(&hs[28..48], &hash);
         // We have no pieces. Express interest, wait for the verified bitfield
@@ -415,7 +439,21 @@ mod tests {
                 7 => {
                     assert_eq!(&frame[1..9], &[0; 8]);
                     assert_eq!(&frame[9..], BYTES);
-                    return Ok(());
+                    // Keep our existing requester connected. A second
+                    // TCP handshake may be accepted for inspection, but with
+                    // one peer slot it must never get a protocol response.
+                    closed(&mut connect(port, hash, 43)?)?;
+                    // A download sharing this launcher's peer cap cannot
+                    // open another session until the seeder exits.
+                    crate::tests::outbound_waits_for_seeder()?;
+                    socket.set_nonblocking(true)?;
+                    let pending = socket.peek(&mut [0; 1]);
+                    socket.set_nonblocking(false)?;
+                    ensure!(
+                        pending.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
+                        "Active requester disconnected before opt-out"
+                    );
+                    return Ok(socket);
                 }
                 _ => {}
             }
@@ -424,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn loopback_peer_reads_verified_piece_then_seed_stops() -> Result<()> {
+    fn one_inbound_slot_and_opt_out_disconnects_active_requester() -> Result<()> {
         let (release, metadata, hash) = fixture(BYTES)?;
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("a.dat"), BYTES)?;
@@ -439,7 +477,10 @@ mod tests {
                 };
                 release.run_seed(
                     dir.path(),
-                    Settings::default(),
+                    Settings {
+                        max_torrent_connections: 1,
+                        ..Settings::default()
+                    },
                     &control,
                     |_| Ok(metadata.clone()),
                     false,
@@ -448,12 +489,13 @@ mod tests {
             });
             let endpoint = rx.recv_timeout(Duration::from_secs(10));
             let result = match endpoint {
-                Ok((1, port)) => fetch(port, hash).map(|_| port),
+                Ok((1, port)) => fetch(port, hash).map(|socket| (port, socket)),
                 _ => Err(anyhow::anyhow!("No ready layer")),
             };
             cancel.store(true, Ordering::Relaxed);
             worker.join().unwrap()?;
-            let port = result?;
+            let (port, mut requester) = result?;
+            closed(&mut requester)?;
             assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
             Ok(())
         })?;
