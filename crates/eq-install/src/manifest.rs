@@ -93,6 +93,29 @@ pub fn choices(json: &[u8], profile: &str) -> Result<Vec<Choice>> {
         .collect())
 }
 
+/// Validate the data-channel defaults and the entire public seed scope,
+/// including optional components not selected for this scan. A manifest may
+/// contain additional local-only entries. A swarm cannot include any such extras.
+pub(crate) fn release_revision(json: &[u8], catalog: &[Entry]) -> Result<String> {
+    let doc = Manifest::parse(json)?;
+    ensure!(doc.profiles.len() <= 32, "Too many release profiles");
+    for profile in &doc.profiles {
+        resolve(json, &profile.id, &[])?;
+    }
+    let known: BTreeMap<_, _> = doc
+        .files
+        .iter()
+        .map(|file| ((&file.path, &file.component), file))
+        .collect();
+    for file in catalog {
+        ensure!(
+            known.get(&(&file.path, &file.component)) == Some(&file),
+            "Published layer contains a file absent or different in the manifest"
+        );
+    }
+    Ok(doc.revision)
+}
+
 /// Return profile IDs in declaration order after validating the manifest.
 pub fn profiles(json: &[u8]) -> Result<Vec<String>> {
     Ok(Manifest::parse(json)?

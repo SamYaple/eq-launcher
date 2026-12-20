@@ -60,6 +60,31 @@ impl Source {
         }
     }
 
+    /// Fetch a signed data release with one shared rate limiter. Only the
+    /// verifier receives the unauthenticated bytes, never the transfer engine.
+    pub(crate) fn signed_data(
+        &self,
+        settings: Settings,
+        control: &Control<'_>,
+    ) -> Result<[Vec<u8>; 4]> {
+        let mut reader = Reader::open(self, settings, control)?;
+        let mut files: [Vec<u8>; 4] = Default::default();
+        report(control, 0, 4)?;
+        for (i, (name, cap)) in [
+            ("index.json", crate::trust::MAX_INDEX_BYTES),
+            ("index.sig", 64),
+            ("manifest.json", MAX_DOCUMENT),
+            ("catalog.json", MAX_DOCUMENT),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            files[i] = reader.read(name, cap, control)?;
+            report(control, i + 1, 4)?;
+        }
+        Ok(files)
+    }
+
     /// Return the exact pinned bytes. Parse these bytes with [super::catalog::parse]
     /// or pass them to the transfer engine's release authenticator.
     pub fn catalog(&self, pin: &str, settings: Settings, control: &Control<'_>) -> Result<Vec<u8>> {
@@ -180,7 +205,7 @@ impl Reader {
         Ok(bytes)
     }
 
-    // The only names are catalog.json and validated single-component names
+    // The only names are fixed metadata files and validated single-component names
     // from catalog::Layer. No layer path is interpreted as an arbitrary URL.
     fn read(&mut self, name: &str, cap: usize, control: &Control<'_>) -> Result<Vec<u8>> {
         check_cancel(control)?;

@@ -1,0 +1,372 @@
+//! Signed data releases for production scans. Keep a Release alongside its
+//! reviewed selection and recheck it before apply or seeding. Never reload
+//! individual files from disk or use this channel to publish executables.
+//!
+//! Provision the HTTPS directory and the data-only key allowlist in a trusted
+//! launcher build. Publish index.json, raw index.sig, manifest.json and
+//! catalog.json together. During rotation ship both keys first, sign a higher
+//! version with the replacement, then drop the old key. For revocation remove
+//! the key immediately and raise MIN_VERSION above withdrawn releases. Neither
+//! the network nor the cache may change these pins. The stable data cache is
+//! independent of the MA Client channel, bundled demos and development sources.
+use super::{
+    Checkpoint, Index, MAX_ARTIFACT_BYTES, MAX_INDEX_BYTES, Pins, Policy, Purpose, TrustedKey,
+};
+use crate::{
+    Control, manifest,
+    preferences::{self, Preference},
+    repair::torrent::{catalog, remote::Source},
+    space,
+    transfers::{self, Settings},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fmt,
+    fs::{self, File},
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[cfg(test)]
+mod tests;
+
+const KEYS: &[TrustedKey<'static>] = &[];
+const DIRECTORY: Option<&str> = None;
+const MIN_VERSION: u64 = 1;
+const CHANNEL: &str = "stable";
+const LIFETIME: u64 = 31 * 86400;
+
+pub fn configured() -> bool {
+    !KEYS.is_empty() && DIRECTORY.is_some()
+}
+
+fn clock() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+fn active(control: &Control<'_>) -> Result<()> {
+    ensure!(!control.cancel.load(Ordering::Relaxed), "cancelled");
+    Ok(())
+}
+
+struct Repository<'a> {
+    directory: PathBuf,
+    source: Source,
+    keys: &'a [TrustedKey<'a>],
+    minimum: u64,
+    now: fn() -> Result<u64>,
+}
+
+fn production() -> Result<Repository<'static>> {
+    ensure!(
+        configured(),
+        "This launcher has no signed file list configured. Install a build with the stable data channel enabled."
+    );
+    Ok(Repository {
+        directory: crate::config_dir()?.join("data-releases"),
+        source: Source::Https(DIRECTORY.context("Missing release location")?.into()),
+        keys: KEYS,
+        minimum: MIN_VERSION,
+        now: clock,
+    })
+}
+
+/// Refresh before a scan. On failure only a still-valid, authenticated
+/// cache can be returned. Display warning() and revision() in that case.
+pub fn refresh(control: &Control<'_>) -> Result<Release> {
+    production()?.refresh(control, || {
+        transfers::load(&crate::transfer_settings_path()?)
+    })
+}
+
+/// Explicit offline scan. Never opens a connection or creates a file.
+pub fn cached(control: &Control<'_>) -> Result<Release> {
+    production()?.offline(control)
+}
+
+/// Immutable bytes and high-water mark are one atomic cache record. Strings
+/// preserve signed JSON byte-for-byte, including whitespace and line endings.
+/// As with the client checkpoint the per-user storage itself must be trusted
+/// against deletion or wholesale rollback by a local administrator.
+#[derive(Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    checkpoint: Checkpoint,
+    index: String,
+    signature: Vec<u8>,
+    manifest: String,
+    catalog: String,
+}
+
+impl Preference for Record {
+    // JSON escaping of quotes, backslashes and whitespace can double the size.
+    const MAX_BYTES: u64 = (4 * MAX_ARTIFACT_BYTES + 4 * MAX_INDEX_BYTES) as u64;
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=MAX_INDEX_BYTES).contains(&self.index.len())
+                && self.signature.len() == 64
+                && (1..=MAX_ARTIFACT_BYTES).contains(&self.manifest.len())
+                && (1..=MAX_ARTIFACT_BYTES).contains(&self.catalog.len()),
+            "Invalid data cache lengths"
+        );
+        // Even an expired or retired release retains its rollback floor.
+        let doc: Index<Pins> = serde_json::from_str(&self.index)?;
+        ensure!(
+            self.checkpoint.purpose == Purpose::Data
+                && self.checkpoint.channel == CHANNEL
+                && doc.channel == CHANNEL
+                && self.checkpoint.version > 0
+                && doc.version == self.checkpoint.version
+                && self.checkpoint.index_sha256 == super::sha256(self.index.as_bytes()),
+            "Invalid data cache checkpoint"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct Release {
+    record: Arc<Record>,
+    revision: String,
+    catalog_pin: String,
+    source: Source,
+    warning: Option<String>,
+}
+
+impl fmt::Debug for Release {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Release")
+            .field("version", &self.version())
+            .field("revision", &self.revision)
+            .field("cached", &self.is_cached())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Release {
+    pub fn manifest(&self) -> &[u8] {
+        self.record.manifest.as_bytes()
+    }
+    pub fn catalog(&self) -> &[u8] {
+        self.record.catalog.as_bytes()
+    }
+    pub fn catalog_sha256(&self) -> &str {
+        &self.catalog_pin
+    }
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+    pub fn version(&self) -> u64 {
+        self.record.checkpoint.version
+    }
+    pub fn is_cached(&self) -> bool {
+        self.warning.is_some()
+    }
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+
+    /// Blocking and offline. A newer review must never silently replace the
+    /// approved manifest or authorize a different torrent during apply.
+    pub fn recheck(&self, control: &Control<'_>) -> Result<()> {
+        production()?.recheck(self, control)
+    }
+}
+
+impl Repository<'_> {
+    fn path(&self) -> PathBuf {
+        self.directory.join("stable.json")
+    }
+
+    fn policy<'a>(&'a self, previous: Option<&'a Checkpoint>) -> Result<Policy<'a>> {
+        Ok(Policy {
+            keys: self.keys,
+            channel: CHANNEL,
+            now: (self.now)()?,
+            max_lifetime: LIFETIME,
+            previous,
+        })
+    }
+
+    fn inspect(
+        &self,
+        record: Record,
+        warning: Option<String>,
+        control: &Control<'_>,
+    ) -> Result<Release> {
+        active(control)?;
+        record.validate()?;
+        let verified = super::verify(
+            &self.policy(Some(&record.checkpoint))?,
+            record.index.as_bytes(),
+            &record.signature,
+            record.manifest.as_bytes(),
+            record.catalog.as_bytes(),
+        )?;
+        ensure!(verified.version() >= self.minimum, "Withdrawn data release");
+        active(control)?;
+        let layers = catalog::parse(verified.catalog())?;
+        let revision = manifest::release_revision(verified.manifest(), layers.available())?;
+        let catalog_pin = verified.catalog_sha256().to_owned();
+        active(control)?;
+        Ok(Release {
+            revision,
+            catalog_pin,
+            record: Arc::new(record),
+            source: self.source.clone(),
+            warning,
+        })
+    }
+
+    fn offline(&self, control: &Control<'_>) -> Result<Release> {
+        active(control)?;
+        let record = preferences::load::<Record>(&self.path())?.context(
+            "No verified file list is cached. Connect and refresh before the first scan.",
+        )?;
+        self.inspect(
+            record,
+            Some("Offline. Using the verified cached file list.".into()),
+            control,
+        )
+        .context("The cached file list cannot be used. Check the clock and refresh online.")
+    }
+
+    fn recheck(&self, release: &Release, control: &Control<'_>) -> Result<()> {
+        active(control)?;
+        let current = preferences::load::<Record>(&self.path())?;
+        ensure!(
+            current.as_ref() == Some(release.record.as_ref()),
+            "File list changed. Scan and review again."
+        );
+        super::verify(
+            &self.policy(Some(&release.record.checkpoint))?,
+            release.record.index.as_bytes(),
+            &release.record.signature,
+            release.manifest(),
+            release.catalog(),
+        )?;
+        ensure!(release.version() >= self.minimum, "Withdrawn data release");
+        active(control)
+    }
+
+    fn refresh(
+        &self,
+        control: &Control<'_>,
+        settings: impl FnOnce() -> Result<Settings>,
+    ) -> Result<Release> {
+        active(control)?;
+        match settings().and_then(|settings| self.update(settings, control)) {
+            Ok(release) => Ok(release),
+            Err(error) => {
+                active(control)?;
+                let mut cached = self.offline(control).with_context(|| format!(
+                    "No usable verified file list. Check your connection and clock, then retry. Refresh failed ({error})."
+                ))?;
+                cached.warning = Some(format!(
+                    "Refresh failed ({error}). Using the verified cached file list."
+                ));
+                Ok(cached)
+            }
+        }
+    }
+
+    fn update(&self, settings: Settings, control: &Control<'_>) -> Result<Release> {
+        active(control)?;
+        let path = self.path();
+        let previous = preferences::load::<Record>(&path)?.map(|p| p.checkpoint);
+        // Reserve for worst-case escaping before the first metadata request.
+        reserve(&self.directory, Record::MAX_BYTES)?;
+        let [index, signature, manifest, catalog] = self.source.signed_data(settings, control)?;
+        let (_, checkpoint) = super::authenticate::<Pins>(
+            &self.policy(previous.as_ref())?,
+            &index,
+            &signature,
+            Purpose::Data,
+        )?;
+        let candidate = Record {
+            checkpoint,
+            index: String::from_utf8(index)?,
+            signature,
+            manifest: String::from_utf8(manifest)?,
+            catalog: String::from_utf8(catalog)?,
+        };
+        let release = self.inspect(candidate, None, control)?;
+        let _guard = writer_lock(&self.directory)?;
+        let current = preferences::load::<Record>(&path)?;
+        ensure!(
+            current.as_ref().map(|p| &p.checkpoint) == previous.as_ref(),
+            "Another file list refresh completed. Retry the scan."
+        );
+        active(control)?;
+        if current.as_ref() != Some(release.record.as_ref()) {
+            reserve(&self.directory, Record::MAX_BYTES)?;
+            preferences::save(&path, release.record.as_ref())?;
+        }
+        Ok(release)
+    }
+}
+
+fn reserve(root: &Path, bytes: u64) -> Result<()> {
+    let mut existing = root;
+    while !existing.try_exists()? {
+        existing = existing
+            .parent()
+            .context("Cannot locate file list storage")?;
+    }
+    let file = |bytes| space::Allocation {
+        directory: existing.into(),
+        bytes,
+        present: 0,
+    };
+    space::check(&space::Plan {
+        additions: vec![file(bytes), file(0), file(0), file(0)],
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+fn writer_lock(root: &Path) -> Result<File> {
+    let mut dirs = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.recursive(true).create(root)?;
+    space::existing_directory(root)?;
+    let path = root.join("stable.lock");
+    match File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(lock) => {
+            lock.try_lock()?;
+            Ok(lock)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(&path)?;
+            ensure!(
+                meta.is_file() && !meta.is_symlink(),
+                "Invalid data cache lock"
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(meta.file_attributes() & 0x400 == 0, "Redirected cache lock");
+            }
+            let lock = File::options().read(true).write(true).open(&path)?;
+            lock.try_lock()
+                .context("Another file list refresh is running")?;
+            Ok(lock)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
