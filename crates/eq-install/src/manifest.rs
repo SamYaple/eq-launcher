@@ -382,8 +382,11 @@ fn validate_texture(file: &Entry, component: &Component, profile: &Profile) -> R
         "Graphics packs cannot replace maps, UI skins or other packs"
     );
     ensure!(
-        matches!(lower.rsplit_once('.'), Some((_, "bmp" | "dds" | "png"))),
-        "Expected a texture, got {relative}"
+        matches!(
+            lower.rsplit_once('.'),
+            Some((_, "bmp" | "dds" | "png" | "s3d"))
+        ),
+        "Expected a texture or S3D archive, got {relative}"
     );
     Ok(())
 }
@@ -703,8 +706,15 @@ mod tests {
             .unwrap();
         c["graphics"] = json!(true);
         assert!(check(&doc, &[id]).is_ok());
+        let entry = doc["files"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["component"] == id)
+            .unwrap();
+        entry["path"] = json!("graphics/packs/skin-duxaui/zone.s3d");
+        assert!(check(&doc, &[id]).is_ok());
         for path in [
-            "graphics/packs/skin-duxaui/zone.s3d",
             "graphics/packs/skin-duxaui/map.wld",
             "graphics/packs/skin-duxaui/uifiles/default/skin.dds",
             "graphics/packs/skin-duxaui/eqgame.exe",

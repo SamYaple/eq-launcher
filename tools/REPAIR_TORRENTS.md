@@ -27,7 +27,18 @@ Use a fresh output directory each time. Bump only changed layer versions.
 Each `<id>.torrent` contains only that layer's files. The name inside each
 torrent stays `eq-repair`. Independent layers retain identical torrent bytes
 and infohashes across global revision changes. The private v1 torrents have
-256 KiB pieces and no trackers or web seeds.
+256 KiB pieces and no web seeds. Offline builds omit trackers by default.
+
+The synthetic example covers base, Luclin, Brewall's, Good's, DuxaUI,
+Rustle/4K, EQ Classic HD and Highres 4X HD. Only the alternate graphics
+tree goes into each pack. Keep stock originals and backups separate.
+
+For project builds append `--tracker` to **both** build and verify commands.
+It writes the single HTTPS announce URL `https://tracker.p99loginproxy.net/announce`
+outside the info dictionary. Switching modes preserves each swarm's infohash
+but changes torrent hashes and the catalog pin. Verify the endpoint before
+distribution. The generator and verifier make no network calls. The embedded
+experiment recognizes this URL while keeping tracker requests disabled.
 
 `catalog.json` records each version, filename, SHA-256, v1 infohash and full
 manifest entries. Keep the printed catalog SHA-256 in a separate trusted

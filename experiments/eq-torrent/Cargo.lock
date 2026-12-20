@@ -703,6 +703,7 @@ dependencies = [
  "rustix",
  "rustls",
  "same-file",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

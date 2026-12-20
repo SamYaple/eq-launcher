@@ -229,6 +229,9 @@ fn eligible(file: &Entry) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     if parts.len() > 32
         || parts.iter().any(|part| {
+            if path == "uifiles/rustle2.4k/player_window.tga" {
+                return false;
+            }
             let prefix = part.split(['.', '_', ' ', '-']).next().unwrap_or_default();
             *part == "titanium.stock"
                 || matches!(
@@ -287,11 +290,20 @@ fn eligible(file: &Entry) -> bool {
             matches!(ext, "xml" | "dds" | "png" | "bmp" | "tga" | "jpg")
         }
         (["graphics", "packs", id, _, ..], Kind::Skin) => {
-            matches!(ext, "dds" | "png" | "bmp") && crate::packs::validate_pack_id(id).is_ok()
+            matches!(ext, "dds" | "png" | "bmp" | "s3d")
+                && crate::packs::validate_pack_id(id).is_ok()
         }
         (["maps" | "uifiles" | "graphics", ..], _) => false,
         (_, Kind::Required) => {
-            !matches!(ext, "txt" | "xml")
+            let zone_descriptor = ["_chr.txt", "_assets.txt", "_environmentemitters.txt"]
+                .iter()
+                .any(|suffix| {
+                    path.strip_suffix(suffix).is_some_and(|zone| {
+                        !zone.is_empty() && zone.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+                });
+            zone_descriptor
+                || !matches!(ext, "txt" | "xml")
                 || matches!(
                     path.as_str(),
                     "spells_us.txt" | "eqstr_us.txt" | "dbstr_us.txt"

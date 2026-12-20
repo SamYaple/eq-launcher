@@ -113,7 +113,10 @@ fn validate(change: &TextureChange) -> Result<()> {
             && !["graphics/", "maps/", "uifiles/"]
                 .iter()
                 .any(|p| key.starts_with(p))
-            && matches!(key.rsplit_once('.'), Some((_, "bmp" | "dds" | "png"))),
+            && matches!(
+                key.rsplit_once('.'),
+                Some((_, "bmp" | "dds" | "png" | "s3d"))
+            ),
         "Expected an original-client texture at {path}"
     );
     for entry in std::iter::once(&change.original).chain(&change.variants) {

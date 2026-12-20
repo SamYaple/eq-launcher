@@ -14,6 +14,7 @@ import shutil
 from contextlib import contextmanager
 from pathlib import Path
 
+TRACKER = b"https://tracker.p99loginproxy.net/announce"
 NAME = b"eq-repair"
 TORRENT = "eq-repair.torrent"
 PIECE = 256 * 1024
@@ -95,7 +96,9 @@ def safe_path(path):
                 and not part.endswith((" ", ".")) and not DEVICE.fullmatch(stem)
                 and all(" " <= c <= "~" and c not in '<>:"\\|?*~' for c in part),
                 f"Unsafe asset path: {path!r}")
-        require(not PRIVATE.match(part) and part != "titanium.stock", "Private path refused")
+        rustle_texture = path.lower() == "uifiles/rustle2.4k/player_window.tga"
+        require((not PRIVATE.match(part) or rustle_texture) and part != "titanium.stock",
+                "Private path refused")
     lower = path.lower()
     parts = lower.split("/")
     suffix = Path(lower).suffix[1:]
@@ -112,8 +115,10 @@ def safe_path(path):
     if parts[0] == "graphics":
         require(len(parts) >= 4 and parts[1] == "packs"
                 and re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", parts[2])
-                and suffix in {"dds", "png", "bmp"}, "Invalid graphics pack asset")
+                and suffix in {"dds", "png", "bmp", "s3d"}, "Invalid graphics pack asset")
         return "skin"
+    if re.fullmatch(r"[a-z0-9]+_(chr|assets|environmentemitters)\.txt", lower):
+        return "required"
     require(suffix in ASSETS or lower in TEXT_ASSETS, f"Unsupported asset: {path}")
     return "required"
 
@@ -220,7 +225,7 @@ def locations(source, output):
     return root, destination
 
 
-def metainfo(root, files):
+def metainfo(root, files, tracker=False):
     total = sum(f["size"] for f in files)
     count = (total + PIECE - 1) // PIECE
     require(0 < count <= LIMIT // 20, "Empty or oversized torrent")
@@ -233,6 +238,8 @@ def metainfo(root, files):
         b"pieces": b"",
     }
     metadata = {b"info": info}
+    if tracker:
+        metadata[b"announce"] = TRACKER
     require(len(encode(metadata)) + count * 20 + len(str(count * 20)) - 1 <= LIMIT,
             "Metainfo exceeds 16 MiB")
     info[b"pieces"] = pieces(root, files)
@@ -282,12 +289,12 @@ def layers_from(doc, spec):
         yield name, layer["version"], [index[path] for path in sorted(layer["files"])]
 
 
-def generate(root, doc, spec, stage=None):
+def generate(root, doc, spec, stage=None, *, tracker=False):
     catalog = {"schema": 1, "layers": []}
     for name, version, files in layers_from(doc, spec):
         # Versions and release IDs belong in the catalog. Torrent bytes depend
         # only on the selected paths, their sizes, and their contents.
-        data, infohash = metainfo(root, files)
+        data, infohash = metainfo(root, files, tracker)
         filename = name + ".torrent"
         catalog["layers"].append({
             "id": name, "version": version, "torrent": filename, "files": files,
@@ -299,13 +306,13 @@ def generate(root, doc, spec, stage=None):
     return catalog
 
 
-def build_layers(manifest, source, layers, output):
+def build_layers(manifest, source, layers, output, *, tracker=False):
     root, destination = locations(source, output)
     # Bound memory to one layer at a time. Never publish a catalog for a
     # partial release. Exclusive creation prevents overwriting older outputs.
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         stage = Path(tmp)
-        catalog = generate(root, read_json(manifest), read_json(layers), stage)
+        catalog = generate(root, read_json(manifest), read_json(layers), stage, tracker=tracker)
         encoded = (json.dumps(catalog, sort_keys=True, separators=(",", ":")) + "\n").encode()
         require(len(encoded) <= LIMIT, "Catalog exceeds 16 MiB")
         destination.mkdir(mode=0o700)
@@ -316,7 +323,7 @@ def build_layers(manifest, source, layers, output):
         return write_pinned(destination, "catalog.json", encoded)
 
 
-def verify_release(source, release, pin):
+def verify_release(source, release, pin, *, tracker=False):
     root, release = local(source), local(release)
     require(root.name == NAME.decode(), "Point --source to the seed directory named eq-repair")
     directory(root)
@@ -338,7 +345,7 @@ def verify_release(source, release, pin):
                                "files": [f.get("path") for f in layer["files"]]})
     doc = {"schema": 1, "files": files,
            "components": [{"id": owner} for owner in {f["component"] for f in files}]}
-    rebuilt = generate(root, doc, spec)
+    rebuilt = generate(root, doc, spec, tracker=tracker)
     require(catalog == rebuilt, "Seed data and catalog disagree")
     for layer in rebuilt["layers"]:
         data = read_bytes(release / layer["torrent"])
@@ -357,18 +364,25 @@ def main():
     parser.add_argument("--manifest", type=Path, help="Schema 1 manifest for a build")
     parser.add_argument("--output", type=Path, help="New release directory for a build")
     parser.add_argument("--pin", help="Trusted SHA-256 of catalog.json for verification")
+    parser.add_argument("--tracker", action="store_true",
+                        help="Include the project HTTPS announce URL in each layer (offline)")
     args = parser.parse_args()
+    if args.tracker and args.allowlist:
+        parser.error("--tracker requires --layers or --verify")
     try:
         if args.verify:
             if not args.pin or args.manifest or args.output:
                 parser.error("--verify requires --pin and accepts no --manifest or --output")
-            verify_release(args.source, args.verify, args.pin)
+            verify_release(args.source, args.verify, args.pin, tracker=args.tracker)
             print("Verified all listed seed files and torrents.")
         else:
             if not args.manifest or not args.output or args.pin:
                 parser.error("A build requires --manifest and --output, and accepts no --pin")
-            builder = build_layers if args.layers else build
-            print(builder(args.manifest, args.source, args.layers or args.allowlist, args.output))
+            if args.layers:
+                print(build_layers(args.manifest, args.source, args.layers, args.output,
+                                   tracker=args.tracker))
+            else:
+                print(build(args.manifest, args.source, args.allowlist, args.output))
     except (OSError, ValueError, RecursionError) as exc:
         parser.error(str(exc))
 

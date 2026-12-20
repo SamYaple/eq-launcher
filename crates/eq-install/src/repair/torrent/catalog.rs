@@ -354,6 +354,29 @@ mod tests {
             assert!(!eligible(&asset(path, kind)), "{path}");
         }
         assert!(eligible(&asset("spells_us.txt", Kind::Required)));
+        assert!(eligible(&asset(
+            "uifiles/rustle2.4k/player_window.tga",
+            Kind::Skin
+        )));
+        assert!(!eligible(&asset(
+            "uifiles/rustle2.4k/player_data.xml",
+            Kind::Skin
+        )));
+        for path in [
+            "bazaar_EnvironmentEmitters.txt",
+            "acrylia_chr.txt",
+            "bazaar_assets.txt",
+        ] {
+            assert!(eligible(&asset(path, Kind::Required)));
+        }
+        for path in [
+            "notes.txt",
+            "logs/test_chr.txt",
+            "user_assets.txt",
+            "abc/zone_chr.txt",
+        ] {
+            assert!(!eligible(&asset(path, Kind::Required)));
+        }
         assert!(eligible(&asset("Graphics/Packs/HD/demo.DDS", Kind::Skin)));
     }
 }

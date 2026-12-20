@@ -174,7 +174,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(pin, hashlib.sha256(raw).hexdigest())
         catalog = json.loads(raw)
         first = {layer["id"]: layer for layer in catalog["layers"]}
-        self.assertEqual(list(first), ["base", "brewalls", "hd", "luclin", "rustle4k"])
+        self.assertEqual(list(first), ["base", "brewalls", "duxaui", "eq-classic-hd",
+                                       "goods", "highres-4x-hd", "luclin", "rustle4k"])
         self.assertEqual([f["path"] for f in first["base"]["files"]], ["classic.dat", "core.dat"])
         for name, layer in first.items():
             self.assertEqual(layer["torrent"], name + ".torrent")
@@ -244,12 +245,39 @@ class ReleaseTests(unittest.TestCase):
             self.layers()
         self.assertEqual(snapshot, {p.name: p.read_bytes() for p in self.out.iterdir()})
 
+    def test_project_tracker_is_optional_and_preserves_swarm_identity(self):
+        self.demo()
+        pin = self.layers()
+        tracked = self.base / "tracked"
+        second = release.build_layers(self.manifest, self.source, self.allow, tracked, tracker=True)
+        self.assertNotEqual(pin, second)
+        release.verify_release(self.source, tracked, second, tracker=True)
+        with self.assertRaises(ValueError):
+            release.verify_release(self.source, tracked, second)
+        def catalog(folder):
+            return json.loads((folder / "catalog.json").read_bytes())["layers"]
+        for a, b in zip(catalog(self.out), catalog(tracked), strict=True):
+            self.assertEqual(a["infohash"], b["infohash"])
+            self.assertNotEqual(a["sha256"], b["sha256"])
+            data = (tracked / b["torrent"]).read_bytes()
+            self.assertIn(b"https://tracker.p99loginproxy.net/announce", data)
+            self.assertTrue(data.endswith((self.out / a["torrent"]).read_bytes()[1:]))
+
+    def test_zone_metadata_stays_root_only(self):
+        for path in ("bazaar_EnvironmentEmitters.txt", "acrylia_chr.txt", "bazaar_assets.txt"):
+            self.assertEqual(release.safe_path(path), "required")
+        for path in ("notes.txt", "logs/test_chr.txt", "user_assets.txt", "abc/zone_chr.txt"):
+            with self.assertRaises(ValueError):
+                release.safe_path(path)
+
     def test_optional_assets_require_their_specific_namespaces(self):
         for path in ("maps/zone.txt", "maps/packs/pack-1/zone_10.txt"):
             self.assertEqual(release.safe_path(path), "map")
-        for path in ("uifiles/skin/test.xml", "graphics/packs/hd/zone.s3d/test.dds"):
+        for path in ("uifiles/rustle2.4k/player_window.tga", "uifiles/skin/test.xml", "graphics/packs/hd/zone.s3d/test.dds",
+                     "graphics/packs/hd/zone.s3d"):
             self.assertEqual(release.safe_path(path), "skin")
-        for path in ("maps/user/config.txt", "uifiles/settings.xml", "uifiles/skin/eqhost.txt",
+        for path in ("uifiles/other/player_window.tga", "uifiles/rustle2.4k/player_config.xml",
+                     "maps/user/config.txt", "uifiles/settings.xml", "uifiles/skin/eqhost.txt",
                      "maps/packs/../zone.txt", "graphics/packs/hd/a.xml", "graphics/packs/a.dds"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 release.safe_path(path)

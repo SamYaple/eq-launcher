@@ -25,6 +25,23 @@ fn fixture() -> (Vec<u8>, Vec<u8>) {
     (b, data)
 }
 
+#[test]
+fn recognizes_only_the_project_announce_url_without_network() {
+    let (base, _) = fixture();
+    for (url, ok) in [
+        ("https://tracker.p99loginproxy.net/announce", true),
+        (
+            "https://tracker.p99loginproxy.net.evil.invalid/announce",
+            false,
+        ),
+        ("http://tracker.p99loginproxy.net/announce", false),
+    ] {
+        let mut metainfo = format!("d8:announce{}:{url}", url.len()).into_bytes();
+        metainfo.extend_from_slice(&base[1..]);
+        assert_eq!(select(&metainfo, &[(TARGET, PIECE as u64)]).is_ok(), ok);
+    }
+}
+
 fn accept(listener: &TcpListener) -> Result<TcpStream> {
     listener.set_nonblocking(true)?;
     let start = Instant::now();

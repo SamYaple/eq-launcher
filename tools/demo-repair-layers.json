@@ -32,10 +32,31 @@
       ]
     },
     {
-      "id": "hd",
+      "id": "eq-classic-hd",
       "version": "1",
       "files": [
         "graphics/packs/eq-classic-hd/demo.dds"
+      ]
+    },
+    {
+      "id": "goods",
+      "version": "1",
+      "files": [
+        "maps/demo_1.txt"
+      ]
+    },
+    {
+      "id": "duxaui",
+      "version": "1",
+      "files": [
+        "uifiles/demo-duxaui/demo.xml"
+      ]
+    },
+    {
+      "id": "highres-4x-hd",
+      "version": "1",
+      "files": [
+        "graphics/packs/highres-4x-hd/demo.dds"
       ]
     }
   ]

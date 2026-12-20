@@ -100,14 +100,17 @@ fn select(bytes: &[u8], files: &[(&str, u64)]) -> Result<Selection> {
     let torrent = torrent_from_bytes(bytes).context("Invalid metainfo")?;
     let info = torrent.info.data;
     ensure!(
-        torrent.announce.is_none()
+        torrent
+            .announce
+            .as_ref()
+            .is_none_or(|url| url.0 == b"https://tracker.p99loginproxy.net/announce")
             && torrent.announce_list.is_empty()
             && info.private
             && info.name.as_ref().map(|v| v.0) == Some(&b"eq-repair"[..])
             && info.attr.is_none()
             && info.symlink_path.is_none()
             && info.length.is_none(),
-        "Expected a trackerless, private eq-repair torrent"
+        "Expected a private eq-repair torrent with no tracker or the project tracker"
     );
     ensure!(
         info.piece_length.is_power_of_two() && (16384..=4194304).contains(&info.piece_length),
