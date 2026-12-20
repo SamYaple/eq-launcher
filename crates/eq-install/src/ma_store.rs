@@ -230,8 +230,7 @@ pub(super) fn lock(root: &Path) -> Result<File> {
         .read(true)
         .write(true)
         .open(path)?;
-    lock.try_lock()
-        .context("Another MA Client update is in progress")?;
+    lock.try_lock().context("Another update is in progress")?;
     Ok(lock)
 }
 

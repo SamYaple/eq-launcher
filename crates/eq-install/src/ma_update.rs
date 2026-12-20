@@ -8,12 +8,11 @@ use crate::{
     trust::{self, Checkpoint, TrustedKey},
 };
 use anyhow::{Context, Result, ensure};
-use reqwest::{StatusCode, blocking::Client, header, redirect};
 use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -356,109 +355,12 @@ fn verified_asset(
     Ok((asset, index))
 }
 
-// The raw GitHub endpoint serves two tiny, fixed files. Do not allow
-// redirects or relax the release-asset download policy in github::request.
-fn metadata(
-    client: &Client,
-    name: &str,
-    max: usize,
-    pace: &mut Pace,
-    control: &Control<'_>,
-) -> Result<Option<Vec<u8>>> {
-    active(control)?;
-    let response = match client
-        .get(format!("{INDEX}.{name}"))
-        .header(header::ACCEPT_ENCODING, "identity")
-        .send()
-    {
-        Ok(response) => response,
-        Err(error) if error.is_connect() || error.is_timeout() => return Ok(None),
-        Err(error) => return Err(error.without_url().into()),
-    };
-    let status = response.status();
-    if status.is_server_error()
-        || matches!(
-            status,
-            StatusCode::NOT_FOUND | StatusCode::TOO_MANY_REQUESTS
-        )
-    {
-        return Ok(None);
-    }
-    ensure!(
-        status == StatusCode::OK,
-        "MA Client index returned HTTP {status}"
-    );
-    let headers = response.headers();
-    ensure!(
-        !headers.contains_key(header::CONTENT_RANGE)
-            && headers
-                .get(header::CONTENT_ENCODING)
-                .is_none_or(|v| v == "identity"),
-        "Unexpected MA Client metadata encoding or range"
-    );
-    if let Some(length) = headers.get(header::CONTENT_LENGTH) {
-        ensure!(
-            length.to_str()?.parse::<usize>()? <= max,
-            "Oversized MA Client metadata"
-        );
-    }
-    let data = read_metadata(response, max, pace, control)?;
-    ensure!(!data.is_empty(), "Empty MA Client metadata");
-    Ok(Some(data))
-}
-
-fn read_metadata(
-    mut input: impl Read,
-    max: usize,
-    pace: &mut Pace,
-    control: &Control<'_>,
-) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut buffer = [0; 4096];
-    loop {
-        let limit = buffer.len().min(max - bytes.len() + 1);
-        let limit = pace.limit(control, limit, std::thread::sleep)?;
-        let n = input.read(&mut buffer[..limit])?;
-        active(control)?;
-        if n == 0 {
-            return Ok(bytes);
-        }
-        pace.charge(n, control)?;
-        ensure!(n <= max - bytes.len(), "Oversized MA Client metadata");
-        bytes.extend_from_slice(&buffer[..n]);
-    }
-}
-
-struct SignedIndex {
-    doc: Vec<u8>,
-    sig: Vec<u8>,
-}
+use github::SignedIndex;
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+use github::read_metadata;
 
 fn fetch_index(control: &Control<'_>) -> Result<Option<SignedIndex>> {
-    active(control)?;
-    let rate = transfers::load(&crate::transfer_settings_path()?)?.bytes_per_second();
-    let mut pace = Pace::new(rate)?;
-    #[allow(deprecated, reason = "Use the launcher's existing TLS provider")]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .referer(false)
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
-        .redirect(redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build()?;
-    let Some(doc) = metadata(&client, "json", trust::MAX_INDEX_BYTES, &mut pace, control)? else {
-        active(control)?;
-        return Ok(None);
-    };
-    let sig = metadata(&client, "sig", 64, &mut pace, control)?
-        .context("MA Client signature unavailable. Try again online.")?;
-    Ok(Some(SignedIndex { doc, sig }))
+    github::fetch_index(INDEX, control)
 }
 
 pub fn check(control: &Control<'_>) -> Result<Plan> {

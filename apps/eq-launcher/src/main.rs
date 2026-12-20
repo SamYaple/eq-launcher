@@ -6,6 +6,7 @@ mod install;
 mod job;
 mod proxy_setup;
 mod review;
+mod self_update;
 mod server_files;
 mod session;
 mod sharing;
@@ -35,6 +36,12 @@ use view::*;
 const DEFAULT_SIZE: egui::Vec2 = egui::vec2(680., 510.);
 
 fn main() -> eframe::Result {
+    if let Some(result) = eq_install::launcher_update::handle_args() {
+        if result.is_err() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
         println!(
             "eq-launcher {} (git {}, {})",
@@ -58,6 +65,7 @@ fn main() -> eframe::Result {
             let mut launcher = Launcher::startup(installation::settings_path())?;
             launcher.refresh_inventory(None);
             launcher.session.start_auto_update();
+            launcher.updates.start(cc.egui_ctx.clone());
             Ok(Box::new(launcher))
         }),
     )
@@ -417,6 +425,7 @@ fn entry(
 }
 
 struct Launcher {
+    updates: self_update::Updates,
     preferences: Option<PathBuf>,
     notice: Option<String>,
     files: bool,
@@ -445,6 +454,7 @@ struct Launcher {
 impl Launcher {
     fn new() -> Result<Self> {
         Ok(Self {
+            updates: Default::default(),
             preferences: None,
             notice: None,
             files: false,
@@ -1377,5 +1387,16 @@ impl Launcher {
 impl eframe::App for Launcher {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.draw(ui);
+        eq_install::launcher_update::ready();
+        let idle = self.job.is_none()
+            && self.install.is_none()
+            && self.refresh.is_none()
+            && !self.closing
+            && !self.confirming
+            && !self.files
+            && !self.session.active()
+            && self.session.can_restart()
+            && !ui.ctx().input(|i| i.viewport().close_requested());
+        self.updates.draw(ui.ctx(), idle);
     }
 }

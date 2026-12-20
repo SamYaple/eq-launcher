@@ -154,22 +154,19 @@ fn download_summary(
         |f: &eq_install::Entry| matches!(f.kind, eq_install::Kind::Map | eq_install::Kind::Skin);
     if !modified.is_empty() {
         let updates = modified.iter().filter(|f| pack(f)).count();
+        let damaged = modified.len() - updates;
+        let mut details = Vec::new();
         if updates > 0 {
-            ui.label(format!("Pack files to update · {updates}"));
+            details.push(format!("Pack updates {updates}"));
         }
-        if modified.len() > updates {
-            ui.label(format!(
-                "Damaged files to replace · {}",
-                modified.len() - updates
-            ));
+        if damaged > 0 {
+            details.push(format!("Damaged files {damaged}"));
         }
-        ui.colored_label(
-            GOLD,
-            format!(
-                "Originals will be backed up in the game folder ({}).",
-                capacity(plan.backup_bytes())
-            ),
-        );
+        details.push(format!(
+            "Back up originals ({})",
+            capacity(plan.backup_bytes())
+        ));
+        ui.colored_label(GOLD, details.join("  ·  "));
     }
     ui.collapsing("Files to install", |ui| {
         let replacing: std::collections::HashSet<_> = modified.iter().map(|f| &f.path).collect();

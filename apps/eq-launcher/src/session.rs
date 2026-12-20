@@ -55,6 +55,14 @@ pub struct Session {
 }
 
 impl Session {
+    pub(super) fn can_restart(&self) -> bool {
+        self.can_refresh_inventory()
+            && self.automatic.is_none()
+            && self.restoring.is_none()
+            && self.transfer_editor.is_none()
+            && !self.updates.visible()
+    }
+
     pub fn start_auto_update(&mut self) {
         if eq_install::ma_update::configured()
             && self.visible

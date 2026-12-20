@@ -38,6 +38,23 @@ Apple notarization and may be blocked by Gatekeeper.
 
 See [release verification](.github/RELEASE.md) and the [MIT license](LICENSE).
 
+### Updating the launcher
+
+Packaged builds check for a newer signed stable launcher at startup. A missing
+feed or offline connection leaves the launcher usable. Choose **Later** to
+keep playing or **Update and restart** to download the reviewed version.
+The launcher needs a writable folder. On Windows use a drive that supports
+hard links. On Linux keep the original AppImage filename. On macOS copy the
+app out of the disk image before starting it.
+
+The update leaves a backup in a hidden `.eq-launcher-update-*` folder next
+to the launcher. If the new version fails to start, the helper tries to
+restore the prior version. For manual recovery, close the launcher and
+move the failed copy aside. Restore `previous.exe` under the original name
+on Windows or move the old AppImage or app from `prepared` back into place.
+Confirm the version before removing any backup. This process leaves game
+files, the MA Client and the login proxy alone.
+
 ## Install Titanium from scratch
 
 1. Select **New install** under **Install Titanium**. Choose **Internet Archive** for the
@@ -218,7 +235,10 @@ Keep the game folder trusted and close the game before modifying files.
    and preserves existing files. Packs without a verified archive cannot
    be fetched this way.
 4. Use **Preview repair** for torrent repairs. Inspect additions, peak
-   space and unresolved issues. By default repair fills only missing files.
+   space and unresolved issues. Repair fills missing files and offers updates
+   for selected pack files that match a previously verified version. Local
+   edits and unknown pack versions are preserved. Check **Zones & packs**
+   separately from the installation inventory.
    **Include damaged files** also previews replacements for eligible game
    data with a different size or SHA-256. This can include intentional
    edits. Review the list before approving. Allowed differences are skipped.
@@ -227,7 +247,9 @@ Keep the game folder trusted and close the game before modifying files.
    **Cancel** or Escape closes the preview without writing.
    Choose **Download and repair** to proceed. The app
    checks each staged file and scans the destination again. Repeat the preview
-   after interruption. Files already added remain in place.
+   after interruption. Files already added remain in place. Completed files
+   cached from an interrupted torrent transfer are checked against the
+   newly approved list. Incomplete or outdated files download again.
 
 For torrent repairs, **Installation** checks a managed Titanium inventory
 and offers only exact matching eligible files. **Zones & packs** checks

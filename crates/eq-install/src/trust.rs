@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
 pub mod data;
+pub(crate) mod launcher;
 
 pub const MAX_INDEX_BYTES: usize = 4096;
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
@@ -50,6 +51,7 @@ pub struct Checkpoint {
 enum Purpose {
     Data,
     Client,
+    Launcher,
 }
 
 #[derive(Debug, Deserialize)]

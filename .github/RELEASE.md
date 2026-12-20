@@ -91,3 +91,42 @@ commit and set `EQ_LAUNCHER_DATA_DIR` to the verified absolute `stable/`
 path at build time. The four embedded files change the binary digest.
 Recheck those binaries independently, including offline first launch and
 rejection of expired metadata. No torrent descriptors are embedded.
+
+## Launcher update feed
+
+The desktop launcher reads `launcher/launcher-index.json` and the raw
+64-byte `launcher/launcher-index.sig` from the main branch of
+`eq-p99-tools/eq-launcher-data`. Only a stable release with a higher
+SemVer than the installed launcher can trigger an offer. Keep the
+launcher signing key separate from the data, MA Client and Apple keys.
+Keep private keys out of Actions, release assets and both repositories.
+
+1. Verify the source commit, release workflow, build run and attestations
+   as above. Download exactly the five reviewed assets into a clean folder.
+   Mount the verified DMG read-only on macOS, check the app signature and
+   use its `Contents/MacOS/eq-launcher` as the inner executable below.
+2. Prepare the index outside the download folder. Use a fresh increasing
+   integer for every revision, even renewals. The validity window is 30 days.
+   For a private trial use `--channel preview`. Never publish a preview index
+   to the stable feed.
+
+   ```sh
+   python3 -I tools/launcher_index.py "$assets" --release "$version" \
+     --commit "$commit" --version "$sequence" --channel stable \
+     --mac-executable "$inner" --output launcher-index.json
+   ```
+
+3. Review the three sizes, filenames, package and inner hashes and the
+   full commit. Sign the exact unchanged JSON bytes offline with the
+   Ed25519 identity named by `key_id`. Use the detached raw signature.
+   Before rotating keys, ship the replacement public key in a trusted build.
+4. For a preview rehearsal, copy the index pair next to the five artifacts.
+   Set `LAUNCHER_TRIAL` to that directory and run
+   `cargo test --locked -p eq-install --lib rehearse_signed_upgrade -- --ignored`.
+   This checks all package hashes and stages the native artifact without
+   running it. Exercise a fresh install and an upgrade in a disposable profile.
+5. After release approval, publish the exact reviewed draft bytes. Verify
+   the published downloads again before committing the stable index and
+   signature together in the data repository. A mismatched, expired or
+   older index cannot authorize an update. To revert a faulty release,
+   ship the fix under a higher version and sequence.
