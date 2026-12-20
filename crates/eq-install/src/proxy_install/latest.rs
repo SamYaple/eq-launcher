@@ -27,41 +27,57 @@ fn digest(value: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
-// The proxy workflow emits two GNU sha256sum rows. Require the same
-// canonical stable version on both and derive the URL locally.
+// Require the Windows and Linux entries at one stable version. Additional
+// platforms may appear in any order but can never supply either download.
 fn parse(sums: &[u8], windows: bool) -> Result<Package> {
     ensure!(sums.len() <= SUMS_LIMIT, "Oversized proxy checksums");
-    let mut rows = std::str::from_utf8(sums)?.lines();
     let mut result = None;
     let mut shared_version = None;
     let mut seen = [false; 2];
-    for _ in 0..2 {
-        let (hash, name) = rows
-            .next()
-            .and_then(|line| line.split_once("  "))
-            .context("Expected both official proxy checksums")?;
+    let mut names = std::collections::BTreeSet::new();
+    for line in std::str::from_utf8(sums)?.lines() {
+        let (hash, name) = line.split_once("  ").context("Expected a proxy checksum")?;
         ensure!(digest(hash), "Invalid proxy package checksum");
+        ensure!(
+            name.len() <= 160
+                && !name.contains("..")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                && names.insert(name.to_ascii_lowercase()),
+            "Invalid or duplicate proxy asset"
+        );
         let inner = name
             .strip_prefix("P99LoginProxy-")
             .context("Unexpected proxy asset")?;
-        let (version, zip) = if let Some(version) = inner.strip_suffix(".zip") {
-            (version, true)
+        let (version, platform) = if let Some(version) = inner.strip_suffix("-x86_64.AppImage") {
+            (version, Some(false))
+        } else if let Some(mac) = inner
+            .strip_suffix(".dmg")
+            .or_else(|| inner.strip_suffix(".app.tar.gz"))
+        {
+            (mac.split('-').next().unwrap_or_default(), None)
+        } else if let Some(zip) = inner.strip_suffix(".zip") {
+            if let Some((version, extra)) = zip.split_once('-')
+                && (extra.starts_with("macos") || extra.starts_with("darwin"))
+            {
+                (version, None)
+            } else {
+                (zip, Some(true))
+            }
         } else {
-            (
-                inner
-                    .strip_suffix("-x86_64.AppImage")
-                    .context("Unexpected proxy asset")?,
-                false,
-            )
+            anyhow::bail!("Unexpected proxy asset")
         };
         crate::trust::validate_release(version, "stable")?;
         ensure!(
             Version::parse(version)? >= Version::parse(VERSION)?,
             "Older proxy release"
         );
-        ensure!(!seen[zip as usize], "Duplicate proxy asset");
-        seen[zip as usize] = true;
-        if zip == windows {
+        if let Some(zip) = platform {
+            ensure!(!seen[zip as usize], "Duplicate proxy asset");
+            seen[zip as usize] = true;
+        }
+        if platform == Some(windows) {
             result = Some(Package {
                 version: version.into(),
                 name: name.into(),
@@ -75,9 +91,11 @@ fn parse(sums: &[u8], windows: bool) -> Result<Package> {
             "Mismatched proxy versions"
         );
     }
-    let selected = result.context("Missing platform package")?;
-    ensure!(rows.next().is_none(), "Unexpected proxy checksum row");
-    Ok(selected)
+    ensure!(
+        seen == [true, true],
+        "Expected both official proxy checksums"
+    );
+    result.context("Missing platform package")
 }
 
 fn latest(rate: Option<u64>, control: &Control<'_>) -> Result<Option<Package>> {
@@ -203,7 +221,7 @@ fn check_with(
         };
     active(control)?;
     // A failed metadata lookup must never turn a recognized installation
-    // into an unknown one. Only trust the canonical two-row release format.
+    // into an unknown one. Only trust the canonical platform assets.
     let version = Version::parse(&installed)?;
     let remote = fetch().ok().flatten().filter(|package| {
         if package.version == VERSION {

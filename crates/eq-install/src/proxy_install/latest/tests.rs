@@ -149,6 +149,23 @@ fn release_checksums_are_exact_and_stable() -> Result<()> {
     );
     assert_eq!(parse(sums.as_bytes(), true)?.digest, "a".repeat(64));
     assert_eq!(parse(sums.as_bytes(), false)?.digest, "b".repeat(64));
+    let mac = format!(
+        "{}  P99LoginProxy-2.0.1-macos-universal.dmg\n",
+        "c".repeat(64)
+    );
+    let all = format!("{mac}{sums}");
+    assert_eq!(parse(all.as_bytes(), true)?.digest, "a".repeat(64));
+    assert_eq!(parse(all.as_bytes(), false)?.digest, "b".repeat(64));
+    assert!(parse(format!("{mac}{all}").as_bytes(), true).is_err());
+    assert!(parse(all.replacen("2.0.1", "2.0.2", 1).as_bytes(), false).is_err());
+    assert!(
+        parse(
+            format!("{}\n{mac}", sums.lines().next().unwrap()).as_bytes(),
+            true
+        )
+        .is_err()
+    );
+    assert!(parse(all.replace("macos", "../macos").as_bytes(), true).is_err());
     assert_eq!(
         parse(sums.as_bytes(), cfg!(windows))?.name,
         known.package.name
