@@ -1,35 +1,15 @@
 #!/bin/bash
-# Run on a native Apple Silicon runner. Only SIGN_MACOS=true requests
-# Developer ID signing and notarization. Local builds default to ad hoc.
-set +x
+# prepare ARM INTEL VOLUME creates the unsigned, disposable app layout.
+# verify VOLUME DMG checks the mounted Developer ID build after signing.
+# ARM INTEL OUTPUT.dmg remains available for local ad hoc testing.
 set -euo pipefail
-export -n MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD APPLE_API_KEY_P8_BASE64
-export -n APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_TEAM_ID
 die() { echo "package_dmg: $*" >&2; exit 1; }
-
-[[ $# == 3 ]] || die "Usage: $0 arm64-bin x86_64-bin /absolute/output.dmg"
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die "Requires Apple Silicon macOS"
+[[ ${SIGN_MACOS-false} == false ]] || die "Use the shared signing action for Developer ID"
 tools=$(cd "$(dirname "$0")" && pwd -P)
-case ${SIGN_MACOS-false} in
-    true)
-        source "$tools/macos/signing.sh"
-        require_signing_inputs
-        ;;
-    false) SIGN_MACOS=false ;;
-    *) die "SIGN_MACOS must be true or false" ;;
-esac
 : "${EQ_LAUNCHER_COMMIT:?Set EQ_LAUNCHER_COMMIT to the build commit}"
 : "${NOTICES:?Set NOTICES to the distribution notices directory}"
 [[ $EQ_LAUNCHER_COMMIT =~ ^[0-9a-f]{40}$ ]] || die "Invalid build commit"
-arm=$1
-intel=$2
-output=$3
-[[ $output == /*.dmg && ! -e $output && ! -L $output ]] || die "Expected a new absolute .dmg path"
-for file in "$arm" "$intel"; do
-    [[ -f $file && -s $file && ! -L $file ]] || die "Expected a regular binary: $file"
-done
-[[ $(lipo -archs "$arm") == arm64 ]] || die "Expected a thin arm64 binary first"
-[[ $(lipo -archs "$intel") == x86_64 ]] || die "Expected a thin x86_64 binary second"
 [[ -d $NOTICES && ! -L $NOTICES ]] || die "Invalid notices directory"
 notices=$(cd "$NOTICES" && pwd -P)
 [[ -n $(find "$notices" -type f -size +0c -print) ]] || die "Empty notices"
@@ -42,28 +22,68 @@ version=$(awk -F'"' '
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || die "Invalid Cargo version"
 [[ -z ${TAG:-} || $TAG == "v$version" ]] || die "Release tag differs from Cargo version"
 
-parent=$(dirname "$output")
-mkdir -p "$parent"
-parent=$(cd "$parent" && pwd -P)
-[[ $parent/ != "$notices/"* ]] || die "Output must be outside NOTICES"
-work=$(mktemp -d "$parent/.eq-dmg.XXXXXXXX")
-mount=$work/mounted
-attached=0
-cleanup() {
-    if [[ $attached == 1 ]]; then
-        hdiutil detach "$mount" || hdiutil detach -force "$mount" || return 1
+case ${1:-} in
+    prepare)
+        [[ $# == 4 ]] || die "Usage: $0 prepare ARM INTEL VOLUME"
+        mode=prepare
+        arm=$2 intel=$3 volume=$4
+        [[ $volume == /* && ! -e $volume && ! -L $volume ]] || die "Expected a new absolute volume directory"
+        ;;
+    verify)
+        [[ $# == 3 ]] || die "Usage: $0 verify VOLUME IMAGE.dmg"
+        mode=verify
+        volume=$2 image=$3
+        [[ $volume == /* && -d $volume && ! -L $volume ]] || die "Missing signed volume folder"
+        [[ $image == /*.dmg && -s $image && ! -L $image ]] || die "Missing signed image"
+        [[ ${APPLE_TEAM_ID:-} =~ ^[A-Z0-9]{10}$ ]] || die "Invalid APPLE_TEAM_ID"
+        parent=$(dirname "$image")
+        ;;
+    *)
+        [[ $# == 3 ]] || die "Usage: $0 ARM INTEL OUTPUT.dmg"
+        mode=adhoc
+        arm=$1 intel=$2 output=$3
+        [[ $output == /*.dmg && ! -e $output && ! -L $output ]] || die "Expected a new absolute .dmg path"
+        parent=$(dirname "$output")
+        mkdir -p "$parent"
+        ;;
+esac
+if [[ $mode != prepare ]]; then
+    parent=$(cd "$parent" && pwd -P)
+    [[ $parent/ != "$notices/"* ]] || die "Output must be outside NOTICES"
+    work=$(mktemp -d "$parent/.eq-dmg.XXXXXXXX")
+    mount=$work/mounted
+    attached=0
+    cleanup() {
+        if [[ $attached == 1 ]]; then
+            hdiutil detach "$mount" || hdiutil detach -force "$mount" || return 1
+        fi
+        rm -rf "$work"
+    }
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+    mkdir -p "$mount" "$work/home/config"
+    if [[ $mode == adhoc ]]; then
+        volume=$work/volume
+        image=$work/launcher.dmg
     fi
-    rm -rf "$work"
-}
-trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
+fi
 
-app="$work/volume/EQ Launcher.app"
+app="$volume/EQ Launcher.app"
 binary="$app/Contents/MacOS/eq-launcher"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$mount" "$work/home/config"
-ln -s /Applications "$work/volume/Applications"
-ditto --norsrc --noextattr --noqtn "$notices" "$app/Contents/Resources/Notices"
-cat > "$app/Contents/Info.plist" <<PLIST
+prepare_volume() {
+    local file parent
+    for file in "$arm" "$intel"; do
+        [[ -f $file && -s $file && ! -L $file ]] || die "Expected a regular binary: $file"
+    done
+    [[ $(lipo -archs "$arm") == arm64 ]] || die "Expected a thin arm64 binary first"
+    [[ $(lipo -archs "$intel") == x86_64 ]] || die "Expected a thin x86_64 binary second"
+    parent=$(cd "$(dirname "$volume")" && pwd -P)
+    [[ $parent/ != "$notices/"* ]] || die "Volume must be outside NOTICES"
+    mkdir "$volume"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    ln -s /Applications "$volume/Applications"
+    ditto --norsrc --noextattr --noqtn "$notices" "$app/Contents/Resources/Notices"
+    cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -81,30 +101,34 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-plutil -lint "$app/Contents/Info.plist"
-lipo -create "$arm" "$intel" -output "$binary"
-chmod 755 "$binary"
-# Both architectures must work without a Homebrew installation.
-otool -arch all -L "$binary" | awk '
-    /^\t/ && $1 !~ /^\/(System\/Library|usr\/lib)\// {
-        print "Unexpected dynamic dependency: " $0 > "/dev/stderr"
-        bad = 1
-    }
-    END { exit bad }
-'
-image=$work/launcher.dmg
-make_image() {
-    hdiutil create -quiet -volname "EQ Launcher" -srcfolder "$work/volume" -fs HFS+ -format UDZO "$image"
+    plutil -lint "$app/Contents/Info.plist"
+    lipo -create "$arm" "$intel" -output "$binary"
+    chmod 755 "$binary"
+    # Both architectures must work without a Homebrew installation.
+    otool -arch all -L "$binary" | awk '
+        /^\t/ && $1 !~ /^\/(System\/Library|usr\/lib)\// {
+            print "Unexpected dynamic dependency: " $0 > "/dev/stderr"
+            bad = 1
+        }
+        END { exit bad }
+    '
 }
-if [[ $SIGN_MACOS == true ]]; then
-    sign_and_notarize "$app" "$image"
-else
+
+if [[ $mode == prepare ]]; then
+    prepare_volume
+    exit 0
+elif [[ $mode == adhoc ]]; then
+    prepare_volume
     codesign --force --sign - --timestamp=none "$app"
     codesign --verify --strict --all-architectures "$app"
-    make_image
+    hdiutil create -quiet -volname "EQ Launcher" -srcfolder "$volume" -fs HFS+ -format UDZO "$image"
     codesign --sign - --timestamp=none "$image"
+else
+    requirement="anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\""
+    codesign --verify --strict -R="$requirement" "$image"
+    xcrun stapler validate "$image"
+    spctl --assess --type open --context context:primary-signature --verbose=4 "$image"
 fi
-unset MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD APPLE_API_KEY_P8_BASE64
 codesign --verify "$image"
 hdiutil verify "$image"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$image"
@@ -113,8 +137,8 @@ copy="$mount/EQ Launcher.app"
 exe="$copy/Contents/MacOS/eq-launcher"
 [[ -x $exe && $(readlink "$mount/Applications") == /Applications ]] || die "Incomplete mounted image"
 codesign --verify --strict --all-architectures "$copy"
-if [[ $SIGN_MACOS == true ]]; then
-    verify_developer_id "$copy"
+if [[ $mode == verify ]]; then
+    codesign --verify --deep --strict --all-architectures -R="$requirement" "$copy"
     spctl --assess --type execute --verbose=4 "$copy"
 fi
 lipo "$exe" -verify_arch arm64 x86_64
@@ -130,6 +154,5 @@ for delay in 1 2 4 8 0; do
 done
 attached=0
 
-# Publish only a verified image. The temporary directory is on the same volume.
-ln "$image" "$output"
-echo "Verified universal disk image: $output"
+if [[ $mode == adhoc ]]; then ln "$image" "$output"; fi
+echo "Verified universal disk image"

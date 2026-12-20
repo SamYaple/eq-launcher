@@ -1,13 +1,14 @@
 # Build and review desktop releases
 
-Run [Build and publish desktop draft](workflows/release.yml) manually on
-`main`. Enter the complete reviewed commit SHA. To prepare an unpublished
-GitHub release, also select **Create an unpublished prerelease for review**.
-Leaving that option off creates test artifacts and attestations only.
+Only a new protected version tag starts the [release workflow](workflows/release.yml).
+Merges run CI. The tag is public immediately and the release stays a draft.
+Review the [shared release workflows](https://github.com/eq-p99-tools/release-workflows)
+and pin validation, signing and drafting to the same full commit.
 
-1. Update the workspace version, lockfile, workflow tag and
+1. Update the workspace version, lockfile and
    [release notes](DRAFT.md) together. Verify the signed data expiry
-   dates and notices. Start from a reviewed main commit with passing CI.
+   dates and notices. Push a new protected `vX.Y.Z` or `vX.Y.Z-rc.N` tag
+   matching the version on a reviewed main commit with passing CI.
 2. The workflow checks the selected revision and builds from the lockfile
    on Windows, Linux, Apple silicon and Intel Mac runners. Every native
    binary must report its source commit, target and version. Both Mac
@@ -15,7 +16,7 @@ Leaving that option off creates test artifacts and attestations only.
 3. The verification job downloads these packages, computes SHA-256 and
    issues GitHub build attestations. Only the draft job has repository
    write permission. It checks the source revision, the main CI result
-   and all three attestations before creating a new unpublished draft.
+   and all file attestations before creating a new unpublished draft.
    It compares each hosted file digest to the same run's artifact.
 4. Use the URL in the workflow summary to review the draft. Check the
    source SHA, notes and all downloads. Keep the draft unpublished until
@@ -24,7 +25,9 @@ Leaving that option off creates test artifacts and attestations only.
 
 ## Verify the downloaded files
 
-Obtain the expected source commit independently from the reviewed build.
+Obtain COMMIT and TAG independently from the reviewed build. Use the
+shared workflow pin at that commit for WORKFLOW_SHA. For RC1 use its
+original workflow and main source ref instead.
 Run this in a directory containing only the three packages, `SHA256SUMS`
 and `SOURCE_COMMIT` with a current GitHub CLI and GNU checksum utilities.
 
@@ -34,25 +37,24 @@ test "$(cat SOURCE_COMMIT)" = "$COMMIT"
 sha256sum -c SHA256SUMS
 for file in eq-launcher-*; do
   gh attestation verify "$file" --repo eq-p99-tools/eq-launcher \
-    --signer-workflow eq-p99-tools/eq-launcher/.github/workflows/release.yml \
-    --source-ref refs/heads/main --source-digest "$COMMIT" --deny-self-hosted-runners
+    --signer-workflow eq-p99-tools/release-workflows/.github/workflows/draft.yml \
+    --signer-digest "$WORKFLOW_SHA" --source-ref "refs/tags/$TAG" \
+    --source-digest "$COMMIT" --deny-self-hosted-runners
 done
 ```
 
-Windows builds are unsigned. Mac previews use ad hoc signatures by default.
+Windows builds are unsigned. Tagged Mac builds require signing and notarization.
 The release notes record the signing choice. Test installation and launch
 on clean machines before approving publication. GitHub provenance identifies
 the build and its source. Apple signing verifies the developer's identity.
 
 ## Mac signing and notarization
 
-For a signed DMG, select **Sign with Developer ID and notarize the DMG
-with Apple**. Leave the draft option off for a rehearsal. Review the exact
-commit, workflow, signing scripts and source builds before approving the
-`macos-signing` deployment. Keep the `macos-preview` environment empty.
+Review the exact commit, shared workflow pin, signing scripts and source
+builds before approving the `macos-signing` deployment.
 
 Configure `macos-signing` in each participating repository. Limit deployments
-to the selected branch `main` and require a trusted reviewer. Keep the signing
+to version tags (`v*.*.*` for the launcher) and require a trusted reviewer. Keep the signing
 material in this environment only. Anyone able to change the signing job
 and authorize deployment can use the identity across all of its apps.
 

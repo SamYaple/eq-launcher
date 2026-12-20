@@ -1,12 +1,12 @@
-## EQ Launcher v0.1.0-rc.1
+## EQ Launcher TAG_HERE
 
-First desktop release candidate for acceptance testing. Use a spare game folder and media you are authorized to install. No game, game client, login proxy or account data is bundled.
+Use a spare game folder and media you are authorized to install. No game, game client, login proxy or account data is bundled.
 
 | Download | Getting started |
 | --- | --- |
 | Windows x64 ZIP | Extract the ZIP and open `eq-launcher.exe`. The executable is unsigned. |
 | Linux x64 AppImage | On Ubuntu 22.04 or a compatible system, mark the AppImage executable and run it. If FUSE is unavailable, try `--appimage-extract-and-run`. |
-| macOS universal DMG | For Intel and Apple silicon. Mount the image and copy EQ Launcher to Applications. MAC_SIGNING_HERE |
+| macOS universal DMG | For Intel and Apple silicon. Mount the image and copy EQ Launcher to Applications. Signed with Developer ID and notarized by Apple. The DMG includes its notarization ticket. |
 
 ### What to try
 
@@ -26,7 +26,7 @@ First desktop release candidate for acceptance testing. Use a spare game folder 
 
 Compare the package to `SHA256SUMS`. You can also verify provenance with `gh attestation verify <download> --repo eq-p99-tools/eq-launcher`.
 
-View the build log and compare the GitHub Actions source commit with `SOURCE_COMMIT`. The verified workflow is `.github/workflows/release.yml`.
+Compare the GitHub Actions source commit with `SOURCE_COMMIT`. Follow the [verification instructions](https://github.com/eq-p99-tools/eq-launcher/blob/COMMIT_HERE/.github/RELEASE.md) to check the tag and pinned shared workflow.
 
 [Source](https://github.com/eq-p99-tools/eq-launcher/tree/COMMIT_HERE) · [Build](https://github.com/eq-p99-tools/eq-launcher/actions/runs/BUILD_HERE) · [Tests](https://github.com/eq-p99-tools/eq-launcher/actions/runs/TEST_HERE)
 

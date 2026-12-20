@@ -1,19 +1,7 @@
-name: Build and publish desktop draft
+name: Build signed desktop draft from tag
 on:
-  workflow_dispatch:
-    inputs:
-      commit:
-        description: Full reviewed main commit
-        type: string
-        required: true
-      draft:
-        description: Create an unpublished prerelease for review
-        type: boolean
-        default: false
-      sign_macos:
-        description: Sign with Developer ID and notarize the DMG with Apple
-        type: boolean
-        default: false
+  push:
+    tags: ['v*.*.*']
 
 # Only the last job can create a draft. No job publishes a release or tag.
 concurrency:
@@ -25,16 +13,15 @@ env:
   RUSTUP_TOOLCHAIN: "1.99.0"
   CARGO_INCREMENTAL: "0"
   EQ_LAUNCHER_COMMIT: ${{ github.sha }}
-  TAG: v0.1.0-rc.1
+  TAG: ${{ github.ref_name }}
 jobs:
   source:
-    if: github.repository == 'eq-p99-tools/eq-launcher' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check dispatch against the reviewed revision
-        env:
-          EXPECTED: ${{ inputs.commit }}
-        run: test "$GITHUB_SHA" = "$EXPECTED"
+    permissions:
+      actions: read
+      contents: read
+    uses: eq-p99-tools/release-workflows/.github/workflows/validate.yml@b76f6a413b516c4320677218b30789c17a4ded99
+    with:
+      app: launcher
 
   build:
     needs: source
@@ -122,7 +109,7 @@ jobs:
     needs: build
     if: success()
     runs-on: macos-15
-    environment: ${{ inputs.sign_macos && 'macos-signing' || 'macos-preview' }}
+    environment: macos-signing
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -144,26 +131,27 @@ jobs:
           cp -R "$arm/notices" "$NOTICES"
           mv "$NOTICES/DEPENDENCIES.txt" "$NOTICES/DEPENDENCIES-arm64.txt"
           cp "$intel/notices/DEPENDENCIES.txt" "$NOTICES/DEPENDENCIES-x86_64.txt"
-      - name: Build and test an ad hoc preview
-        if: ${{ !inputs.sign_macos }}
-        run: |
-          NOTICES="$PWD/notices" SIGN_MACOS=false bash tools/package_dmg.sh \
-            builds/thin-aarch64-apple-darwin/bin/eq-launcher builds/thin-x86_64-apple-darwin/bin/eq-launcher \
-            "$PWD/out/eq-launcher-$TAG-macos-universal.dmg"
-      - name: Sign, notarize, staple and test the universal image
-        if: inputs.sign_macos
+          mkdir -p "$PWD/out"
+          bash tools/package_dmg.sh prepare "$arm/bin/eq-launcher" "$intel/bin/eq-launcher" "$RUNNER_TEMP/eq-volume"
+      - name: Sign, notarize and staple the universal image
+        uses: eq-p99-tools/release-workflows/actions/sign-macos@b76f6a413b516c4320677218b30789c17a4ded99
+        with:
+          volume-directory: ${{ runner.temp }}/eq-volume
+          app-path: ${{ runner.temp }}/eq-volume/EQ Launcher.app
+          volume-name: EQ Launcher
+          output-dmg: ${{ github.workspace }}/out/eq-launcher-${{ env.TAG }}-macos-universal.dmg
+          expected-team-id: ${{ vars.APPLE_TEAM_ID }}
         env:
-          SIGN_MACOS: "true"
           MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
-          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
+      - name: Mount and smoke test the signed DMG
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: |
-          NOTICES="$PWD/notices" bash tools/package_dmg.sh \
-            builds/thin-aarch64-apple-darwin/bin/eq-launcher builds/thin-x86_64-apple-darwin/bin/eq-launcher \
-            "$PWD/out/eq-launcher-$TAG-macos-universal.dmg"
+          NOTICES="$PWD/notices" bash tools/package_dmg.sh verify "$RUNNER_TEMP/eq-volume" "$PWD/out/eq-launcher-$TAG-macos-universal.dmg"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: package-macOS
@@ -171,118 +159,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  verify:
-    needs: [build, universal]
-    runs-on: ubuntu-24.04
+  draft:
+    needs: [source, build, universal]
     permissions:
-      contents: read
+      contents: write
+      actions: read
       id-token: write
       attestations: write
-    steps:
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          pattern: package-*
-          path: draft
-          merge-multiple: true
-      - name: Check final artifact set and generate hashes
-        working-directory: draft
-        run: |
-          set -euo pipefail
-          test "$(find . -type f | wc -l)" = 3
-          for suffix in windows-x64.zip linux-x64.AppImage macos-universal.dmg; do
-            test -s "eq-launcher-$TAG-$suffix"
-          done
-          sha256sum eq-launcher-* | tee SHA256SUMS
-          sha256sum -c SHA256SUMS
-          echo "$GITHUB_SHA" > SOURCE_COMMIT
-      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
-        with:
-          subject-path: draft/eq-launcher-*
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: reviewed-desktop-packages
-          path: draft/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-
-  draft:
-    if: inputs.draft && github.ref == 'refs/heads/main'
-    needs: verify
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    permissions:
-      actions: read
-      contents: write
-      attestations: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          sparse-checkout: .github
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: reviewed-desktop-packages
-          path: candidate
-      - name: Require green CI and verified packages from this revision
-        id: validate
-        working-directory: candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          test "$(cat SOURCE_COMMIT)" = "$GITHUB_SHA"
-          test "$(find . -type f | wc -l)" = 5
-          sha256sum -c SHA256SUMS
-          for suffix in windows-x64.zip linux-x64.AppImage macos-universal.dmg; do
-            file="eq-launcher-$TAG-$suffix"
-            test -f "$file" && test ! -L "$file"
-            for delay in 5 15 30 60 0; do
-              if gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
-                  --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-                  --source-ref refs/heads/main --source-digest "$GITHUB_SHA" \
-                  --deny-self-hosted-runners; then break; fi
-              test "$delay" != 0
-              sleep "$delay"
-            done
-          done
-          for attempt in {1..90}; do
-            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" --jq '.workflow_runs[0]')
-            if [[ -n "$run" && "$run" != null ]] && [[ $(jq -r .status <<< "$run") == completed ]]; then
-              test "$(jq -r .conclusion <<< "$run")" = success
-              test "$(jq -r .head_sha <<< "$run")" = "$GITHUB_SHA"
-              echo "ci=$(jq -r .id <<< "$run")" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            sleep 15
-          done
-          exit 1
-      - name: Create the unpublished draft and check every hosted digest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CI_RUN: ${{ steps.validate.outputs.ci }}
-          SIGN_MACOS: ${{ inputs.sign_macos }}
-        run: |
-          set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' | grep -Fxc "$TAG" || true)" = 0
-          test -z "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')"
-          mac="The app is ad hoc signed, without Apple notarization. Gatekeeper may block it."
-          if [[ "$SIGN_MACOS" == true ]]; then
-            mac="Signed with Developer ID and notarized by Apple. The DMG includes the notarization ticket."
-          fi
-          sed -e "s/MAC_SIGNING_HERE/$mac/g" -e "s/COMMIT_HERE/$GITHUB_SHA/g" -e "s/BUILD_HERE/$GITHUB_RUN_ID/g" \
-              -e "s/TEST_HERE/$CI_RUN/g" .github/DRAFT.md > "$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" candidate/* --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "EQ Launcher $TAG" --draft --prerelease \
-            --notes-file "$RUNNER_TEMP/notes.md"
-          gh api "repos/$GITHUB_REPOSITORY/releases" > "$RUNNER_TEMP/releases.json"
-          item=$(jq -ce --arg tag "$TAG" --arg sha "$GITHUB_SHA" \
-            '.[] | select(.tag_name==$tag and .draft and .prerelease and .target_commitish==$sha and (.assets|length)==5)' "$RUNNER_TEMP/releases.json")
-          for file in candidate/*; do
-            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
-            jq -e --arg file "${file##*/}" --arg hash "$digest" \
-              'any(.assets[]; .name==$file and .state=="uploaded" and .digest==$hash)' <<< "$item"
-          done
-          echo "Unpublished draft for $GITHUB_SHA — $(jq -r .html_url <<< "$item")" >> "$GITHUB_STEP_SUMMARY"
+    uses: eq-p99-tools/release-workflows/.github/workflows/draft.yml@b76f6a413b516c4320677218b30789c17a4ded99
+    with:
+      app: launcher

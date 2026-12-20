@@ -27,75 +27,46 @@ fn digest(value: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
-// Require the Windows and Linux entries at one stable version. Additional
-// platforms may appear in any order but can never supply either download.
+fn checksum(line: &str) -> Result<(&str, &str)> {
+    let (hash, name) = line.split_once("  ").context("Expected a proxy checksum")?;
+    ensure!(digest(hash), "Invalid proxy package checksum");
+    Ok((hash, name))
+}
+
+// Both release formats list Windows and Linux first. Validate an optional
+// universal disk image as part of the same release, but never select it.
 fn parse(sums: &[u8], windows: bool) -> Result<Package> {
     ensure!(sums.len() <= SUMS_LIMIT, "Oversized proxy checksums");
-    let mut result = None;
-    let mut shared_version = None;
-    let mut seen = [false; 2];
-    let mut names = std::collections::BTreeSet::new();
-    for line in std::str::from_utf8(sums)?.lines() {
-        let (hash, name) = line.split_once("  ").context("Expected a proxy checksum")?;
-        ensure!(digest(hash), "Invalid proxy package checksum");
-        ensure!(
-            name.len() <= 160
-                && !name.contains("..")
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                && names.insert(name.to_ascii_lowercase()),
-            "Invalid or duplicate proxy asset"
-        );
-        let inner = name
-            .strip_prefix("P99LoginProxy-")
-            .context("Unexpected proxy asset")?;
-        let (version, platform) = if let Some(version) = inner.strip_suffix("-x86_64.AppImage") {
-            (version, Some(false))
-        } else if let Some(mac) = inner
-            .strip_suffix(".dmg")
-            .or_else(|| inner.strip_suffix(".app.tar.gz"))
-        {
-            (mac.split('-').next().unwrap_or_default(), None)
-        } else if let Some(zip) = inner.strip_suffix(".zip") {
-            if let Some((version, extra)) = zip.split_once('-')
-                && (extra.starts_with("macos") || extra.starts_with("darwin"))
-            {
-                (version, None)
-            } else {
-                (zip, Some(true))
-            }
-        } else {
-            anyhow::bail!("Unexpected proxy asset")
-        };
-        crate::trust::validate_release(version, "stable")?;
-        ensure!(
-            Version::parse(version)? >= Version::parse(VERSION)?,
-            "Older proxy release"
-        );
-        if let Some(zip) = platform {
-            ensure!(!seen[zip as usize], "Duplicate proxy asset");
-            seen[zip as usize] = true;
-        }
-        if platform == Some(windows) {
-            result = Some(Package {
-                version: version.into(),
-                name: name.into(),
-                digest: hash.into(),
-            });
-        }
-        ensure!(
-            shared_version
-                .replace(version)
-                .is_none_or(|previous| previous == version),
-            "Mismatched proxy versions"
-        );
-    }
+    let mut lines = std::str::from_utf8(sums)?.lines();
+    let zip = checksum(lines.next().context("Missing proxy ZIP")?)?;
+    let version = zip
+        .1
+        .strip_prefix("P99LoginProxy-")
+        .and_then(|name| name.strip_suffix(".zip"))
+        .context("Unexpected proxy ZIP")?;
+    crate::trust::validate_release(version, "stable")?;
     ensure!(
-        seen == [true, true],
-        "Expected both official proxy checksums"
+        Version::parse(version)? >= Version::parse(VERSION)?,
+        "Older proxy release"
     );
-    result.context("Missing platform package")
+    let linux = checksum(lines.next().context("Missing proxy AppImage")?)?;
+    ensure!(
+        linux.1 == format!("P99LoginProxy-{version}-x86_64.AppImage"),
+        "Unexpected proxy AppImage"
+    );
+    if let Some(line) = lines.next() {
+        ensure!(
+            checksum(line)?.1 == format!("P99LoginProxy-{version}-universal.dmg"),
+            "Unexpected proxy disk image"
+        );
+        ensure!(lines.next().is_none(), "Extra proxy checksum");
+    }
+    let (hash, name) = if windows { zip } else { linux };
+    Ok(Package {
+        version: version.into(),
+        name: name.into(),
+        digest: hash.into(),
+    })
 }
 
 fn latest(rate: Option<u64>, control: &Control<'_>) -> Result<Option<Package>> {

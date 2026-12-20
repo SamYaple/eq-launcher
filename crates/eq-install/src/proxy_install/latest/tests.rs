@@ -141,45 +141,44 @@ fn receipt_version_check_detects_changes_and_cancellation() -> Result<()> {
 
 #[test]
 fn release_checksums_are_exact_and_stable() -> Result<()> {
-    let known = release()?;
-    let sums = format!(
-        "{}  P99LoginProxy-2.0.1.zip\n{}  P99LoginProxy-2.0.1-x86_64.AppImage\n",
-        "a".repeat(64),
-        "b".repeat(64)
-    );
-    assert_eq!(parse(sums.as_bytes(), true)?.digest, "a".repeat(64));
-    assert_eq!(parse(sums.as_bytes(), false)?.digest, "b".repeat(64));
-    let mac = format!(
-        "{}  P99LoginProxy-2.0.1-macos-universal.dmg\n",
-        "c".repeat(64)
-    );
-    let all = format!("{mac}{sums}");
-    assert_eq!(parse(all.as_bytes(), true)?.digest, "a".repeat(64));
-    assert_eq!(parse(all.as_bytes(), false)?.digest, "b".repeat(64));
-    assert!(parse(format!("{mac}{all}").as_bytes(), true).is_err());
-    assert!(parse(all.replacen("2.0.1", "2.0.2", 1).as_bytes(), false).is_err());
-    assert!(
-        parse(
-            format!("{}\n{mac}", sums.lines().next().unwrap()).as_bytes(),
-            true
-        )
-        .is_err()
-    );
-    assert!(parse(all.replace("macos", "../macos").as_bytes(), true).is_err());
-    assert_eq!(
-        parse(sums.as_bytes(), cfg!(windows))?.name,
-        known.package.name
-    );
+    let zip = format!("{}  P99LoginProxy-2.0.1.zip\n", "a".repeat(64));
+    let linux = format!("{}  P99LoginProxy-2.0.1-x86_64.AppImage\n", "b".repeat(64));
+    let mac = format!("{}  P99LoginProxy-2.0.1-universal.dmg\n", "c".repeat(64));
+    let sums = format!("{zip}{linux}");
+    let all = format!("{sums}{mac}");
+    for list in [&sums, &all] {
+        let win = parse(list.as_bytes(), true)?;
+        assert_eq!(win.name, "P99LoginProxy-2.0.1.zip");
+        assert_eq!(win.digest, "a".repeat(64));
+        let app = parse(list.as_bytes(), false)?;
+        assert_eq!(app.name, "P99LoginProxy-2.0.1-x86_64.AppImage");
+        assert_eq!(app.digest, "b".repeat(64));
+    }
+    let next = all.replace("2.0.1", "2.0.2");
+    assert_eq!(parse(next.as_bytes(), true)?.version, "2.0.2");
     for invalid in [
         sums.replace("2.0.1", "2.0.0"),
         sums.replace("2.0.1", "2.0.2-rc.1"),
         sums.replacen("2.0.1", "2.0.2", 1),
-        sums.replace("-x86_64.AppImage", ".zip"),
         sums.replace("P99LoginProxy", "../proxy"),
         sums.replace("aaa", "zzz"),
+        format!("{zip}{mac}"),
+        format!("{linux}{zip}"),
+        format!("{zip}{zip}"),
+        format!("{sums}{linux}"),
+        format!("{mac}{sums}"),
+        format!("{all}{mac}"),
+        format!("{sums}{}", mac.replace("2.0.1", "2.0.2")),
+        all.replace("universal.dmg", "macos-universal.dmg"),
+        all.replace("universal.dmg", "darwin.zip"),
+        all.replace("universal.dmg", "universal.app.tar.gz"),
+        all.replace("ccc", "CCC"),
+        all.replace("  P99", " P99"),
         format!("{sums}extra\n"),
     ] {
-        assert!(parse(invalid.as_bytes(), true).is_err());
+        for windows in [true, false] {
+            assert!(parse(invalid.as_bytes(), windows).is_err(), "{invalid}");
+        }
     }
     Ok(())
 }
