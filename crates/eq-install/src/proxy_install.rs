@@ -1,20 +1,18 @@
 //! Verified, first-time installation of the pinned proxy release. The approved
 //! destination must remain absent. No command is executed by this module.
+#[cfg(test)]
+use crate::github::permitted;
 use crate::titanium::fetch::Pace;
 use crate::{Control, fingerprint, manifest::validate_path, space, transfers::Settings};
 use anyhow::{Context, Result, ensure};
-use reqwest::{
-    StatusCode, Url,
-    blocking::{Client, Response},
-    header, redirect,
-};
+#[cfg(test)]
+use reqwest::Url;
 use same_file::Handle;
 use std::{
     fs::{self, File},
     io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, atomic::Ordering},
-    time::Duration,
 };
 use zip::{CompressionMethod, ZipArchive};
 
@@ -229,70 +227,8 @@ fn prepare(destination: &Path, local: Option<&Path>, release: Release) -> Result
     Ok(plan)
 }
 
-fn permitted(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && matches!(
-            url.host_str(),
-            Some(
-                "github.com"
-                    | "release-assets.githubusercontent.com"
-                    | "objects.githubusercontent.com"
-            )
-        )
-}
-
-fn request(asset: &Asset) -> Result<Response> {
-    #[allow(
-        deprecated,
-        reason = "Use the same configured TLS provider as the other launcher downloads"
-    )]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .referer(false)
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
-        .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(25))
-        .redirect(redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() <= 5 && permitted(attempt.url()) {
-                attempt.follow()
-            } else {
-                attempt.error("Refused proxy package redirect")
-            }
-        }))
-        .build()?;
-    let response = client
-        .get(format!("{RELEASE}/{}", asset.name))
-        .header(header::ACCEPT_ENCODING, "identity")
-        .send()
-        .map_err(|e| e.without_url())?;
-    ensure!(
-        response.status() == StatusCode::OK,
-        "Proxy package download returned HTTP {}",
-        response.status()
-    );
-    let headers = response.headers();
-    ensure!(
-        !headers.contains_key(header::CONTENT_RANGE)
-            && headers
-                .get(header::CONTENT_ENCODING)
-                .is_none_or(|v| v == "identity"),
-        "Unexpected proxy response encoding or range"
-    );
-    if let Some(length) = headers.get(header::CONTENT_LENGTH) {
-        ensure!(
-            length.to_str()?.parse::<u64>()? == asset.size,
-            "Unexpected proxy package length"
-        );
-    }
-    Ok(response)
+fn request(asset: &Asset) -> Result<reqwest::blocking::Response> {
+    crate::github::request(&format!("{RELEASE}/{}", asset.name), asset.size, true)
 }
 
 fn active(control: &Control<'_>) -> Result<()> {

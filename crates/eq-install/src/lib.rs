@@ -6,6 +6,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 pub mod allow;
+mod github;
 pub mod installation;
 pub mod manifest;
 pub mod packs;
