@@ -12,6 +12,14 @@ use std::{
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Stay,
+    Files,
+    Change,
+    Install,
+}
+
 enum Review {
     Settings(sso::Executable),
     Background(sso::Settings),
@@ -38,14 +46,28 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn show(&mut self, root: &Path) {
+        self.enter(root);
+        self.updates.open(&self.root);
+    }
+
+    /// Restore a remembered installation without contacting the update site.
+    pub fn resume(&mut self, root: &Path) {
+        self.enter(root);
+        self.updates.resume(&self.root);
+    }
+
+    fn enter(&mut self, root: &Path) {
         if self.root != root {
             *self = Self {
                 root: root.to_owned(),
                 ..Default::default()
             };
         }
-        self.updates.open(&self.root);
         self.updating = false;
         self.visible = true;
         self.ready = false;
@@ -387,13 +409,13 @@ impl Session {
         });
     }
 
-    pub fn draw(&mut self, ui: &mut Ui) {
+    pub fn draw(&mut self, ui: &mut Ui, health: &str) -> Action {
         self.poll(ui.ctx());
         let setup_open = self.setup.is_some();
         let enabled = self.review.is_none() && !self.active();
-        let can_go_back =
-            enabled && !self.updating && !self.setup.as_ref().is_some_and(Setup::busy);
+        let can_navigate = enabled && !self.updating;
         let mut back = false;
+        let mut action = Action::Stay;
         ui.horizontal(|ui| {
             ui.heading(if setup_open {
                 "Proxy setup"
@@ -401,14 +423,27 @@ impl Session {
                 "Play EverQuest"
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if setup_open {
-                    "Back to Play"
+                if let Some(setup) = &self.setup {
+                    back = ui
+                        .add_enabled(
+                            can_navigate && !setup.busy(),
+                            egui::Button::new("Back to Play"),
+                        )
+                        .clicked();
                 } else {
-                    "Back to launcher"
-                };
-                back = ui
-                    .add_enabled(can_go_back, egui::Button::new(label))
-                    .clicked();
+                    ui.add_enabled_ui(can_navigate, |ui| {
+                        ui.menu_button("More", |ui| {
+                            if ui.button("Change game folder…").clicked() {
+                                action = Action::Change;
+                                ui.close();
+                            }
+                            if ui.button("New Titanium install…").clicked() {
+                                action = Action::Install;
+                                ui.close();
+                            }
+                        });
+                    });
+                }
             });
         });
         Self::path_line(ui, &self.root);
@@ -421,21 +456,40 @@ impl Session {
             } else if back && !setup.busy() {
                 self.setup = None;
             }
-            return;
+            return Action::Stay;
         }
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Installation health");
+                ui.add_sized(
+                    [(ui.available_width() - 118.).max(30.), 28.],
+                    egui::Label::new(egui::RichText::new(health).color(MUTED))
+                        .truncate()
+                        .halign(egui::Align::Min),
+                )
+                .on_hover_text(health);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(can_navigate, egui::Button::new("Check files…"))
+                        .clicked()
+                    {
+                        action = Action::Files;
+                    }
+                });
+            });
+        });
         // The header reflects the last frame. Check this frame's exclusive
-        // update state before acting on Back or enabling launch controls.
+        // update state before navigating or enabling launch controls.
         self.updating = enabled
             && self
                 .updates
                 .draw(ui, &self.root, self.proxy_child.is_none());
         if self.updating {
             self.ready = false;
-            return;
+            return Action::Stay;
         }
-        if back {
-            self.visible = false;
-            return;
+        if can_navigate && action != Action::Stay {
+            return action;
         }
         ui.add_enabled_ui(enabled, |ui| {
             card(ui, |ui| self.client_ui(ui));
@@ -453,5 +507,6 @@ impl Session {
             self.message = None;
         }
         self.confirm(ui.ctx());
+        Action::Stay
     }
 }

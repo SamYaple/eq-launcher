@@ -5,6 +5,26 @@ use super::*;
 use egui::Key::{Enter, Tab};
 use std::{fs, process::Command};
 
+#[test]
+fn resume_shows_play_without_restoring_readiness_or_starting_a_launch() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut session = Session::default();
+    session.resume(root.path());
+    session.ready = true;
+    session.resume(root.path());
+    assert!(session.visible && !session.ready);
+    assert_eq!(session.root(), root.path());
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.set_width(545.);
+        assert_eq!(session.draw(ui, "Not checked yet"), Action::Stay);
+    });
+    output.textures_delta.clear();
+    assert!(!session.active() && session.review.is_none() && session.proxy_child.is_none());
+    assert_eq!(fs::read_dir(root.path())?.count(), 0);
+    Ok(())
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     session: Session,
