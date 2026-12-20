@@ -1,9 +1,12 @@
-//! Preview and apply verified additions from an explicitly chosen donor.
+//! Preview and apply verified files from an explicitly chosen donor.
 //!
-//! Call [preview] again after interruption. Files already published are checked
-//! like any other installed file. Existing files are never overwritten or
-//! deleted, even during recovery. A killed process may leave a reserved
-//! .eq-launcher-*.part file. Never trust or automatically delete such files.
+//! [preview] only adds missing assets. [preview_with_replacements] additionally
+//! identifies damaged managed data for separate, explicit review. Preserve the
+//! original in a private backup before each approved atomic replacement.
+//!
+//! After an interruption call [pending], rescan and preview again. Already
+//! verified files require no further writes. A journal never grants approval.
+//! Keep backups and orphaned scratch files for manual review.
 //!
 //! Use trusted, quiescent local target directories. Path checks reject links
 //! and ordinary concurrent changes, but cannot sandbox a hostile process
@@ -16,12 +19,13 @@
 //! approval. A new selection or a reconnected share needs a new preview.
 
 use crate::{
-    Control, Entry, Finding, Selection, State, allow::Rules, hash_file, manifest::validate_path,
+    Control, Entry, Finding, Fingerprint, Kind, Selection, State, allow::Rules, hash_file,
+    manifest::validate_path,
 };
 use anyhow::{Context, Result, ensure};
 use same_file::Handle;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File, Metadata},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -29,6 +33,8 @@ use std::{
 };
 
 pub mod graphics;
+mod recovery;
+pub use recovery::{pending, pending_with_control};
 pub mod torrent;
 
 #[cfg(test)]
@@ -200,6 +206,9 @@ pub struct Plan {
     target: Root,
     donor: Root,
     additions: Vec<Entry>,
+    replacements: Vec<Entry>,
+    before: HashMap<String, Fingerprint>,
+    backup_bytes: u64,
     bytes: u64,
     unresolved: Vec<String>,
     space_error: Option<String>,
@@ -222,7 +231,17 @@ impl Plan {
         &self.additions
     }
 
-    /// Content bytes to add, excluding filesystem overhead.
+    /// Existing data assets requiring separate, explicit replacement approval.
+    pub fn replacements(&self) -> &[Entry] {
+        &self.replacements
+    }
+
+    /// Original bytes retained in the recovery folder.
+    pub fn backup_bytes(&self) -> u64 {
+        self.backup_bytes
+    }
+
+    /// Total new content bytes, including replacements and excluding backups.
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -303,29 +322,109 @@ fn target_action(
     control: &Control<'_>,
     rules: Option<&Rules>,
 ) -> Action {
+    target_candidate(target, entry, control, rules, false).0
+}
+
+// A custom map, skin, settings file or executable is never a replacement
+// candidate, even under a misclassified local manifest.
+fn replaceable(entry: &Entry) -> bool {
+    let path = entry.path.to_ascii_lowercase();
+    entry.kind == Kind::Required
+        && !protected(&path)
+        && !path.split('/').any(|component| {
+            matches!(
+                component
+                    .split(['.', '_', ' ', '-'])
+                    .next()
+                    .unwrap_or_default(),
+                "maps"
+                    | "uifiles"
+                    | "graphics"
+                    | "skins"
+                    | "backup"
+                    | "backups"
+                    | "titanium"
+                    | "account"
+                    | "accounts"
+                    | "cache"
+                    | "character"
+                    | "characters"
+                    | "config"
+                    | "credential"
+                    | "credentials"
+                    | "eqclient"
+                    | "eqhost"
+                    | "eqlog"
+                    | "launcher"
+                    | "log"
+                    | "logs"
+                    | "password"
+                    | "passwords"
+                    | "player"
+                    | "players"
+                    | "private"
+                    | "profile"
+                    | "profiles"
+                    | "saved"
+                    | "screenshot"
+                    | "screenshots"
+                    | "setting"
+                    | "settings"
+                    | "userdata"
+                    | "user"
+                    | "users"
+            )
+        })
+        && (matches!(
+            path.rsplit_once('.').map(|(_, ext)| ext),
+            Some(
+                "eqg"
+                    | "s3d"
+                    | "wld"
+                    | "wav"
+                    | "mp3"
+                    | "dat"
+                    | "xmi"
+                    | "eff"
+                    | "lit"
+                    | "zon"
+                    | "ter"
+                    | "mod"
+                    | "lay"
+                    | "emt"
+            )
+        ) || matches!(
+            path.as_str(),
+            "spells_us.txt" | "eqstr_us.txt" | "dbstr_us.txt"
+        ))
+}
+
+fn target_candidate(
+    target: &Root,
+    entry: &Entry,
+    control: &Control<'_>,
+    rules: Option<&Rules>,
+    replace: bool,
+) -> (Action, Option<Fingerprint>) {
+    let skip = |reason| (Action::Skip(reason), None);
     if crate::scan::local_setting(&entry.path) {
-        return Action::Keep;
+        return (Action::Keep, None);
     }
-    // Report only manifest-relative paths. OS errors may expose private paths.
     let installed = match target.size(entry, false) {
         Ok(size) => size,
-        Err(e) if e.is::<std::io::Error>() => {
-            return Action::Skip("installation path is unreadable");
-        }
-        Err(_) => {
-            return Action::Skip("installation path contains a link or conflicting file type");
-        }
+        Err(e) if e.is::<std::io::Error>() => return skip("installation path is unreadable"),
+        Err(_) => return skip("installation path contains a link or conflicting file type"),
     };
     if let Some(size) = installed {
         const SIZE: &str = "installed size differs, file preserved";
-        if size != entry.size && rules.is_none() {
-            return Action::Skip(SIZE);
+        if size != entry.size && rules.is_none() && !replace {
+            return skip(SIZE);
         }
         let Ok(actual) = crate::fingerprint(&target.path.join(&entry.path), control) else {
-            return Action::Skip("installed file is unreadable, file preserved");
+            return skip("installed file is unreadable, file preserved");
         };
         if actual.size == entry.size && actual.sha256 == entry.sha256 {
-            return Action::Keep;
+            return (Action::Keep, None);
         }
         let (state, reason) = if actual.size == entry.size {
             (
@@ -339,24 +438,23 @@ fn target_action(
             r.allows(&Finding {
                 path: entry.path.clone(),
                 state,
-                actual: Some(actual),
+                actual: Some(actual.clone()),
             })
         }) {
-            return Action::Keep;
+            return (Action::Keep, None);
         }
-        return Action::Skip(reason);
+        if replace && replaceable(entry) {
+            return (Action::Add, Some(actual));
+        }
+        return skip(reason);
     }
     if protected(&entry.path) {
-        return Action::Skip("missing, protected path or unsupported file type");
+        return skip("missing, protected path or unsupported file type");
     }
-    Action::Add
+    (Action::Add, None)
 }
 
-fn decide(plan: &Plan, entry: &Entry, control: &Control<'_>, rules: Option<&Rules>) -> Action {
-    match target_action(&plan.target, entry, control, rules) {
-        Action::Add => {}
-        other => return other,
-    }
+fn donor_action(plan: &Plan, entry: &Entry, control: &Control<'_>) -> Action {
     let size = match plan.donor.size(entry, false) {
         Ok(Some(size)) => size,
         Ok(None) => return Action::Skip("missing from both installation and source"),
@@ -403,6 +501,45 @@ pub fn preview_with_exceptions(
     control: &Control<'_>,
     config: Option<&Path>,
 ) -> Result<Plan> {
+    preview_impl(target, donor, selected, control, config, false)
+}
+
+/// Also propose reviewed replacements for managed assets with verified donor
+/// bytes. Show [Plan::replacements] before requesting explicit approval.
+pub fn preview_with_replacements(
+    target: &Path,
+    donor: &Path,
+    selected: &Selection,
+    control: &Control<'_>,
+    config: Option<&Path>,
+) -> Result<Plan> {
+    preview_impl(target, donor, selected, control, config, true)
+}
+
+fn load_rules(
+    config: Option<&Path>,
+    target: &Path,
+    selected: &Selection,
+    replace: bool,
+) -> Result<Option<Rules>> {
+    let loaded = config
+        .map(|path| Rules::load(path, target, selected))
+        .transpose();
+    if replace {
+        loaded.context("Cannot check allowed differences for replacement")
+    } else {
+        Ok(loaded.unwrap_or(None))
+    }
+}
+
+fn preview_impl(
+    target: &Path,
+    donor: &Path,
+    selected: &Selection,
+    control: &Control<'_>,
+    config: Option<&Path>,
+    replace: bool,
+) -> Result<Plan> {
     check_cancel(control)?;
     ensure!(
         !selected.revision.trim().is_empty()
@@ -411,7 +548,7 @@ pub fn preview_with_exceptions(
         "incomplete selection"
     );
     let target = Root::open(target).context("cannot open target")?;
-    let rules = config.and_then(|p| Rules::load(p, &target.path, selected).ok());
+    let rules = load_rules(config, &target.path, selected, replace)?;
     let donor = Root::open(donor).context("cannot open donor")?;
     ensure!(
         !target.contains(&donor)? && !donor.contains(&target)?,
@@ -421,6 +558,9 @@ pub fn preview_with_exceptions(
         target,
         donor,
         additions: vec![],
+        replacements: vec![],
+        before: HashMap::new(),
+        backup_bytes: 0,
         bytes: 0,
         unresolved: vec![],
         space_error: None,
@@ -441,7 +581,12 @@ pub fn preview_with_exceptions(
             paths.insert(entry.path.to_ascii_lowercase()),
             "duplicate or excluded selection path"
         );
-        let decision = decide(&plan, entry, control, rules.as_ref());
+        let (action, before) =
+            target_candidate(&plan.target, entry, control, rules.as_ref(), replace);
+        let decision = match action {
+            Action::Add => donor_action(&plan, entry, control),
+            other => other,
+        };
         check_cancel(control)?;
         match decision {
             Action::Add => {
@@ -449,9 +594,23 @@ pub fn preview_with_exceptions(
                     .bytes
                     .checked_add(entry.size)
                     .context("plan size overflow")?;
-                plan.additions.push(entry.clone());
+                if let Some(original) = before {
+                    plan.backup_bytes = plan
+                        .backup_bytes
+                        .checked_add(original.size)
+                        .context("backup size overflow")?;
+                    plan.before.insert(entry.path.clone(), original);
+                    plan.replacements.push(entry.clone());
+                } else {
+                    plan.additions.push(entry.clone());
+                }
             }
             Action::Keep => (),
+            Action::Skip(why) if before.is_some() => plan.unresolved.push(format!(
+                "{}: original preserved, {}",
+                entry.path,
+                why.strip_prefix("missing, ").unwrap_or(why)
+            )),
             Action::Skip(why) => plan.unresolved.push(format!("{}: {why}", entry.path)),
         }
         (control.progress)(i + 1, selected.files.len());
@@ -461,7 +620,7 @@ pub fn preview_with_exceptions(
         .check()
         .context("source folder unavailable or changed during preview")?;
     plan.target.check()?;
-    match crate::space::check_additions(&plan.target.path, &plan.additions) {
+    match recovery::budget(&plan) {
         Ok(budgets) => plan.budgets = budgets,
         Err(error) => plan.space_error = Some(format!("{error:#}")),
     }
@@ -488,66 +647,10 @@ fn copy_exact(
     Ok(())
 }
 
-fn install(plan: &Plan, entry: &Entry, control: &Control<'_>) -> Result<()> {
-    check_cancel(control)?;
-    plan.donor
-        .check()
-        .context("source folder unavailable or changed since preview")?;
-    plan.target.check()?;
-    // A second process may have consumed space since the full preflight.
-    crate::space::check_additions(&plan.target.path, std::slice::from_ref(entry))?;
-    ensure!(
-        plan.donor.size(entry, false)? == Some(entry.size),
-        "donor changed since preview"
-    );
-    let input = File::open(plan.donor.path.join(&entry.path))?;
-    check_mounts(&plan.target, entry)?;
-    ensure!(
-        plan.target.size(entry, true)?.is_none(),
-        "target changed since preview"
-    );
-
-    let destination = plan.target.path.join(&entry.path);
-    let mut staged = tempfile::Builder::new()
-        .prefix(".eq-launcher-")
-        .suffix(".part")
-        .tempfile_in(destination.parent().context("missing parent")?)?;
-    copy_exact(input, &mut staged, entry.size, control)?;
-    staged.as_file().sync_all()?;
-    ensure!(
-        hash_file(staged.path(), control)? == entry.sha256,
-        "staged checksum mismatch"
-    );
-    plan.target.check()?;
-    check_mounts(&plan.target, entry)?;
-    ensure!(
-        plan.target.size(entry, false)?.is_none(),
-        "target changed during staging"
-    );
-    check_cancel(control)?;
-    // Never replace a concurrent writer, even if it arrived after the check.
-    staged.persist_noclobber(destination).map_err(|e| e.error)?;
-    Ok(())
-}
-
-/// Apply an explicitly approved plan. Each file is committed independently.
-/// On error or cancellation previously verified additions remain in place.
-/// Preview again before retrying and run the scanner for a full post-check.
+/// Commit only the operations in an explicitly approved plan. A plan from
+/// [preview_with_replacements] requires approval of the exact replacements.
+/// Earlier completed files remain verified after cancellation. Run [pending]
+/// and preview again before retrying. Rescan the selection for a full report.
 pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
-    check_cancel(control)?;
-    if let Some(error) = plan.space_error() {
-        anyhow::bail!("{error}. Preview again after freeing space.");
-    }
-    plan.target.check()?;
-    for entry in &plan.additions {
-        check_cancel(control)?;
-        check_mounts(&plan.target, entry)?;
-    }
-    crate::space::check_additions(&plan.target.path, &plan.additions)?;
-    for (i, entry) in plan.additions.iter().enumerate() {
-        install(plan, entry, control)
-            .with_context(|| format!("could not install {}", entry.path))?;
-        (control.progress)(i + 1, plan.additions.len());
-    }
-    Ok(plan.additions.len())
+    recovery::apply(plan, control)
 }

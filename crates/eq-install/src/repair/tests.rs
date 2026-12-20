@@ -566,3 +566,213 @@ fn torrent_honors_only_installed_exceptions_and_cancellation() -> Result<()> {
     f.assert_empty();
     Ok(())
 }
+
+fn replacements(f: &Fixture, paths: &[&str]) -> Result<Plan> {
+    preview_with_replacements(&f.target, &f.donor, &selection(paths), &control(), None)
+}
+
+fn repair_folder(target: &Path) -> PathBuf {
+    fs::read_dir(target)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".eq-launcher-repair-")
+        })
+        .unwrap()
+}
+
+#[test]
+fn replacement_opt_in_verifies_and_retains_backups() -> Result<()> {
+    let f = Fixture::new();
+    let paths = ["missing.dat", "bad.s3d", "short.eqg"];
+    for path in paths {
+        fs::write(f.donor.join(path), b"abc")?;
+    }
+    fs::write(f.target.join(paths[1]), b"BAD")?;
+    fs::write(f.target.join(paths[2]), b"a")?;
+    let default = f.plan(&paths);
+    assert_eq!(default.additions().len(), 1);
+    assert!(default.replacements().is_empty());
+    assert_eq!(default.unresolved().len(), 2);
+    let plan = replacements(&f, &paths)?;
+    assert_eq!((plan.bytes(), plan.backup_bytes()), (9, 4));
+    assert_eq!(plan.replacements(), &selection(&paths).files[1..]);
+    assert!(plan.budgets()[0].required > default.budgets()[0].required);
+    assert_eq!(fs::read_dir(&f.target)?.count(), 2);
+    assert_eq!(apply(&plan, &control())?, 3);
+    assert!(pending(&f.target)?.is_empty());
+    let archive = repair_folder(&f.target);
+    assert_eq!(fs::read(archive.join("1.original"))?, b"BAD");
+    assert_eq!(fs::read(archive.join("2.original"))?, b"a");
+    assert!(archive.join("complete").is_file());
+    assert!(replacements(&f, &paths)?.replacements().is_empty());
+    for path in paths {
+        assert_eq!(fs::read(f.target.join(path))?, b"abc");
+        assert_eq!(fs::read(f.donor.join(path))?, b"abc");
+    }
+    fs::write(f.target.join(paths[1]), b"own")?;
+    assert!(apply(&plan, &control()).is_err());
+    assert_eq!(fs::read(f.target.join(paths[1]))?, b"own");
+    Ok(())
+}
+
+#[test]
+fn replacements_refuse_private_assets_customizations_and_exceptions() -> Result<()> {
+    let f = Fixture::new();
+    let paths = [
+        "allowed.dat",
+        "maps/custom.dat",
+        "uifiles/custom/skin.dat",
+        "settings.dat",
+        "logs/messages.dat",
+        "eqclient.ini",
+        "eqhost.txt",
+        "eqgame.exe",
+        "skin.xml",
+        "private.dat",
+        "character.dat",
+        "graphics/pack.s3d",
+    ];
+    for path in paths {
+        for root in [&f.donor, &f.target] {
+            fs::create_dir_all(root.join(path).parent().unwrap())?;
+        }
+        fs::write(f.donor.join(path), b"abc")?;
+        fs::write(f.target.join(path), b"own")?;
+    }
+    let config = f._tmp.path().join("allowed.json");
+    let selected = selection(&paths);
+    let mut rules = Rules::load(&config, &f.target, &selected)?;
+    let report = crate::scan::inspect(&f.target, &selected, &control())?;
+    let finding = report
+        .findings
+        .iter()
+        .find(|row| row.path == paths[0])
+        .unwrap();
+    rules.set(&[finding], true)?;
+    let review =
+        || preview_with_replacements(&f.target, &f.donor, &selected, &control(), Some(&config));
+    assert!(review()?.replacements().is_empty());
+    fs::write(&config, b"{")?;
+    assert!(review().is_err());
+    for path in paths {
+        assert_eq!(fs::read(f.target.join(path))?, b"own");
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_replacements_and_donor_changes_never_clobber_edits() -> Result<()> {
+    let f = Fixture::new();
+    let file = f.target.join("zone.s3d");
+    let donor = f.donor.join("zone.s3d");
+    fs::write(&file, b"old")?;
+    fs::write(&donor, b"abc")?;
+    let plan = replacements(&f, &["zone.s3d"])?;
+    fs::write(&file, b"own")?;
+    assert!(apply(&plan, &control()).is_err());
+    assert_eq!(fs::read(&file)?, b"own");
+    fs::write(&file, b"old")?;
+    fs::write(&donor, b"bad")?;
+    assert!(apply(&plan, &control()).is_err());
+    assert_eq!(fs::read(&file)?, b"old");
+    fs::write(&donor, b"abc")?;
+    fs::remove_file(&file)?;
+    assert!(apply(&plan, &control()).is_err());
+    assert!(!file.exists());
+    Ok(())
+}
+
+#[test]
+fn donor_disconnect_mid_plan_requires_fresh_review() -> Result<()> {
+    let f = Fixture::new();
+    let paths = ["first.dat", "second.dat"];
+    for path in paths {
+        fs::write(f.donor.join(path), b"abc")?;
+    }
+    fs::write(f.target.join(paths[1]), b"old")?;
+    let plan = replacements(&f, &paths)?;
+    let offline = f.donor.with_file_name("offline");
+    let ctl = Control {
+        cancel: &AtomicBool::new(false),
+        progress: &|done, total| {
+            assert_eq!((done, total), (1, 2));
+            fs::rename(&f.donor, &offline).unwrap();
+        },
+    };
+    assert!(apply(&plan, &ctl).is_err());
+    assert_eq!(pending(&f.target)?, [paths[1]]);
+    assert_eq!(fs::read(f.target.join(paths[1]))?, b"old");
+    assert_eq!(fs::read(offline.join(paths[0]))?, b"abc");
+    fs::rename(&offline, &f.donor)?;
+    let retry = replacements(&f, &paths)?;
+    assert!(retry.additions().is_empty());
+    assert_eq!(apply(&retry, &control())?, 1);
+    assert!(pending(&f.target)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn abrupt_repair_interruption_reconciles_by_verified_bytes() -> Result<()> {
+    if std::env::var_os("EQ_TEST_DONOR_CRASH").is_some() {
+        let root = std::env::current_dir()?;
+        let plan = preview_with_replacements(
+            &root.join("target folder"),
+            &root.join("source folder"),
+            &selection(&["zone.s3d"]),
+            &control(),
+            None,
+        )?;
+        apply(&plan, &control())?;
+        panic!("Expected a hard exit");
+    }
+    for phase in ["journal", "staged", "backup", "published"] {
+        let f = Fixture::new();
+        let file = f.target.join("zone.s3d");
+        fs::write(&file, b"old")?;
+        fs::write(f.donor.join("zone.s3d"), b"abc")?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "repair::tests::abrupt_repair_interruption_reconciles_by_verified_bytes",
+            ])
+            .env("EQ_TEST_DONOR_CRASH", phase)
+            .current_dir(f._tmp.path())
+            .output()?
+            .status;
+        assert_eq!(status.code(), Some(73), "{phase}");
+        let archive = repair_folder(&f.target);
+        assert!(archive.join("journal.json").is_file());
+        if matches!(phase, "backup" | "published") {
+            assert_eq!(fs::read(archive.join("0.original"))?, b"old");
+        }
+        if phase == "published" {
+            assert_eq!(fs::read(&file)?, b"abc");
+            assert!(pending(&f.target)?.is_empty());
+        } else {
+            assert_eq!(fs::read(&file)?, b"old");
+            assert_eq!(pending(&f.target)?, ["zone.s3d"]);
+            let retry = replacements(&f, &["zone.s3d"])?;
+            assert_eq!(apply(&retry, &control())?, 1);
+            assert!(pending(&f.target)?.is_empty());
+        }
+        assert_eq!(fs::read(file)?, b"abc");
+    }
+    Ok(())
+}
+
+#[test]
+fn forged_journal_is_never_an_instruction() -> Result<()> {
+    let f = Fixture::new();
+    let folder = f.target.join(".eq-launcher-repair-test");
+    fs::create_dir(&folder)?;
+    let journal = serde_json::json!({"version":1,"files":selection(&["../outside.dat"]).files,"originals":{}});
+    fs::write(folder.join("journal.json"), serde_json::to_vec(&journal)?)?;
+    assert!(pending(&f.target).is_err());
+    assert!(!f._tmp.path().join("outside.dat").exists());
+    assert!(folder.join("journal.json").is_file());
+    Ok(())
+}
