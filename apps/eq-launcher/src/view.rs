@@ -114,8 +114,41 @@ fn display_path(path: &str) -> String {
 }
 
 pub fn repair_issues(ui: &mut Ui, plan: &Plan) {
-    let missing = plan.additions();
-    let skipped = plan.unresolved();
+    file_issues(ui, plan.additions(), plan.unresolved());
+    if !plan.additions().is_empty() {
+        storage(ui, plan.budgets(), plan.space_error());
+    }
+}
+
+pub fn torrent_issues(ui: &mut Ui, preview: &mut crate::torrents::Preview) {
+    let plan = &preview.plan;
+    file_issues(ui, plan.additions(), plan.unresolved());
+    if !plan.additions().is_empty() {
+        ui.label(format!(
+            "{} torrent layers · {:.1} MB of files",
+            preview.layers,
+            plan.bytes() as f64 / 1e6
+        ));
+        storage(ui, plan.budgets(), plan.space_error());
+        ui.label(preview.names.join(", "));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("This download");
+            ui.add(
+                egui::DragValue::new(&mut preview.settings.max_download_mb_per_sec)
+                    .range(0..=u32::MAX / 1_000_000)
+                    .suffix(" MB/s"),
+            );
+            ui.label("0 means unlimited");
+            ui.add(
+                egui::DragValue::new(&mut preview.settings.max_torrent_connections)
+                    .range(1..=eq_install::transfers::MAX_CONNECTIONS)
+                    .suffix(" peers"),
+            );
+        });
+    }
+}
+
+fn file_issues(ui: &mut Ui, missing: &[eq_install::Entry], skipped: &[String]) {
     ui.strong("Repair preview");
     ui.label("No changes yet. Existing files will stay in place.");
     if missing.is_empty() && skipped.is_empty() {
@@ -149,8 +182,32 @@ pub fn repair_issues(ui: &mut Ui, plan: &Plan) {
                         .on_hover_text(line);
                 }
             });
-        storage(ui, plan.budgets(), plan.space_error());
     }
+}
+
+pub fn confirm_torrent(
+    ctx: &egui::Context,
+    preview: &crate::torrents::Preview,
+    target: &Path,
+) -> Option<bool> {
+    confirmation(ctx, "Download and repair", |ui| {
+        let plan = &preview.plan;
+        ui.heading("Download missing files?");
+        ui.label(format!(
+            "Add {} files ({:.1} MB) from {} public torrents. Existing files will stay in place.",
+            plan.additions().len(),
+            plan.bytes() as f64 / 1e6,
+            preview.layers
+        ));
+        ui.label(display_path(&target.display().to_string()));
+        ui.label("The tracker, DHT and peers can see your IP address and which torrents you request. The launcher exchanges torrent metadata and does not upload game files.");
+        if !plan.unresolved().is_empty() {
+            ui.colored_label(
+                GOLD,
+                format!("{} issues will remain unresolved.", plan.unresolved().len()),
+            );
+        }
+    })
 }
 
 pub fn confirm_repair(

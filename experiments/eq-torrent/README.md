@@ -1,7 +1,7 @@
-# Torrent metadata checks and private repair experiment
+# Torrent metadata checks and download-only repair
 
-This standalone Rust crate tests a download-only path with synthetic peers on
-127.0.0.1. It cannot join a public swarm. Tests use disposable directories and
+This Rust crate offers a public download path after explicit approval and
+a separate private mode restricted to loopback. Tests use disposable directories and
 a small independent TCP peer. They exercise selection across shared pieces,
 an unsolicited piece request, a peer-exchange referral, cancellation, a live
 one-connection cap, configuration limits and invalid input. No game data or
@@ -41,17 +41,35 @@ noncanonical bencoding. Changing visibility changes the infohash and requires
 a newly trusted catalog pin. Neither verification mode contacts a tracker.
 
 In Rust, use `Release::verify_public_files` for public catalogs and
-`Release::verify_files` for private ones. Only the latter format is
-eligible for loopback transfers. Public metadata cannot enter the prototype
-engine because private mode is what suppresses peer exchange.
+`Release::verify_files` for private ones. Neither starts a download.
 
 ## Integration contract
 
 Use `layers::Release::authenticate` with a trusted external SHA-256 pin for
 the complete catalog, then pass `release.catalog().available()` to
-`eq_install::repair::torrent::preview`. After approval call `release.prepare`
-on a worker with the plan, transfer settings, control and a callback returning
-borrowed local metainfo and fixed loopback peers for each requested layer.
+`eq_install::repair::torrent::preview`. After approval call a preparation
+method on a synchronous worker with the plan, transfer settings, control
+and a callback returning borrowed local metainfo and peers per layer.
+
+- `release.prepare` requires private metadata and fixed IPv4 loopback peers.
+- `release.prepare_public` requires public metadata and explicit approval
+  for public discovery. Supply `Source { metainfo, peers: &[] }` for normal
+  discovery or pass approved IPv4 seed addresses in addition. LAN seeds do
+  not disable external discovery. The tracker and public peers can see the
+  caller's IP and which layer is requested. Public protocol messages can
+  include peer addresses and torrent metadata. No file pieces are uploaded.
+
+The public worker makes one HTTPS announce per nonempty download, with an
+eight-second timeout, no redirects and a 64 KiB response limit. It requests
+compact IPv4 peers, announces the whole layer size and uses the engine's
+fallback port 4240 without opening a peer listener. Compact tracker responses
+cannot distinguish the caller from another peer on the same port. The worker
+therefore ignores port 4240 in tracker replies only, even for real seeds.
+Use a different seed port or supply a trusted peer explicitly. After lookup
+the worker sends a best-effort stopped event with a one-second timeout.
+An empty or unavailable tracker leaves the caller's optional
+peers, memory-only DHT and peer exchange available. Public DHT uses UDP.
+
 All sources must stay in memory until the call returns. The worker checks
 every selected torrent before connecting, downloads serially to one private
 stage, then checks file hashes with the normal donor preview. Progress reports
@@ -62,7 +80,7 @@ The worker never applies on its own. Dropping the result discards the stage.
 Get a new preview after failure or cancellation because the staging parent
 may now exist. Keep the private tree free of concurrent modifications.
 
-## Single-layer transport
+## Private single-layer transport
 
 - Call `download` on a synchronous worker, once per layer, with a new, empty,
   trusted, private staging folder on each call. Do not point it at a game
@@ -82,7 +100,8 @@ may now exist. Keep the private tree free of concurrent modifications.
   ordinary allocation and directory overhead. Unselected bytes within a
   shared piece stay in memory. Scratch for these incomplete pieces is capped
   at 64 MiB and recycled after verification. This bound excludes engine and
-  network buffers. Transfer size includes whole overlapping pieces and retries.
+  network buffers. Up to 16 active stage file handles are reused per torrent.
+  Transfer size includes whole overlapping pieces and retries.
 - Limits apply to a single active torrent. Choose 1–1000 concurrent peers and
   0–4294 decimal MB/s. Zero rate means unlimited. The token bucket paces piece
   requests in bytes per second and allows bursts. Larger values cannot fit
@@ -90,15 +109,13 @@ may now exist. Keep the private tree free of concurrent modifications.
   times out after 45 seconds.
 - [librqbit 9.1.0](https://docs.rs/crate/librqbit/9.1.0) is Apache-2.0.
   Keep its `disable-upload` feature and runtime flag enabled together.
-  Both tracker flags, DHT, local discovery and the inbound peer listener are
-  disabled. Private metadata suppresses incoming and outgoing peer exchange
+  Both internal tracker flags, local discovery and the inbound peer listener
+  stay disabled in both modes. Private mode also disables DHT, peer exchange
   and metadata serving. BitTorrent handshake and control frames are still
   exchanged. The dependency binds an idle UDP tracker-response socket on an
   ephemeral port even when no trackers are configured.
 
-For workspace integration, move this crate into the workspace, remove the
-standalone `[workspace]`, local profile and separate lockfile, add its path
-to workspace members and the consuming crate's dependencies, then refresh
-the workspace lockfile. Keep `librqbit-core` pinned with `librqbit` for the
+The launcher and engine share the workspace lockfile.
+Keep `librqbit-core` pinned with `librqbit` for the
 storage callback. Review the larger dependency graph, including AWS-LC via
 the engine's TLS and piece-hash features, before shipping.

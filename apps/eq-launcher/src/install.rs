@@ -197,7 +197,7 @@ impl Wizard {
                         egui::DragValue::new(&mut self.limits.max_torrent_connections)
                             .range(1..=transfers::MAX_CONNECTIONS),
                     );
-                    ui.colored_label(MUTED, "Connection limit for future torrent support");
+                    ui.colored_label(MUTED, "Maximum simultaneous peer connections");
                 });
             });
             field(ui, "Preferences", |ui| {

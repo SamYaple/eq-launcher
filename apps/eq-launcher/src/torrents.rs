@@ -1,0 +1,247 @@
+//! The pinned manifest defines visible options. Catalog membership determines
+//! which public swarms are needed, independently of the UI component names.
+use crate::Catalog;
+use anyhow::{Context, Result, ensure};
+use eq_install::{
+    Control, Selection,
+    repair::{
+        self,
+        torrent::{self, remote::Source},
+    },
+    transfers::{self, Settings},
+};
+use eq_torrent::layers::{self, Release};
+use std::{net::SocketAddr, path::Path};
+
+pub const NAME: &str = "Zones & packs";
+
+#[derive(Clone, Copy, Debug)]
+pub struct Bundle {
+    manifest: &'static [u8],
+    pin: &'static str,
+    files: &'static [(&'static str, &'static [u8])],
+}
+
+pub const BUNDLE: Option<Bundle> = include!(concat!(env!("OUT_DIR"), "/bundle.rs"));
+
+#[derive(Debug)]
+pub struct Preview {
+    pub plan: torrent::Plan,
+    pub layers: usize,
+    pub names: Vec<String>,
+    pub settings: Settings,
+    bundle: Bundle,
+}
+
+impl Bundle {
+    pub fn inventory(self) -> Result<Catalog> {
+        Catalog::load(self.manifest.to_vec(), NAME.into())
+    }
+
+    fn release(self, control: &Control<'_>) -> Result<Release> {
+        let data = Source::Bundled(self.files).catalog(self.pin, Settings::default(), control)?;
+        Release::authenticate(&data, self.pin)
+    }
+
+    pub fn preview(
+        self,
+        root: &Path,
+        staging: &Path,
+        selected: &Selection,
+        control: &Control<'_>,
+    ) -> Result<Preview> {
+        let release = self.release(control)?;
+        let catalog = release.catalog();
+        let plan = torrent::preview(
+            root,
+            staging,
+            selected,
+            catalog.available(),
+            control,
+            crate::review::config_path().ok().as_deref(),
+        )?;
+        let names = catalog
+            .group(plan.additions())?
+            .iter()
+            .map(|g| g.layer.id().to_owned())
+            .collect::<Vec<_>>();
+        let mut settings = transfers::load(&eq_install::transfer_settings_path()?)?;
+        // A saved HTTP limit can exceed the engine's 32-bit byte rate.
+        settings.max_download_mb_per_sec =
+            settings.max_download_mb_per_sec.min(u32::MAX / 1_000_000);
+        Ok(Preview {
+            plan,
+            layers: names.len(),
+            names,
+            settings,
+            bundle: self,
+        })
+    }
+}
+
+impl Preview {
+    pub fn apply(&self, control: &Control<'_>) -> Result<usize> {
+        self.download(self.settings, &[], control)
+    }
+
+    fn download(
+        &self,
+        settings: Settings,
+        peers: &[SocketAddr],
+        control: &Control<'_>,
+    ) -> Result<usize> {
+        self.plan.recheck()?;
+        let quiet = Control {
+            cancel: control.cancel,
+            progress: &|_, _| {},
+        };
+        let release = self.bundle.release(&quiet)?;
+        let data = Source::Bundled(self.bundle.files).selected(
+            release.catalog(),
+            self.plan.additions(),
+            settings,
+            &quiet,
+        )?;
+        ensure!(data.len() == self.layers, "Layer selection changed");
+        let verified = release.prepare_public(&self.plan, settings, control, |layer| {
+            Ok(layers::Source {
+                metainfo: data.get(layer.id()).context("Missing torrent")?,
+                peers,
+            })
+        })?;
+        repair::apply(verified.plan(), control)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eq_install::{State, scan};
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn preview_needs_confirmation_and_never_opens_peers() -> Result<()> {
+        // No .torrent file is present, even though the selection has a match.
+        const INDEX:&[u8]=br#"{"schema":1,"layers":[{"id":"base","version":"1","torrent":"base.torrent","sha256":"1111111111111111111111111111111111111111111111111111111111111111","infohash":"2222222222222222222222222222222222222222","files":[{"path":"classic.dat","component":"titanium","kind":"required","size":11,"sha256":"518e652f2e96cb49796457ebc8cfdc9e4f1fff2790162684c6d53465498dc1cd"}]}]}"#;
+        let bundle = Bundle {
+            manifest: include_bytes!("../../../manifests/demo.json"),
+            pin: "caa32be37f297407c5a8efba3696c397bef7819404398f8854d72d9273ccc903",
+            files: &[("catalog.json", INDEX)],
+        };
+        let dir = tempfile::tempdir()?;
+        let mut app = crate::Launcher::new()?;
+        app.enable_torrents(Some(bundle))?;
+        app.set_inventory(dir.path());
+        app.target = Some(dir.path().to_owned());
+        app.start(crate::Request::PreviewTorrent(bundle));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.job.is_some() {
+            ensure!(std::time::Instant::now() < deadline, "preview timed out");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.poll();
+        }
+        let preview = app
+            .ready_torrent()
+            .with_context(|| format!("Preview failed {:?}", app.error))?;
+        assert_eq!(preview.names, ["base"]);
+        assert_eq!(preview.plan.additions().len(), 1);
+        assert_eq!(preview.plan.unresolved().len(), 1);
+        app.answer_confirmation(true);
+        assert!(app.job.is_none());
+        app.request_confirmation();
+        assert!(app.confirming);
+        app.answer_confirmation(false);
+        assert!(app.ready_torrent().is_some() && app.job.is_none());
+        assert!(dir.path().read_dir()?.next().is_none());
+        app.set_inventory(dir.path());
+        assert!(app.ready_torrent().is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "operator-approved public swarm check on a disposable target"]
+    fn live_bundle() -> Result<()> {
+        let bundle = BUNDLE.context("Build with a pinned bundle")?;
+        let mut inventory = bundle.inventory()?;
+        for i in 0..inventory.options.len() {
+            inventory.set_extra(i, true);
+        }
+        let mut selection = inventory.repair_selection()?;
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("empty");
+        std::fs::create_dir(&target)?;
+        let stage = dir.path().join("stage");
+        let last = std::cell::Cell::new(0);
+        let control = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|n, t| {
+                if t > 100000 && (n >= last.get() + 100_000_000 || n == t) {
+                    eprintln!("Transferred {n}/{t} bytes");
+                    last.set(n);
+                }
+            },
+        };
+        let release = bundle.release(&control)?;
+        let catalog = release.catalog();
+        let groups = catalog.group(catalog.available())?;
+        assert_eq!(selection.files.len(), catalog.available().len());
+        catalog.group(&selection.files)?;
+        if std::env::var_os("EQ_TEST_SAMPLE").is_some() {
+            selection.files = groups
+                .iter()
+                .map(|group| {
+                    group
+                        .files
+                        .iter()
+                        .filter(|f| f.size > 0)
+                        .min_by_key(|f| f.size)
+                        .expect("nonempty torrent")
+                        .clone()
+                })
+                .collect();
+            selection.files.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        let preview = bundle.preview(&target, &stage, &selection, &control)?;
+        assert_eq!(preview.layers, groups.len());
+        assert_eq!(preview.plan.additions().len(), selection.files.len());
+        assert!(preview.plan.unresolved().is_empty() && !stage.exists());
+        eprintln!(
+            "Approved {} torrents, {} files, {} bytes",
+            preview.layers,
+            selection.files.len(),
+            preview.plan.bytes()
+        );
+        let peers = std::env::var("EQ_TEST_PEER")
+            .ok()
+            .map(|p| p.parse())
+            .transpose()?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let added = preview.download(
+            Settings {
+                max_download_mb_per_sec: 60,
+                ..Settings::default()
+            },
+            &peers,
+            &control,
+        )?;
+        assert_eq!(added, selection.files.len());
+        assert!(stage.read_dir()?.next().is_none());
+        let report = scan::inspect(&target, &selection, &control)?;
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .filter(|f| f.state == State::Verified)
+                .count(),
+            added
+        );
+        eprintln!(
+            "Verified {added} installed files across {} layers",
+            preview.layers
+        );
+        let again = bundle.preview(&target, &stage, &selection, &control)?;
+        assert!(again.plan.additions().is_empty() && again.plan.unresolved().is_empty());
+        Ok(())
+    }
+}

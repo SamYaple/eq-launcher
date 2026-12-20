@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 eq-install.workspace = true
+eq-torrent = { path = "../../experiments/eq-torrent" }
 anyhow.workspace = true
 serde_json.workspace = true
 eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "accesskit", "links"] }
@@ -16,3 +17,7 @@ rfd = "0.17"
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[build-dependencies]
+sha2 = "0.11"
+serde_json.workspace = true

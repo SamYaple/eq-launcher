@@ -1,7 +1,7 @@
-//! Authenticate a release before preview. Only call [Release::prepare]
-//! on a synchronous worker after explicit approval of the resulting plan.
+//! Authenticate a release before preview. Only prepare a download on a
+//! synchronous worker after explicit approval of the resulting plan.
 use crate::{
-    Limits, Visibility, active, check_peers, check_stage, options, receive, select, select_for,
+    Limits, Selection, Visibility, active, check_sources, check_stage, options, receive, select_for,
 };
 use anyhow::{Result, ensure};
 use eq_install::{
@@ -10,15 +10,17 @@ use eq_install::{
         self,
         torrent::{
             self,
-            catalog::{self, Catalog, Layer},
+            catalog::{self, Catalog, Group, Layer},
         },
     },
     transfers::Settings,
 };
 use sha2::{Digest, Sha256};
-use std::{fmt::Write, net::SocketAddr};
+use std::{collections::HashMap, fmt::Write, net::SocketAddr};
 
-/// Immutable, already loaded metainfo and fixed loopback seeds for one layer.
+/// Immutable, already loaded metainfo. Private transfers require IPv4
+/// loopback peers. Public transfers accept optional caller-approved IPv4
+/// peers (including LAN seeds) in addition to public discovery.
 pub struct Source<'a> {
     pub metainfo: &'a [u8],
     pub peers: &'a [SocketAddr],
@@ -26,6 +28,29 @@ pub struct Source<'a> {
 
 /// An inventory read from bytes authenticated against a caller-trusted pin.
 pub struct Release(Catalog);
+
+fn validate_layer(data: &[u8], group: &Group<'_>, visibility: Visibility) -> Result<Selection> {
+    group.layer.verify(data)?;
+    let selection = select_for(data, &group.requests(), visibility)?;
+    ensure!(
+        selection.infohash.as_string() == group.layer.infohash(),
+        "Layer infohash mismatch"
+    );
+    ensure!(
+        selection.file_count == group.files.len(),
+        "Unlisted torrent files"
+    );
+    ensure!(
+        group.files.iter().enumerate().all(|(id, file)| {
+            selection
+                .paths
+                .get(&id)
+                .is_some_and(|path| path == std::path::Path::new(&file.path))
+        }),
+        "Torrent file order differs from catalog"
+    );
+    Ok(selection)
+}
 
 /// Keeps the private temporary donor alive for a separate [repair::apply].
 /// Dropping this value discards the staged files.
@@ -81,25 +106,7 @@ impl Release {
         let mut count = 0;
         for group in self.0.group(self.0.available())? {
             let data = read(group.layer)?;
-            group.layer.verify(&data)?;
-            let selection = select_for(&data, &group.requests(), visibility)?;
-            ensure!(
-                selection.infohash == group.layer.infohash(),
-                "Layer infohash mismatch"
-            );
-            ensure!(
-                selection.file_count == group.files.len(),
-                "Unlisted torrent files"
-            );
-            ensure!(
-                group.files.iter().enumerate().all(|(id, file)| {
-                    selection
-                        .paths
-                        .get(&id)
-                        .is_some_and(|path| path == std::path::Path::new(&file.path))
-                }),
-                "Torrent file order differs from catalog"
-            );
+            let selection = validate_layer(&data, &group, visibility)?;
             count += selection.file_count;
         }
         Ok(count)
@@ -114,6 +121,31 @@ impl Release {
         approved: &torrent::Plan,
         settings: Settings,
         control: &Control<'_>,
+        source: impl FnMut(&Layer) -> Result<Source<'a>>,
+    ) -> Result<Verified> {
+        self.prepare_with(Visibility::Private, approved, settings, control, source)
+    }
+
+    /// Download approved missing files from a public release. Obtain explicit
+    /// consent to share the peer IP and layer infohash with the HTTPS project
+    /// tracker, DHT and public swarm. Public metadata and peer exchange remain
+    /// enabled. No inbound file listener, file uploads, seeding or auto-apply.
+    pub fn prepare_public<'a>(
+        &self,
+        approved: &torrent::Plan,
+        settings: Settings,
+        control: &Control<'_>,
+        source: impl FnMut(&Layer) -> Result<Source<'a>>,
+    ) -> Result<Verified> {
+        self.prepare_with(Visibility::Public, approved, settings, control, source)
+    }
+
+    fn prepare_with<'a>(
+        &self,
+        visibility: Visibility,
+        approved: &torrent::Plan,
+        settings: Settings,
+        control: &Control<'_>,
         mut source: impl FnMut(&Layer) -> Result<Source<'a>>,
     ) -> Result<Verified> {
         active(control.cancel)?;
@@ -125,17 +157,34 @@ impl Release {
         options(limits)?;
         let total = usize::try_from(approved.bytes())?;
         let mut ready = Vec::new();
+        let complete: HashMap<_, _> = self
+            .0
+            .group(self.0.available())?
+            .into_iter()
+            .map(|group| (group.layer.id(), group))
+            .collect();
         for group in self.0.group(approved.additions())? {
             active(control.cancel)?;
             let input = source(group.layer)?;
             active(control.cancel)?;
-            group.layer.verify(input.metainfo)?;
-            check_peers(input.peers)?;
-            let selection = select(input.metainfo, &group.requests())?;
-            ensure!(
-                selection.infohash == group.layer.infohash(),
-                "Layer infohash mismatch"
-            );
+            check_sources(input.peers, visibility)?;
+            // Verify even the unrequested entries before any network traffic.
+            // Only the approved subset is passed to storage and the engine.
+            let all = &complete[group.layer.id()];
+            let mut selection = validate_layer(input.metainfo, all, visibility)?;
+            let mut wanted = group.files.iter().peekable();
+            selection.total = 0;
+            for (id, file) in all.files.iter().enumerate() {
+                // Catalog::group checked size, kind and digest. An installed
+                // inventory can assign the same bytes to a different component.
+                if wanted.next_if(|next| next.path == file.path).is_some() {
+                    selection.total += usize::try_from(file.size)?;
+                } else {
+                    selection.paths.remove(&id);
+                    selection.sizes.remove(&id);
+                }
+            }
+            ensure!(wanted.next().is_none(), "Inconsistent file selection");
             ready.push((input, selection));
         }
 

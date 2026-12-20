@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/eq-launcher", "apps/eq-install-cli", "crates/eq-install"]
+members = ["apps/eq-launcher", "apps/eq-install-cli", "crates/eq-install", "experiments/eq-torrent"]
 resolver = "3"
 
 [workspace.package]

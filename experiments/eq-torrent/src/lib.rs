@@ -1,5 +1,5 @@
-//! Offline public/private v1 catalog checks and a private-only, loopback
-//! download prototype. Public metainfo must never reach a transport session.
+//! Offline public/private v1 catalog checks, private loopback tests and
+//! explicit public downloads via [layers::Release::prepare_public].
 //!
 //! Call from a dedicated synchronous worker. Before calling, verify the SHA-256
 //! pin of the complete metainfo and the manifest's repair eligibility rules.
@@ -9,6 +9,7 @@ pub mod layers;
 mod storage;
 #[cfg(test)]
 mod tests;
+mod tracker;
 
 use anyhow::{Context, Result, ensure};
 use librqbit::{
@@ -88,7 +89,9 @@ fn component(name: &str) -> Result<()> {
 
 struct Selection {
     file_count: usize,
-    infohash: String,
+    infohash: librqbit_core::hash_id::Id20,
+    layer_bytes: u64,
+    discover: bool,
     paths: HashMap<usize, PathBuf>,
     sizes: HashMap<usize, u64>,
     total: usize,
@@ -238,7 +241,9 @@ fn select_for(bytes: &[u8], files: &[(&str, u64)], visibility: Visibility) -> Re
     info.validate()?;
     Ok(Selection {
         file_count,
-        infohash: torrent.info_hash.as_string(),
+        infohash: torrent.info_hash,
+        layer_bytes: length,
+        discover: matches!(visibility, Visibility::Public),
         paths,
         sizes,
         total: total.try_into()?,
@@ -297,10 +302,24 @@ pub fn download(
 }
 
 fn check_peers(peers: &[SocketAddr]) -> Result<()> {
+    check_sources(peers, Visibility::Private)
+}
+
+fn check_sources(peers: &[SocketAddr], visibility: Visibility) -> Result<()> {
     ensure!(
         tokio::runtime::Handle::try_current().is_err(),
         "Call on a dedicated worker thread"
     );
+    if matches!(visibility, Visibility::Public) {
+        ensure!(
+            peers.len() <= 1000
+                && peers.iter().all(|addr| matches!(addr,
+                SocketAddr::V4(v4) if v4.port() > 0 && !v4.ip().is_unspecified()
+                    && !v4.ip().is_broadcast() && !v4.ip().is_multicast())),
+            "Invalid public torrent seed address"
+        );
+        return Ok(());
+    }
     ensure!(
         !peers.is_empty()
             && peers.len() <= 1000
@@ -324,7 +343,7 @@ fn receive(
     progress: &dyn Fn(usize, usize),
 ) -> Result<()> {
     active(cancel)?;
-    let opts = options(limits)?;
+    let mut opts = options(limits)?;
     let total = selection.total;
     progress(0, total);
     active(cancel)?;
@@ -344,7 +363,7 @@ fn receive(
         .filter_map(|(&i, &len)| (len != 0).then_some(i))
         .collect::<Vec<_>>();
     ids.sort_unstable();
-    let add = AddTorrentOptions {
+    let mut add = AddTorrentOptions {
         only_files: Some(ids),
         initial_peers: Some(peers.to_vec()),
         disable_trackers: true,
@@ -356,6 +375,19 @@ fn receive(
         .enable_all()
         .build()?;
     runtime.block_on(async {
+        if selection.discover {
+            // This session starts with none of the layer's pieces. Reporting
+            // the full size avoids revealing which files are missing locally.
+            tracker::discover(
+                &mut opts,
+                &mut add,
+                selection.infohash,
+                selection.layer_bytes,
+                cancel,
+            )
+            .await?;
+        }
+        active(cancel)?;
         let session = Session::new_with_opts(stage.to_owned(), opts).await?;
         let result = async {
             active(cancel)?;

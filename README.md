@@ -58,9 +58,10 @@ the current download. The limit paces the application’s data reads. Short
 bursts, protocol overhead and traffic from other apps can still affect
 the speed measured at your router. Local media extraction is unaffected.
 
-The torrent connection setting defaults to 50 simultaneous peers. It is
-stored for future torrent support. This build does not connect to a swarm.
-Saving these settings never enables uploads.
+The torrent connection setting defaults to 50 simultaneous peers. Repair
+previews let you adjust both limits for a single download. The torrent
+engine supports up to 4,294 MB/s and caps larger saved HTTP limits at that
+value. Saving settings never enables uploads.
 
 Setup leaves prerequisites, registry configuration, login and game launch
 to separate steps. Server acceptance and compatibility with every client
@@ -144,7 +145,7 @@ builds may lack these modes. The launcher never supplies login credentials.
 
 ## Check or repair an existing installation
 
-The built-in inventory uses synthetic files. It cannot establish
+Without a configured repair bundle, the built-in demo uses synthetic files. It cannot establish
 whether a real EQ installation is complete. Follow the
 [demo instructions](manifests/README.md) to create two disposable folders.
 
@@ -154,17 +155,47 @@ whether a real EQ installation is complete. Follow the
    see a missing zone and its shared dependency. Choose any combination of
    compatible map packs and UI skins. Skin selection controls installation
    only. Conflicting files must be resolved by deselecting a pack.
-3. **Torrent** is the default source. No production torrents are published
-   yet. For offline repair, select **Local folder**, pick a separate source
+3. **Torrent** is the default source on builds with a pinned repair bundle.
+   For offline repair, select **Local folder**, pick a separate source
    folder and choose **Preview repair**. Inspect the
    additions, peak space needed on each drive and unresolved items. If there
    is too little space, free space or change the destination and preview again.
    A partial donor is fine.
 4. Choose **Review repair** to check the source, destination, file count,
    bytes and unresolved issues. **Cancel** or Escape returns to the preview
-   without writing. Only **Add verified files** starts the copy. The app
+   without writing. Choose **Add verified files** for a local source
+   or **Download and repair** for torrents. The app
    checks each staged file and scans the destination again. Repeat the preview
    after interruption. Files already added remain in place.
+
+For torrent repairs, **Installation** checks a managed Titanium inventory
+and offers only exact matching eligible files. **Zones & packs** checks
+the configured MA content selection separately, including optional packs.
+This is a partial check. A pack selection cannot install the game engine.
+The preview runs offline and includes staging space. After confirmation,
+the tracker, DHT and peers can see your IP and requested torrent identifiers.
+The launcher exchanges metadata and peer addresses. It does not upload files.
+It verifies the approved files before copying any into the installation.
+Cancelling during the copy keeps files already added.
+
+### Building with a repair bundle
+
+Set `EQ_REPAIR_DIR` to a trusted metadata directory containing `manifest.json`,
+`catalog.json` and only the [published torrent files](tools/REPAIR_TORRENTS.md)
+listed in the catalog. Use public torrents with the project HTTPS tracker.
+Provide the expected lowercase SHA-256 digests independently through
+`EQ_REPAIR_MANIFEST_SHA256` and `EQ_REPAIR_CATALOG_SHA256`. Build with
+`cargo build --locked --release -p eq-launcher`. The build verifies the
+pins and embeds those exact documents. Keep all private bundles, payloads
+and builds made with them out of Git. Unconfigured builds omit the bundle.
+
+For an approved live test, use a disposable machine with space for two
+copies. Run `cargo test --locked -p eq-launcher live_bundle -- --ignored --nocapture`
+with the same build variables. This contacts public swarms, downloads into
+a temporary folder, verifies the results and repeats the preview. Set
+`EQ_TEST_SAMPLE=1` to limit it to one file per layer or `EQ_TEST_PEER` to
+an additional IPv4 seed address and port for LAN troubleshooting. These two
+settings are exclusive to the ignored test. Normal checks run offline.
 
 Only open local manifests and sources you trust. Scans and donor repairs work
 offline. Donor repair cannot replace damaged files or install executables.

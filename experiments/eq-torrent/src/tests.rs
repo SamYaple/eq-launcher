@@ -59,7 +59,10 @@ fn public_validation_requires_exact_project_metadata() -> Result<()> {
     let selected = check(&public)?;
     let offset = public.windows(6).position(|s| s == b"4:info").unwrap() + 6;
     let info = &public[offset..public.len() - 1];
-    assert_eq!(selected.infohash, format!("{:x}", Sha1::digest(info)));
+    assert_eq!(
+        selected.infohash.as_string(),
+        format!("{:x}", Sha1::digest(info))
+    );
     assert_eq!(selected.file_count, 3);
     assert!(select(&public, &request).is_err());
     assert!(check(&fixture().0).is_err());
@@ -271,8 +274,26 @@ fn selected_cross_file_pieces_only() -> Result<()> {
 
 #[test]
 fn reject_piece_request_during_download_and_cancel() -> Result<()> {
-    let (torrent, data) = fixture();
-    let hash = Sha1::digest(&torrent[7..torrent.len() - 1]).into();
+    reject_upload(Visibility::Private)
+}
+
+#[test]
+fn public_peer_cannot_download_verified_payload() -> Result<()> {
+    reject_upload(Visibility::Public)
+}
+
+fn reject_upload(visibility: Visibility) -> Result<()> {
+    let (private, data) = fixture();
+    let torrent = match visibility {
+        Visibility::Private => private,
+        Visibility::Public => public_fixture(),
+    };
+    let mut selection = select_for(&torrent, &[(TARGET, PIECE as u64)], visibility)?;
+    assert_eq!(selection.discover, matches!(visibility, Visibility::Public));
+    // Keep this public protocol exercise offline. The test peer does not
+    // advertise extensions. No tracker lookup, DHT bootstrap or referrals.
+    selection.discover = false;
+    let hash = selection.infohash.0;
     let (listener, peer) = local_seed()?;
     let temp = tempfile::tempdir()?;
     let dest = temp.path().canonicalize()?;
@@ -327,9 +348,9 @@ fn reject_piece_request_during_download_and_cancel() -> Result<()> {
             }
             Ok(())
         });
-        let outcome = download(
+        let outcome = receive(
             &torrent,
-            &[(TARGET, PIECE as u64)],
+            selection,
             &[peer],
             &dest,
             LIMITS,
@@ -348,6 +369,19 @@ fn reject_piece_request_during_download_and_cancel() -> Result<()> {
 
 #[test]
 fn restrictive_transport_and_checked_rate_limits() -> Result<()> {
+    let lan = SocketAddr::from(([192, 168, 1, 4], 6881));
+    assert!(check_sources(&[], Visibility::Public).is_ok());
+    assert!(check_sources(&[lan], Visibility::Public).is_ok());
+    assert!(check_sources(&[lan], Visibility::Private).is_err());
+    for rejected in [
+        "0.0.0.0:6881",
+        "[::1]:6881",
+        "127.0.0.1:0",
+        "224.0.0.1:6881",
+        "255.255.255.255:6881",
+    ] {
+        assert!(check_sources(&[rejected.parse()?], Visibility::Public).is_err());
+    }
     let opts = options(LIMITS)?;
     assert!(opts.disable_upload && opts.disable_trackers && opts.disable_local_service_discovery);
     assert!(opts.listen.is_none() && opts.dht.is_none() && opts.persistence.is_none());

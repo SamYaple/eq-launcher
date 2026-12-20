@@ -17,6 +17,8 @@ use std::{
 
 pub enum Request {
     Scan,
+    PreviewTorrent(crate::torrents::Bundle),
+    ApplyTorrent(Box<crate::torrents::Preview>),
     Preview(PathBuf),
     Apply(repair::Plan),
     PreviewGraphics(Option<PathBuf>, Vec<TextureChange>),
@@ -25,6 +27,7 @@ pub enum Request {
 
 #[derive(Debug)]
 pub enum Outcome {
+    Torrent(Box<crate::torrents::Preview>),
     Scanned(Report, usize),
     Preview(repair::Plan),
     Graphics(graphics::Plan),
@@ -34,6 +37,8 @@ pub enum Outcome {
 impl Request {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::PreviewTorrent(_) => "Checking files and free space",
+            Self::ApplyTorrent(_) => "Downloading, verifying and installing files",
             Self::Scan => "Checking installation",
             Self::Preview(_) => "Checking source files",
             Self::Apply(_) => "Adding files and checking installation",
@@ -44,6 +49,13 @@ impl Request {
 
     fn run(self, root: PathBuf, selection: Selection, control: &Control<'_>) -> Result<Outcome> {
         let added = match self {
+            Self::PreviewTorrent(bundle) => {
+                let staging = eq_install::config_dir()?.join("staging");
+                return Ok(Outcome::Torrent(Box::new(
+                    bundle.preview(&root, &staging, &selection, control)?,
+                )));
+            }
+            Self::ApplyTorrent(preview) => preview.apply(control)?,
             Self::PreviewGraphics(source, files) => {
                 return Ok(Outcome::Graphics(graphics::preview(
                     &root,
@@ -81,6 +93,7 @@ impl Request {
 
 pub struct Job {
     pub label: &'static str,
+    pub download_bytes: Option<usize>,
     cancel: Arc<AtomicBool>,
     progress: Arc<std::sync::Mutex<(usize, usize)>>,
     pub result: mpsc::Receiver<Result<Outcome>>,
@@ -89,6 +102,10 @@ pub struct Job {
 impl Job {
     pub fn start(request: Request, root: PathBuf, selection: Selection) -> Self {
         let label = request.label();
+        let download_bytes = match &request {
+            Request::ApplyTorrent(preview) => usize::try_from(preview.plan.bytes()).ok(),
+            _ => None,
+        };
         let (tx, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(std::sync::Mutex::new((0, 0)));
@@ -105,6 +122,7 @@ impl Job {
         });
         Self {
             label,
+            download_bytes,
             cancel,
             progress,
             result,

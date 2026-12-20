@@ -7,6 +7,7 @@ mod proxy_setup;
 mod review;
 mod server_files;
 mod session;
+mod torrents;
 mod view;
 
 #[cfg(test)]
@@ -50,6 +51,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             theme(&cc.egui_ctx);
             let mut launcher = Launcher::startup(installation::settings_path())?;
+            launcher.enable_torrents(torrents::BUNDLE)?;
             launcher.session.start_auto_update();
             Ok(Box::new(launcher))
         }),
@@ -226,7 +228,9 @@ impl Catalog {
             ui.horizontal_wrapped(|ui| {
                 let mut profile = self.profile.clone();
                 if self.profiles.len() == 1 {
-                    ui.label(if profile == "titanium" {
+                    ui.label(if self.name == torrents::NAME {
+                        "Classic zones + selected packs"
+                    } else if profile == "titanium" {
                         "EverQuest Titanium"
                     } else {
                         &profile
@@ -371,10 +375,12 @@ struct Launcher {
     session: session::Session,
     install: Option<install::Wizard>,
     catalog: Catalog,
+    bundle: Option<torrents::Bundle>,
     target: Option<PathBuf>,
     donor: Option<PathBuf>,
     local_repair: bool,
     job: Option<Job>,
+    closing: bool,
     output: Option<Outcome>,
     confirming: bool,
     review: Option<review::Review>,
@@ -391,15 +397,28 @@ impl Launcher {
             session: session::Session::default(),
             install: None,
             catalog: Catalog::demo()?,
+            bundle: None,
             target: None,
             donor: None,
             local_repair: false,
             job: None,
+            closing: false,
             output: None,
             confirming: false,
             review: None,
             error: None,
         })
+    }
+
+    fn enable_torrents(&mut self, bundle: Option<torrents::Bundle>) -> Result<()> {
+        if let Some(source) = bundle
+            && (self.catalog.name == DEMO_NAME || self.catalog.profiles.is_empty())
+            && self.error.is_none()
+        {
+            self.catalog = source.inventory()?;
+        }
+        self.bundle = bundle;
+        Ok(())
     }
 
     fn start(&mut self, request: Request) {
@@ -411,7 +430,7 @@ impl Launcher {
         let Some(target) = self.target.clone() else {
             return;
         };
-        let selection = if matches!(&request, Request::Preview(_)) {
+        let selection = if matches!(&request, Request::Preview(_) | Request::PreviewTorrent(_)) {
             self.catalog.repair_selection()
         } else {
             self.catalog.selection()
@@ -469,15 +488,38 @@ impl Launcher {
         .then_some(plan)
     }
 
+    fn ready_torrent(&self) -> Option<&torrents::Preview> {
+        let Outcome::Torrent(preview) = self.output.as_ref()? else {
+            return None;
+        };
+        let plan = &preview.plan;
+        (self.target.is_some()
+            && self.bundle.is_some()
+            && !self.local_repair
+            && self.job.is_none()
+            && self.error.is_none()
+            && preview.layers > 0
+            && !plan.additions().is_empty()
+            && !plan.budgets().is_empty()
+            && plan.space_error().is_none())
+        .then_some(preview)
+    }
+
     fn request_confirmation(&mut self) {
-        self.confirming = self.ready_plan().is_some() || self.ready_graphics().is_some();
+        self.confirming = self.ready_plan().is_some()
+            || self.ready_graphics().is_some()
+            || self.ready_torrent().is_some();
     }
 
     fn answer_confirmation(&mut self, approved: bool) {
         if !std::mem::take(&mut self.confirming) || !approved {
             return;
         }
-        if self.ready_graphics().is_some()
+        if self.ready_torrent().is_some()
+            && let Some(Outcome::Torrent(preview)) = self.output.take()
+        {
+            self.start(Request::ApplyTorrent(preview));
+        } else if self.ready_graphics().is_some()
             && let Some(Outcome::Graphics(plan)) = self.output.take()
         {
             self.start(Request::ApplyGraphics(plan));
@@ -528,6 +570,31 @@ impl Launcher {
                 }
             }
             let mut changed = false;
+            if let (Some(bundle), Some(root)) = (self.bundle, self.target.clone())
+                && root.join(titanium::INVENTORY).is_file()
+            {
+                ui.separator();
+                field(ui, "Check", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let packs = self.catalog.name == torrents::NAME;
+                        if choice(ui, !packs, "Installation").clicked() && packs {
+                            self.set_inventory(&root);
+                        }
+                        if choice(ui, packs, torrents::NAME).clicked() && !packs {
+                            match bundle.inventory() {
+                                Ok(catalog) => {
+                                    self.catalog = catalog;
+                                    self.review = None;
+                                    self.donor = None;
+                                    self.local_repair = false;
+                                    changed = true;
+                                }
+                                Err(e) => self.error = Some(format!("{e:#}")),
+                            }
+                        }
+                    });
+                });
+            }
             ui.separator();
             match self.catalog.controls(ui) {
                 Ok(c) => changed |= c,
@@ -554,8 +621,8 @@ impl Launcher {
                             self.local_repair = true;
                             changed = true;
                         }
-                        if !self.local_repair {
-                            ui.colored_label(MUTED, "No torrent published yet.");
+                        if !self.local_repair && self.bundle.is_none() {
+                            ui.colored_label(MUTED, "No torrent catalog in this build.");
                         }
                     })
                 });
@@ -581,13 +648,19 @@ impl Launcher {
             }
             if ui
                 .add_enabled(
-                    ready && self.donor.is_some(),
+                    ready
+                        && (self.donor.is_some() || (!self.local_repair && self.bundle.is_some())),
                     egui::Button::new("Preview repair").min_size(egui::vec2(132., 34.)),
                 )
                 .clicked()
-                && let Some(donor) = self.donor.clone()
             {
-                self.start(Request::Preview(donor));
+                if !self.local_repair
+                    && let Some(bundle) = self.bundle
+                {
+                    self.start(Request::PreviewTorrent(bundle));
+                } else if let Some(donor) = self.donor.clone() {
+                    self.start(Request::Preview(donor));
+                }
             }
             if original
                 && ui
@@ -608,9 +681,21 @@ impl Launcher {
             let (done, total) = job.progress();
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.strong(job.label);
+                let checking = job.download_bytes == Some(total) && done == total && total > 0;
+                ui.strong(if self.closing {
+                    "Cancelling and cleaning up"
+                } else if checking {
+                    "Verifying downloaded files"
+                } else {
+                    job.label
+                });
                 if total > 0 {
-                    ui.colored_label(MUTED, format!("{done} of {total} files"));
+                    let status = if job.download_bytes == Some(total) {
+                        format!("{:.1} / {:.1} MB", done as f64 / 1e6, total as f64 / 1e6)
+                    } else {
+                        format!("{done} of {total} files")
+                    };
+                    ui.colored_label(MUTED, status);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Cancel").clicked() {
@@ -629,7 +714,7 @@ impl Launcher {
         } else if let Some(error) = &self.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         } else {
-            match &self.output {
+            match &mut self.output {
                 None => {}
                 Some(Outcome::Scanned(result, added)) => {
                     ui.strong(format!("Scan results   /   {}", result.revision));
@@ -663,6 +748,12 @@ impl Launcher {
                         ) {
                             self.request_confirmation();
                         }
+                    }
+                }
+                Some(Outcome::Torrent(preview)) => {
+                    torrent_issues(ui, preview);
+                    if primary(ui, "Review repair", self.ready_torrent().is_some()) {
+                        self.request_confirmation();
                     }
                 }
                 Some(Outcome::Preview(plan)) => {
@@ -707,6 +798,14 @@ impl Launcher {
         self.reveal_results = false;
         self.catalog = match Catalog::installed(root) {
             Ok(Some(catalog)) => catalog,
+            Ok(None) if self.bundle.is_some() => match self.bundle.expect("configured").inventory()
+            {
+                Ok(catalog) => catalog,
+                Err(e) => {
+                    self.error = Some(format!("Cannot load zones and packs. {e:#}"));
+                    Catalog::unavailable()
+                }
+            },
             Ok(None) if !self.session.visible && is_sample_target(root) => {
                 Catalog::demo().expect("embedded demo validated at startup")
             }
@@ -786,7 +885,12 @@ impl Launcher {
                 } else {
                     "differences"
                 };
-                format!("Last scan   {verified} verified  ·  {differences} {unit}")
+                let scope = if self.catalog.name == torrents::NAME {
+                    "Zones & packs only"
+                } else {
+                    "Last scan"
+                };
+                format!("{scope}   {verified} verified  ·  {differences} {unit}")
             }
             _ if self.catalog.name != titanium::INVENTORY => {
                 format!("{}  ·  {}", self.catalog.name, self.catalog.profile)
@@ -908,7 +1012,7 @@ impl Launcher {
             // Never carry a pending repair plan across a game session.
             if matches!(
                 self.output,
-                Some(Outcome::Preview(_) | Outcome::Graphics(_))
+                Some(Outcome::Preview(_) | Outcome::Graphics(_) | Outcome::Torrent(_))
             ) {
                 self.output = None;
                 self.review = None;
@@ -950,6 +1054,18 @@ impl Launcher {
     fn draw(&mut self, ui: &mut Ui) {
         let was_running = self.job.is_some();
         self.poll();
+        if let Some(job) = &self.job
+            && ui.ctx().input(|input| input.viewport().close_requested())
+        {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            job.cancel();
+            self.closing = true;
+        }
+        if self.closing && self.job.is_none() {
+            self.closing = false;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if was_running && self.job.is_none() {
             self.reveal_results = true;
         }
@@ -995,7 +1111,10 @@ impl Launcher {
             ui.ctx().request_repaint();
         }
         if self.confirming {
-            let answer = if let Some(plan) = self.ready_graphics() {
+            let answer = if let (Some(preview), Some(target)) = (self.ready_torrent(), &self.target)
+            {
+                confirm_torrent(ui.ctx(), preview, target)
+            } else if let Some(plan) = self.ready_graphics() {
                 confirm_graphics(ui.ctx(), plan, self.donor.as_deref())
             } else {
                 match (self.ready_plan(), &self.target, &self.donor) {

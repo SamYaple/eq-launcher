@@ -7,7 +7,7 @@ use librqbit::{
 };
 use librqbit_core::lengths::ValidPieceIndex;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -15,6 +15,7 @@ use std::{
 };
 
 const MAX_SPILL: usize = 64 << 20;
+const MAX_OPEN_FILES: usize = 16;
 
 #[derive(Clone)]
 pub(super) struct Selected(pub Arc<HashMap<usize, PathBuf>>);
@@ -36,6 +37,7 @@ impl StorageFactory for Selected {
             files,
             piece_size: meta.info.info().piece_length as usize,
             spill: HashMap::new(),
+            open: VecDeque::new(),
         }))))
     }
     fn clone_box(&self) -> BoxStorageFactory {
@@ -53,9 +55,37 @@ struct Data {
     files: Vec<FileSlot>,
     piece_size: usize,
     spill: HashMap<u64, Box<[u8]>>,
+    open: VecDeque<(usize, File)>,
 }
 
 impl Data {
+    // Keep only the most recently used handles, even for a large pack.
+    // The storage mutex protects each seek together with its read or write.
+    // The cache moves with take() and closes with the session, before repair.
+    fn selected_file(&mut self, id: usize, offset: u64) -> Result<&mut File> {
+        if self.open.front().is_none_or(|(key, _)| *key != id) {
+            let entry = if let Some(index) = self.open.iter().position(|(key, _)| *key == id) {
+                self.open.remove(index).context("Missing cached file")?
+            } else {
+                let path = self
+                    .files
+                    .get(id)
+                    .and_then(|f| f.selected.as_ref())
+                    .context("Missing selected file")?;
+                if self.open.len() == MAX_OPEN_FILES {
+                    self.open.pop_back();
+                }
+                // Only use a file already created by the worker, never create
+                // or truncate a path on a cache miss.
+                (id, File::options().read(true).write(true).open(path)?)
+            };
+            self.open.push_front(entry);
+        }
+        let file = &mut self.open.front_mut().context("Missing cached file")?.1;
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(file)
+    }
+
     fn slot(&self, id: usize, offset: u64, len: usize) -> Result<&FileSlot> {
         let f = self.files.get(id).context("Bad torrent file index")?;
         ensure!(
@@ -95,14 +125,15 @@ impl TorrentStorage for Storage {
         Ok(Box::new(Self(Mutex::new(Some(data)))))
     }
     fn pread_exact(&self, id: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let guard = self.lock()?;
-        let data = guard.as_ref().context("Stopped")?;
+        let mut guard = self.lock()?;
+        let data = guard.as_mut().context("Stopped")?;
         let f = data.slot(id, offset, buf.len())?;
-        if let Some(path) = &f.selected {
-            let mut file = File::open(path)?;
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(buf)?;
-        } else if !buf.is_empty() {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if f.selected.is_some() {
+            data.selected_file(id, offset)?.read_exact(buf)?;
+        } else {
             let (piece, range) = data.edge(f.start + offset, buf.len())?;
             let bytes = data.spill.get(&piece).context("Piece not downloaded yet")?;
             buf.copy_from_slice(&bytes[range]);
@@ -113,11 +144,14 @@ impl TorrentStorage for Storage {
         let mut guard = self.lock()?;
         let data = guard.as_mut().context("Stopped")?;
         let f = data.slot(id, offset, buf.len())?;
-        if let Some(path) = &f.selected {
-            let mut file = File::options().write(true).open(path)?;
-            file.seek(SeekFrom::Start(offset))?;
-            file.write_all(buf)?;
-        } else if !buf.is_empty() {
+        // librqbit's default vectored write always passes a second slice,
+        // even when all bytes were in the first one.
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if f.selected.is_some() {
+            data.selected_file(id, offset)?.write_all(buf)?;
+        } else {
             let (piece, range) = data.edge(f.start + offset, buf.len())?;
             let size = data.piece_size;
             ensure!(
@@ -149,6 +183,93 @@ impl TorrentStorage for Storage {
         Ok(())
     }
     fn remove_directory_if_empty(&self, _: &Path) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::IoSlice;
+
+    fn fixture(root: &Path) -> Result<Storage> {
+        let mut files = Vec::new();
+        for i in 0..=MAX_OPEN_FILES {
+            let path = root.join(format!("{i}.dat"));
+            File::create_new(&path)?;
+            files.push(FileSlot {
+                start: (1u64 << 32) + 8 * i as u64,
+                len: 8,
+                selected: Some(path),
+            });
+        }
+        files.push(FileSlot {
+            start: (1u64 << 32) + 512,
+            len: 8,
+            selected: None,
+        });
+        Ok(Storage(Mutex::new(Some(Data {
+            files,
+            piece_size: 16 * 1024,
+            spill: HashMap::new(),
+            open: VecDeque::new(),
+        }))))
+    }
+
+    #[test]
+    fn bounded_cache_handles_out_of_order_writes_eviction_and_transfer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let storage = fixture(temp.path())?;
+        let ids = || {
+            storage
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .open
+                .iter()
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>()
+        };
+        for id in 0..MAX_OPEN_FILES {
+            storage.pwrite_all(id, 4, b"tail")?;
+            storage.pwrite_all_vectored(id, 0, [IoSlice::new(b"he"), IoSlice::new(b"ad")])?;
+        }
+        assert_eq!(ids().len(), MAX_OPEN_FILES);
+        let mut bytes = [0; 8];
+        storage.pread_exact(0, 0, &mut bytes)?;
+        assert_eq!(&bytes, b"headtail");
+        assert_eq!(ids()[0], 0);
+        storage.pwrite_all(MAX_OPEN_FILES, 0, b"new")?;
+        assert_eq!(ids().len(), MAX_OPEN_FILES);
+        assert!(!ids().contains(&1));
+        storage.pwrite_all(1, 2, b"XX")?;
+        assert_eq!(ids().len(), MAX_OPEN_FILES);
+        let moved = storage.take()?;
+        assert!(storage.pwrite_all(1, 0, b"x").is_err());
+        moved.pread_exact(1, 0, &mut bytes)?;
+        assert_eq!(&bytes, b"heXXtail");
+        drop(moved);
+        temp.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn empty_spill_and_invalid_writes_never_open_a_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let storage = fixture(temp.path())?;
+        storage.pwrite_all(0, 8, b"")?;
+        assert!(storage.pwrite_all(0, 9, b"").is_err());
+        assert!(storage.pwrite_all(1, 7, b"ab").is_err());
+        let spill = MAX_OPEN_FILES + 1;
+        storage.pwrite_all(spill, 0, b"12345678")?;
+        let mut bytes = [0; 8];
+        storage.pread_exact(spill, 0, &mut bytes)?;
+        assert_eq!(&bytes, b"12345678");
+        std::fs::remove_file(temp.path().join("1.dat"))?;
+        assert!(storage.pwrite_all(1, 0, b"x").is_err());
+        assert!(!temp.path().join("1.dat").exists());
+        assert!(storage.lock()?.as_ref().unwrap().open.is_empty());
         Ok(())
     }
 }

@@ -81,7 +81,11 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
         .nth(2)
         .unwrap();
     let manifest = repo.join("manifests/demo.json");
-    let selected = manifest::resolve(&fs::read(&manifest)?, "classic", &["luclin".into()])?;
+    let mut selected = manifest::resolve(&fs::read(&manifest)?, "classic", &["luclin".into()])?;
+    // A Titanium inventory owns the same selected files under one component.
+    for file in &mut selected.files {
+        file.component = "titanium".into();
+    }
     let temp = tempfile::tempdir()?;
     let seed = temp.path().join("eq-repair");
     let layers = temp.path().join("layers.json");
@@ -179,6 +183,22 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
     // Even a bad second layer must prevent the first connection and any staging.
     let unused = listen()?;
     let peers = [unused.local_addr()?];
+    // The public API must reject a pinned but private release before it
+    // allocates a stage or begins discovery.
+    let wrong_mode = publisher.prepare_public(&plan, settings, &control, |_| {
+        Ok(Source {
+            metainfo: &base,
+            peers: &[],
+        })
+    });
+    assert!(
+        wrong_mode
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Expected public")
+    );
+    assert!(!scratch.exists());
     let bad = publisher.prepare(&plan, settings, &control, |_| {
         Ok(Source {
             metainfo: &base,
