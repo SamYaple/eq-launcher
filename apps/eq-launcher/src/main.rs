@@ -88,6 +88,25 @@ impl Catalog {
         manifest::resolve(&self.bytes, &self.profile, &extras)
     }
 
+    // Missing original files must be supplied as stock before a switch.
+    // A loose replacement from a donor would leave nothing to restore.
+    fn repair_selection(&self) -> Result<Selection> {
+        if !self.single_graphics {
+            return self.selection();
+        }
+        let extras = self.extras.iter().cloned().collect::<Vec<_>>();
+        let mut selection = self.selection()?;
+        let originals = manifest::texture_changes(&self.bytes, &self.profile, &extras)?;
+        for change in originals {
+            let index = selection
+                .files
+                .binary_search_by(|f| f.path.cmp(&change.original.path))
+                .map_err(|_| anyhow::anyhow!("Missing original texture in selection"))?;
+            selection.files[index] = change.original;
+        }
+        Ok(selection)
+    }
+
     fn switch_profile(&mut self, profile: String) -> Result<()> {
         let options = manifest::choices(&self.bytes, &profile)?;
         let single_graphics = manifest::single_graphics(&self.bytes, &profile)?;
@@ -262,7 +281,12 @@ impl Launcher {
         let Some(target) = self.target.clone() else {
             return;
         };
-        match self.catalog.selection() {
+        let selection = if matches!(&request, Request::Preview(_)) {
+            self.catalog.repair_selection()
+        } else {
+            self.catalog.selection()
+        };
+        match selection {
             Ok(selection) => {
                 self.review = Some(review::Review::load(
                     review::config_path(),
@@ -289,15 +313,46 @@ impl Launcher {
         .then_some(plan)
     }
 
+    fn preview_graphics(&mut self) {
+        let extras = self.catalog.extras.iter().cloned().collect::<Vec<_>>();
+        match manifest::texture_changes(&self.catalog.bytes, &self.catalog.profile, &extras) {
+            Ok(files) => self.start(Request::PreviewGraphics(self.donor.clone(), files)),
+            Err(e) => {
+                self.output = None;
+                self.confirming = false;
+                self.error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    fn ready_graphics(&self) -> Option<&eq_install::repair::graphics::Plan> {
+        let Outcome::Graphics(plan) = self.output.as_ref()? else {
+            return None;
+        };
+        (self.target.is_some()
+            && self.catalog.single_graphics
+            && self.job.is_none()
+            && self.error.is_none()
+            && !plan.changes().is_empty()
+            && !plan.budgets().is_empty())
+        .then_some(plan)
+    }
+
     fn request_confirmation(&mut self) {
-        self.confirming = self.ready_plan().is_some();
+        self.confirming = self.ready_plan().is_some() || self.ready_graphics().is_some();
     }
 
     fn answer_confirmation(&mut self, approved: bool) {
-        if !std::mem::take(&mut self.confirming) || !approved || self.ready_plan().is_none() {
+        if !std::mem::take(&mut self.confirming) || !approved {
             return;
         }
-        if let Some(Outcome::Preview(plan)) = self.output.take() {
+        if self.ready_graphics().is_some()
+            && let Some(Outcome::Graphics(plan)) = self.output.take()
+        {
+            self.start(Request::ApplyGraphics(plan));
+        } else if self.ready_plan().is_some()
+            && let Some(Outcome::Preview(plan)) = self.output.take()
+        {
             self.start(Request::Apply(plan));
         }
     }
@@ -348,7 +403,12 @@ impl Launcher {
             }
         });
         ui.add_space(8.);
-        ui.horizontal(|ui| {
+        let original =
+            self.catalog.single_graphics && self.catalog.options.iter().any(|item| item.graphics);
+        if original {
+            ui.label("Repair adds missing stock files. Choose a source folder for new packs. Clear graphics to restore originals.");
+        }
+        ui.horizontal_wrapped(|ui| {
             let ready = self.target.is_some() && self.catalog.conflict.is_none();
             if primary(ui, "Verify files", ready) {
                 self.start(Request::Scan);
@@ -362,6 +422,17 @@ impl Launcher {
                 && let Some(donor) = self.donor.clone()
             {
                 self.start(Request::Preview(donor));
+            }
+            if original
+                && ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new("Preview graphics change")
+                            .min_size(egui::vec2(172., 34.)),
+                    )
+                    .clicked()
+            {
+                self.preview_graphics();
             }
         });
     }
@@ -392,6 +463,34 @@ impl Launcher {
                     ui.strong(format!("Scan results   /   {}", result.revision));
                     if let Some(review) = &mut self.review {
                         review.draw(ui, result, *added);
+                    }
+                }
+                Some(Outcome::GraphicsApplied(result, count)) => {
+                    ui.colored_label(
+                        MINT,
+                        format!("Updated {count} textures. Original files are backed up."),
+                    );
+                    if let Some(review) = &mut self.review {
+                        review.draw(ui, result, 0);
+                    }
+                }
+                Some(Outcome::Graphics(plan)) => {
+                    ui.strong("Graphics preview");
+                    if plan.changes().is_empty() {
+                        ui.colored_label(MINT, "No graphics changes needed.");
+                    } else {
+                        ui.label(
+                            "No changes yet. Originals and packs will stay available locally.",
+                        );
+                        texture_list(ui, plan);
+                        storage(ui, plan.budgets(), None);
+                        if primary(
+                            ui,
+                            "Review graphics change…",
+                            self.ready_graphics().is_some(),
+                        ) {
+                            self.request_confirmation();
+                        }
                     }
                 }
                 Some(Outcome::Preview(plan)) => {
@@ -450,7 +549,7 @@ impl Launcher {
                     ui.ctx().request_repaint();
                     return;
                 }
-                ui.label(RichText::new("Use trusted local manifests only. This build adds missing files and preserves existing ones.").color(MUTED));
+                ui.label(RichText::new("Use trusted inventories only. Repairs add missing files. Graphics changes require separate approval.").color(MUTED));
                 ui.add_space(6.);
                 ui.add_enabled_ui(self.job.is_none() && !self.confirming, |ui| self.settings(ui));
                 ui.add_space(6.);
@@ -458,11 +557,15 @@ impl Launcher {
             });
         });
         if self.confirming {
-            let answer = match (self.ready_plan(), &self.target, &self.donor) {
-                (Some(plan), Some(target), Some(donor)) => {
-                    confirm_repair(ui.ctx(), plan, target, donor)
+            let answer = if let Some(plan) = self.ready_graphics() {
+                confirm_graphics(ui.ctx(), plan, self.donor.as_deref())
+            } else {
+                match (self.ready_plan(), &self.target, &self.donor) {
+                    (Some(plan), Some(target), Some(donor)) => {
+                        confirm_repair(ui.ctx(), plan, target, donor)
+                    }
+                    _ => Some(false),
                 }
-                _ => Some(false),
             };
             if let Some(approved) = answer {
                 self.answer_confirmation(approved);

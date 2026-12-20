@@ -1,5 +1,8 @@
 use eframe::egui::{self, Color32, RichText, Ui};
-use eq_install::{State, repair::Plan};
+use eq_install::{
+    State,
+    repair::{Plan, graphics},
+};
 use std::path::{Path, PathBuf};
 
 pub const GOLD: Color32 = Color32::from_rgb(240, 201, 130);
@@ -104,10 +107,7 @@ pub fn confirm_repair(
     target: &Path,
     donor: &Path,
 ) -> Option<bool> {
-    let id = egui::Id::new("repair confirmation");
-    let opening = ctx.memory(|mem| mem.top_modal_layer().is_none());
-    let modal = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_width(430.);
+    confirmation(ctx, "Add verified files", |ui| {
         ui.heading("Add the missing files?");
         ui.label(format!(
             "Copy {} verified files ({} bytes). Existing files will not be replaced or deleted.",
@@ -131,13 +131,51 @@ pub fn confirm_repair(
                 ),
             );
         }
+    })
+}
+
+pub fn texture_list(ui: &mut Ui, plan: &graphics::Plan) {
+    egui::ScrollArea::vertical()
+        .id_salt("graphics files")
+        .max_height(140.)
+        .show(ui, |ui| {
+            for change in plan.changes() {
+                ui.label(change);
+            }
+        });
+}
+
+pub fn confirm_graphics(
+    ctx: &egui::Context,
+    plan: &graphics::Plan,
+    donor: Option<&Path>,
+) -> Option<bool> {
+    confirmation(ctx, "Apply graphics change", |ui| {
+        ui.heading("Replace the active textures?");
+        ui.label("Close the game first. The launcher will verify and save the originals before copying textures into place.");
+        ui.strong("Installation");
+        ui.label(display_path(&plan.target().display().to_string()));
+        if let Some(path) = donor {
+            ui.strong("Source for uncached packs");
+            ui.label(display_path(&path.display().to_string()));
+        }
+        texture_list(ui, plan);
+    })
+}
+
+fn confirmation(ctx: &egui::Context, action: &str, details: impl FnOnce(&mut Ui)) -> Option<bool> {
+    let id = egui::Id::new(("confirmation", action));
+    let opening = ctx.memory(|mem| mem.top_modal_layer().is_none());
+    let modal = egui::Modal::new(id).show(ctx, |ui| {
+        ui.set_width(430.);
+        details(ui);
         ui.separator();
         ui.horizontal(|ui| {
             let cancel = ui.button("Cancel");
             if opening {
                 cancel.request_focus();
             }
-            let add = ui.button("Add verified files");
+            let add = ui.button(action);
             if cancel.clicked() {
                 Some(false)
             } else if add.clicked() && !add.double_clicked() && !add.triple_clicked() {

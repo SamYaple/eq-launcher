@@ -37,9 +37,13 @@ fn original_rejects_distinct_packs_even_on_disjoint_paths() {
     }
     let both = ["legacy-dark".into(), "legacy-bright".into()];
     let error = resolve(&disjoint, "legacy", &both).unwrap_err().to_string();
-    for detail in ["one graphics pack", "Bright", "Dark"] {
+    for detail in ["one graphics pack", "EQ Classic HD", "Highres 4X HD"] {
         assert!(error.contains(detail), "{error}");
     }
+    let switch = super::texture_changes(&disjoint, "legacy", &["legacy-dark".into()]).unwrap();
+    assert_eq!(switch.len(), 2);
+    assert_eq!(switch[0].desired, switch[0].original);
+    assert_eq!(switch[1].desired.component, "legacy-dark");
 
     let components = doc["components"].as_array_mut().unwrap();
     let bright = components
@@ -56,7 +60,7 @@ fn original_rejects_distinct_packs_even_on_disjoint_paths() {
 fn overlapping_original_packs_still_report_the_specific_file() {
     let both = ["legacy-bright".into(), "legacy-dark".into()];
     let error = resolve(DEMO, "legacy", &both).unwrap_err().to_string();
-    for detail in ["Bright", "Dark", "example.dds"] {
+    for detail in ["EQ Classic HD", "Highres 4X HD", "example.dds"] {
         assert!(error.contains(detail), "{error}");
     }
 }

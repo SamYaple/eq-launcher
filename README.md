@@ -65,7 +65,7 @@ overwriting an existing game folder are unsupported.
 
 ## Check or repair an existing installation
 
-The built-in inventory contains eight synthetic files. It cannot establish
+The built-in inventory uses synthetic files. It cannot establish
 whether a real EQ installation is complete. Follow the
 [demo instructions](manifests/README.md) to create two disposable folders.
 
@@ -91,6 +91,34 @@ Existing maps, skins and settings are preserved. Close the game before
 making changes. Use stable, trusted directories without links or concurrent
 writers. Space checks cannot reserve a drive against other programs. A crash can leave a temporary
 `.eq-launcher-*.part` file in the installation.
+
+## Switching graphics packs
+
+The demo uses Brewall's and Good's for maps, DuxaUI and Rustle/4K for UI
+skins, and EQ Classic HD and Highres 4X HD for graphics. The names illustrate
+the choices. All payloads are synthetic. No third-party artwork is included.
+
+The Rust client profile accepts multiple graphics packs under
+`graphics/packs/<pack-id>/`. Native activation and live reload require
+support in the client. The original client uses one pack at a time.
+
+1. In **classic-original**, verify the stock installation before the first
+   switch. Select one graphics pack or clear the selection to restore stock.
+2. Choose **Preview graphics change**. New textures can come from the
+   source folder's matching pack directory or from loose files. The launcher
+   checks the active files, backups, pack contents and available space.
+3. Close the game. Inspect the proposed replacements, then choose
+   **Review graphics change…** and **Apply graphics change**. The launcher
+   preserves stock under `.eq-launcher-graphics/original/`, saves pack
+   files in the same directories used by the Rust client and copies verified
+   textures into place. Keep both directories for offline switching.
+
+The launcher stops on unknown edits, damaged backups or missing originals.
+It stages rollback copies and tries to undo changes on cancellation or error.
+Individual files are replaced atomically. A power loss can interrupt a pack
+switch between files. Recheck the installation before trying again.
+The generated Titanium inventory describes stock files only. Testing a real
+pack requires a trusted inventory with its exact texture overrides.
 
 ## Reviewing local overrides
 

@@ -22,6 +22,8 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+pub mod graphics;
+
 #[cfg(test)]
 mod tests;
 

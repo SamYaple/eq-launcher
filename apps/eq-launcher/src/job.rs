@@ -1,5 +1,10 @@
 use anyhow::Result;
-use eq_install::{Control, Report, Selection, repair, scan};
+use eq_install::{
+    Control, Report, Selection,
+    manifest::TextureChange,
+    repair::{self, graphics},
+    scan,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -14,12 +19,16 @@ pub enum Request {
     Scan,
     Preview(PathBuf),
     Apply(repair::Plan),
+    PreviewGraphics(Option<PathBuf>, Vec<TextureChange>),
+    ApplyGraphics(graphics::Plan),
 }
 
 #[derive(Debug)]
 pub enum Outcome {
     Scanned(Report, usize),
     Preview(repair::Plan),
+    Graphics(graphics::Plan),
+    GraphicsApplied(Report, usize),
 }
 
 impl Request {
@@ -28,11 +37,28 @@ impl Request {
             Self::Scan => "Checking installation",
             Self::Preview(_) => "Checking source files",
             Self::Apply(_) => "Adding files and checking installation",
+            Self::PreviewGraphics(..) => "Checking textures, saved originals and packs",
+            Self::ApplyGraphics(_) => "Switching graphics and checking installation",
         }
     }
 
     fn run(self, root: PathBuf, selection: Selection, control: &Control<'_>) -> Result<Outcome> {
         let added = match self {
+            Self::PreviewGraphics(source, files) => {
+                return Ok(Outcome::Graphics(graphics::preview(
+                    &root,
+                    source.as_deref(),
+                    &files,
+                    control,
+                )?));
+            }
+            Self::ApplyGraphics(plan) => {
+                let count = graphics::apply(&plan, control)?;
+                return Ok(Outcome::GraphicsApplied(
+                    scan::inspect(&root, &selection, control)?,
+                    count,
+                ));
+            }
             Self::Preview(source) => {
                 let path = crate::review::config_path().ok();
                 return Ok(Outcome::Preview(repair::preview_with_exceptions(

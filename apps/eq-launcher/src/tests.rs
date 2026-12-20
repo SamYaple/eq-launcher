@@ -46,7 +46,10 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
         "maps/demo_1.txt",
         "uifiles/demo-duxaui/demo.xml",
         "uifiles/demo-rustle-4k/demo.xml",
+        "graphics/packs/eq-classic-hd/demo.dds",
+        "graphics/packs/highres-4x-hd/demo.dds",
     ] {
+        fs::create_dir_all(source.join(path).parent().unwrap())?;
         fs::write(source.join(path), path)?;
     }
     fs::write(target.join("maps/demo.txt"), "personal map")?;
@@ -68,13 +71,13 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
             .iter()
             .filter(|f| f.state == State::Missing)
             .count(),
-        7
+        9
     );
     app.start(Request::Preview(source.clone()));
     let Outcome::Preview(plan) = finish(&mut app) else {
         panic!("expected preview")
     };
-    assert_eq!(plan.additions().len(), 7);
+    assert_eq!(plan.additions().len(), 9);
     assert!(plan.space_error().is_none());
     assert_eq!(plan.budgets().len(), 1);
     assert!(plan.budgets()[0].required >= plan.bytes());
@@ -90,7 +93,7 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
     assert!(app.job.is_some());
     // A repeated answer must not consume or restart the in-flight repair.
     app.answer_confirmation(true);
-    let Outcome::Scanned(report, 7) = finish(&mut app) else {
+    let Outcome::Scanned(report, 9) = finish(&mut app) else {
         panic!("expected verified additions")
     };
     assert_eq!(
@@ -99,7 +102,7 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
             .iter()
             .filter(|f| f.state == State::Verified)
             .count(),
-        7
+        9
     );
     assert!(report.findings.iter().any(|f| f.state == State::Customized));
     assert_eq!(
@@ -274,7 +277,7 @@ fn map_conflicts_are_named_and_identical_content_is_shared() -> Result<()> {
         .extend(["maps".into(), "maps-labels".into()]);
     let error = app.catalog.selection().unwrap_err().to_string();
     assert!(
-        ["Atlas", "Landmarks", "maps/demo.txt"]
+        ["Brewall's", "Good's", "maps/demo.txt"]
             .iter()
             .all(|name| error.contains(name))
     );
@@ -298,5 +301,60 @@ fn invalid_component_cannot_start_installation() -> Result<()> {
     assert!(app.job.is_none());
     assert!(app.error.is_some());
     render(&mut app);
+    Ok(())
+}
+
+#[test]
+fn graphics_review_needs_approval_and_can_restore_offline() -> Result<()> {
+    let target = tempfile::tempdir()?;
+    let source = tempfile::tempdir()?;
+    let texture = target.path().join("demo.dds");
+    let pack = "graphics/packs/eq-classic-hd/demo.dds";
+    fs::write(&texture, "demo.dds")?;
+    fs::create_dir_all(source.path().join(pack).parent().unwrap())?;
+    fs::write(source.path().join(pack), pack)?;
+    let mut app = Launcher::new()?;
+    app.target = Some(target.path().to_owned());
+    app.donor = Some(source.path().to_owned());
+    app.catalog.switch_profile("classic-original".into())?;
+    app.catalog.extras.insert("legacy-eq-classic-hd".into());
+    assert!(
+        app.catalog
+            .repair_selection()?
+            .files
+            .iter()
+            .any(|entry| entry.path == "demo.dds" && entry.component == "stock-texture")
+    );
+    app.preview_graphics();
+    assert!(matches!(finish(&mut app), Outcome::Graphics(_)));
+    app.answer_confirmation(true);
+    assert!(app.job.is_none());
+    app.request_confirmation();
+    render(&mut app);
+    assert!(app.confirming);
+    app.answer_confirmation(false);
+    assert!(app.job.is_none());
+    assert_eq!(fs::read_dir(target.path())?.count(), 1);
+    assert_eq!(fs::read(&texture)?, b"demo.dds");
+    app.request_confirmation();
+    app.answer_confirmation(true);
+    assert!(matches!(finish(&mut app), Outcome::GraphicsApplied(_, 1)));
+    assert_eq!(fs::read(&texture)?, pack.as_bytes());
+    assert_eq!(fs::read(target.path().join(pack))?, pack.as_bytes());
+    app.donor = None;
+    source.close()?;
+    app.catalog.extras.clear();
+    app.preview_graphics();
+    finish(&mut app);
+    app.request_confirmation();
+    render(&mut app);
+    assert!(app.confirming);
+    app.answer_confirmation(true);
+    assert!(matches!(finish(&mut app), Outcome::GraphicsApplied(_, 1)));
+    assert_eq!(fs::read(&texture)?, b"demo.dds");
+    app.preview_graphics();
+    finish(&mut app);
+    app.request_confirmation();
+    assert!(!app.confirming);
     Ok(())
 }

@@ -101,6 +101,116 @@ pub fn single_graphics(json: &[u8], profile: &str) -> Result<bool> {
     Ok(Manifest::parse(json)?.profile(profile)?.executable == "original")
 }
 
+/// Legacy overrides and their native counterparts share a pack directory.
+impl Entry {
+    pub fn graphics_pack_id(&self) -> &str {
+        self.component
+            .strip_prefix("legacy-")
+            .unwrap_or(&self.component)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TextureChange {
+    pub original: Entry,
+    pub desired: Entry,
+    pub variants: Vec<Entry>,
+}
+
+/// Include stock destinations left behind by a previous, possibly disjoint,
+/// pack. Never infer an original from the contents of the installation.
+pub fn texture_changes(
+    json: &[u8],
+    profile: &str,
+    extras: &[String],
+) -> Result<Vec<TextureChange>> {
+    let doc = Manifest::parse(json)?;
+    let preset = doc.profile(profile)?;
+    let selected = resolve(json, profile, extras)?;
+    if preset.executable != "original" {
+        return Ok(Vec::new());
+    }
+    let graphics: BTreeMap<_, _> = doc
+        .components
+        .iter()
+        .filter(|c| c.graphics)
+        .map(|c| (&c.id, c))
+        .collect();
+    let baseline: Vec<_> = extras
+        .iter()
+        .filter(|id| !graphics.contains_key(*id))
+        .cloned()
+        .collect();
+    let stock = resolve(json, profile, &baseline)?;
+    ensure!(
+        stock
+            .files
+            .iter()
+            .all(|f| !graphics.contains_key(&f.component)),
+        "The stock selection cannot depend on a graphics replacement"
+    );
+    let mut variants = BTreeMap::new();
+    let mut pack_ids = BTreeSet::new();
+    for id in &preset.optional {
+        if graphics.contains_key(id) {
+            let pack = id.strip_prefix("legacy-").unwrap_or(id);
+            crate::packs::validate_pack_id(pack)?;
+            ensure!(
+                pack_ids.insert(pack.to_ascii_lowercase()),
+                "Ambiguous graphics folder {pack}"
+            );
+        }
+    }
+    for f in &doc.files {
+        if let Some(component) = graphics.get(&f.component)
+            && preset.optional.contains(&f.component)
+        {
+            validate_texture(f, component, preset)?;
+            variants.entry(&f.path).or_insert_with(Vec::new).push(f);
+        }
+    }
+    let mut desired: BTreeMap<_, _> = selected.files.iter().map(|f| (&f.path, f)).collect();
+    let mut changes = Vec::new();
+    for original in stock.files {
+        let Some(available) = variants.get(&original.path) else {
+            continue;
+        };
+        let alternatives: Vec<_> = available
+            .iter()
+            .copied()
+            .filter(|entry| {
+                graphics[&entry.component]
+                    .overrides
+                    .contains(&original.component)
+            })
+            .cloned()
+            .collect();
+        if alternatives.is_empty() {
+            continue;
+        }
+        let next = desired
+            .remove(&original.path)
+            .context("Missing graphics destination")?;
+        ensure!(
+            original.kind == Kind::Required && (*next == original || alternatives.contains(next)),
+            "No verified graphics replacement for {}",
+            original.path
+        );
+        changes.push(TextureChange {
+            original,
+            desired: next.clone(),
+            variants: alternatives,
+        });
+    }
+    ensure!(
+        !desired
+            .values()
+            .any(|f| graphics.contains_key(&f.component)),
+        "Select the original assets first before applying this graphics pack"
+    );
+    Ok(changes)
+}
+
 /// Resolve required dependencies and selected extras, independent of input order.
 /// A deselected path remains listed as excluded. No deletion is implied.
 pub fn resolve(json: &[u8], profile: &str, extras: &[String]) -> Result<Selection> {
@@ -614,7 +724,7 @@ mod tests {
 
     #[test]
     fn classic_only_and_luclin() {
-        assert_eq!(profiles(DEMO).unwrap(), ["classic"]);
+        assert_eq!(profiles(DEMO).unwrap(), ["classic", "classic-original"]);
         assert_eq!(
             options(DEMO, "classic").unwrap(),
             [
@@ -622,7 +732,9 @@ mod tests {
                 "maps",
                 "maps-labels",
                 "skin-duxaui",
-                "skin-rustle-4k"
+                "skin-rustle-4k",
+                "eq-classic-hd",
+                "highres-4x-hd"
             ]
         );
         let classic = check(&demo(), &[]).unwrap();
@@ -639,6 +751,9 @@ mod tests {
         assert_eq!(
             classic.excluded,
             [
+                "demo.dds",
+                "graphics/packs/eq-classic-hd/demo.dds",
+                "graphics/packs/highres-4x-hd/demo.dds",
                 "luclin.dat",
                 "maps/demo.txt",
                 "maps/demo_1.txt",
@@ -659,6 +774,9 @@ mod tests {
         assert_eq!(
             expanded.excluded,
             [
+                "demo.dds",
+                "graphics/packs/eq-classic-hd/demo.dds",
+                "graphics/packs/highres-4x-hd/demo.dds",
                 "maps/demo.txt",
                 "maps/demo_1.txt",
                 "uifiles/demo-duxaui/demo.xml",
@@ -690,6 +808,9 @@ mod tests {
         assert_eq!(
             pair.excluded,
             [
+                "demo.dds",
+                "graphics/packs/eq-classic-hd/demo.dds",
+                "graphics/packs/highres-4x-hd/demo.dds",
                 "luclin.dat",
                 "maps/demo.txt",
                 "shared.dat",
@@ -706,13 +827,15 @@ mod tests {
             "maps-labels",
             "skin-duxaui",
             "skin-rustle-4k",
+            "eq-classic-hd",
+            "highres-4x-hd",
         ];
         let all = check(&demo(), &extras).unwrap();
         extras.reverse();
         extras.push("luclin");
         assert_eq!(all, check(&demo(), &extras).unwrap());
-        assert_eq!(all.files.len(), 8);
-        assert!(all.excluded.is_empty());
+        assert_eq!(all.files.len(), 10);
+        assert_eq!(all.excluded, ["demo.dds"]);
         assert!(all.files.iter().any(|f| f.kind == Kind::Map));
         assert!(all.files.iter().any(|f| f.kind == Kind::Skin));
         let temp = tempfile::tempdir().unwrap();
@@ -771,6 +894,7 @@ mod tests {
         doc["profiles"][0]["server"] = json!("quarm");
         assert!(check(&doc, &[]).is_err());
         doc["generation"] = json!("takp");
+        doc["profiles"][1]["server"] = json!("quarm");
         assert!(check(&doc, &[]).is_ok());
         doc["profiles"][0]["executable"] = json!("../../evil");
         assert!(check(&doc, &[]).is_err());

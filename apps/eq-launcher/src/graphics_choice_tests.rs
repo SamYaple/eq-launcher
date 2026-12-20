@@ -12,9 +12,11 @@ fn frame(catalog: &mut Catalog, ctx: &egui::Context, events: Vec<egui::Event>) -
         )),
         ..Default::default()
     };
-    ctx.run_ui(input, |ui| {
+    let mut output = ctx.run_ui(input, |ui| {
         catalog.controls(ui).unwrap();
-    })
+    });
+    output.textures_delta.clear();
+    output
 }
 
 fn label(output: &egui::FullOutput, text: &str) -> egui::Pos2 {
