@@ -1,6 +1,10 @@
 //! Original-client texture switching with synthetic ASCII assets only.
 use anyhow::Result;
-use eq_install::{Control, manifest, repair::graphics};
+use eq_install::{
+    Control, State, manifest,
+    repair::{self, graphics},
+    scan,
+};
 use std::{
     fs,
     path::PathBuf,
@@ -8,6 +12,7 @@ use std::{
 };
 
 const DEMO: &[u8] = include_bytes!("../../../manifests/graphics-demo.json");
+const BACKUP: &str = ".eq-launcher-graphics/original/example.dds";
 const STOCK: &str = "example.dds";
 const BRIGHT: &str = "graphics/packs/bright/example.dds";
 const DARK: &str = "graphics/packs/dark/example.dds";
@@ -78,9 +83,11 @@ fn switch_variants_and_restore_stock_without_the_original_donor() -> Result<()> 
     assert_eq!(graphics::apply(&plan, &control())?, 1);
     assert_eq!(fs::read(f.target.join(STOCK))?, BRIGHT.as_bytes());
     assert_eq!(fs::read(f.donor.join(STOCK))?, BRIGHT.as_bytes());
+    assert_eq!(fs::read(f.target.join(BACKUP))?, STOCK.as_bytes());
+    assert_eq!(fs::read(f.target.join(BRIGHT))?, BRIGHT.as_bytes());
 
     // Exercise the per-component donor layout separately from the flat source.
-    let dark = f.donor.join("graphics/packs/legacy-dark/example.dds");
+    let dark = f.donor.join(DARK);
     fs::create_dir_all(dark.parent().unwrap())?;
     fs::write(&dark, DARK)?;
     fs::rename(f.donor.join(STOCK), f.donor.join("bright.saved"))?;
@@ -94,6 +101,37 @@ fn switch_variants_and_restore_stock_without_the_original_donor() -> Result<()> 
     let repeated = f.preview(Some("legacy-dark"), false)?;
     assert!(repeated.changes().is_empty());
     f.switch(None, false, STOCK)?;
+    assert_eq!(fs::read(f.target.join(BACKUP))?, STOCK.as_bytes());
+
+    // Legacy saved both textures in the same folders checked by the native client.
+    let native = manifest::resolve(DEMO, "native", &["bright".into(), "dark".into()])?;
+    let report = scan::inspect(&f.target, &native, &control())?;
+    for path in [STOCK, BRIGHT, DARK] {
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|file| file.path == path && file.state == State::Verified),
+            "unverified {path}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn original_client_can_activate_a_pack_installed_for_native() -> Result<()> {
+    let f = Fixture::new()?;
+    let dark = f.donor.join(DARK);
+    fs::create_dir_all(dark.parent().unwrap())?;
+    fs::write(&dark, DARK)?;
+    let native = manifest::resolve(DEMO, "native", &["dark".into()])?;
+    let plan = repair::preview(&f.target, &f.donor, &native, &control())?;
+    assert_eq!(repair::apply(&plan, &control())?, 1);
+    assert_eq!(fs::read(f.target.join(STOCK))?, STOCK.as_bytes());
+    assert!(!f.target.join(BACKUP).exists());
+    f.switch(Some("legacy-dark"), false, DARK)?;
+    f.switch(None, false, STOCK)?;
+    assert_eq!(fs::read(f.target.join(DARK))?, DARK.as_bytes());
     Ok(())
 }
 
@@ -127,14 +165,29 @@ fn corrupt_stock_backup_cannot_restore_over_a_good_variant() -> Result<()> {
     let f = Fixture::new()?;
     f.switch(Some("legacy-bright"), true, BRIGHT)?;
     let plan = f.preview(None, false)?;
-    let stock = manifest::resolve(DEMO, "legacy", &[])?;
-    let cache = f.target.join(".eq-launcher-graphics");
-    let backup = cache.join(format!("{}.blob", stock.files[0].sha256));
+    let backup = f.target.join(BACKUP);
     assert_eq!(fs::read(&backup)?, STOCK.as_bytes());
     fs::write(&backup, "x".repeat(STOCK.len()))?;
     assert!(graphics::apply(&plan, &control()).is_err());
     assert!(f.preview(None, false).is_err());
     assert_eq!(fs::read(f.target.join(STOCK))?, BRIGHT.as_bytes());
+    Ok(())
+}
+
+#[test]
+fn changed_native_pack_is_not_overwritten_even_with_a_valid_donor() -> Result<()> {
+    let f = Fixture::new()?;
+    f.switch(Some("legacy-bright"), true, BRIGHT)?;
+    f.switch(None, false, STOCK)?;
+    let plan = f.preview(Some("legacy-bright"), true)?;
+    let custom = "x".repeat(BRIGHT.len());
+    let native = f.target.join(BRIGHT);
+    fs::write(&native, &custom)?;
+    assert!(graphics::apply(&plan, &control()).is_err());
+    assert!(f.preview(Some("legacy-bright"), true).is_err());
+    assert_eq!(fs::read(native)?, custom.as_bytes());
+    assert_eq!(fs::read(f.target.join(STOCK))?, STOCK.as_bytes());
+    assert_eq!(fs::read(f.target.join(BACKUP))?, STOCK.as_bytes());
     Ok(())
 }
 
