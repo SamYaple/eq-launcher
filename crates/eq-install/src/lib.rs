@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub mod allow;
 mod github;
 pub mod installation;
+pub mod ma_store;
 pub mod manifest;
 pub mod packs;
 pub mod play;

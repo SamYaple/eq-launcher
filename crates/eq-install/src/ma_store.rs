@@ -1,0 +1,497 @@
+//! Private MA Client store for a trusted, idle, per-user directory outside EQ.
+//! The caller authenticates release metadata and supplies the raw executable.
+//! This module never downloads or executes anything. The local pointer is
+//! trusted state, not a substitute for authenticating a release.
+//!
+//! A crash before pointer publication can leave a verified, inactive release.
+//! Reinstalling the exact release verifies and reuses it without overwriting.
+use crate::{
+    Control, hash_file,
+    preferences::{self, Preference},
+    space,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::atomic::Ordering,
+};
+
+pub fn host_target() -> Result<&'static str> {
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Ok("x86_64-pc-windows-msvc")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Ok("x86_64-unknown-linux-gnu")
+    } else {
+        anyhow::bail!("MA Client requires x86-64 Windows or Linux")
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asset {
+    pub release: String,
+    pub target: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+impl Asset {
+    // Stable channel only. Require canonical decimal components so two
+    // spellings cannot address the same release or alter path resolution.
+    fn version(&self) -> Result<[u64; 3]> {
+        ensure!(self.target == host_target()?, "Wrong MA Client platform");
+        ensure!(
+            (1..=512 * 1024 * 1024).contains(&self.size)
+                && self.sha256.len() == 64
+                && self
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "Invalid MA Client asset"
+        );
+        let mut parts = self.release.split('.');
+        let mut version = [0; 3];
+        for number in &mut version {
+            let text = parts.next().context("Missing release component")?;
+            *number = text.parse::<u64>().context("Invalid stable release")?;
+            ensure!(text == number.to_string(), "Noncanonical stable release");
+        }
+        ensure!(
+            parts.next().is_none(),
+            "Expected a stable MA Client release"
+        );
+        Ok(version)
+    }
+
+    fn path(&self, root: &Path) -> PathBuf {
+        root.join(format!(
+            "ma-client-{}{}",
+            self.release,
+            std::env::consts::EXE_SUFFIX
+        ))
+    }
+
+    fn verify(&self, path: &Path, control: &Control<'_>) -> Result<()> {
+        ensure!(
+            regular(path)? == Some(self.size),
+            "Missing or wrong-sized MA Client"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path)?.permissions().mode();
+            ensure!(
+                mode & 0o7022 == 0 && mode & 0o100 != 0,
+                "Unsafe or non-executable MA Client"
+            );
+        }
+        ensure!(
+            hash_file(path, control)? == self.sha256,
+            "MA Client SHA-256 mismatch"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pointer {
+    active: Asset,
+    previous: Option<Asset>,
+    highest: Asset,
+}
+
+impl Preference for Pointer {
+    const MAX_BYTES: u64 = 4096;
+    fn validate(&self) -> Result<()> {
+        let active = self.active.version()?;
+        let highest = self.highest.version()?;
+        ensure!(
+            self.active == self.highest || (active < highest && self.previous.is_none()),
+            "Invalid MA Client current release"
+        );
+        if let Some(previous) = &self.previous {
+            ensure!(
+                previous.version()? < active,
+                "Invalid MA Client rollback release"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn state(root: &Path) -> Result<Option<Pointer>> {
+    ensure!(
+        root.is_absolute()
+            && root.file_name().is_some()
+            && !root.components().any(|c| c == Component::ParentDir),
+        "Choose an absolute private MA Client directory"
+    );
+    // The preference reader checks all existing ancestors and refuses
+    // symlinks, junctions, a linked pointer, oversized JSON or invalid data.
+    preferences::load(&root.join("current.json"))
+}
+
+fn regular(path: &Path) -> Result<Option<u64>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    ensure!(
+        meta.is_file() && !meta.is_symlink(),
+        "Expected a regular MA Client file"
+    );
+    #[cfg(windows)]
+    let links = {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            meta.file_attributes() & 0x400 == 0,
+            "Refusing a redirected MA Client file"
+        );
+        winapi_util::file::information(&File::open(path)?)?.number_of_links()
+    };
+    #[cfg(unix)]
+    let links = std::os::unix::fs::MetadataExt::nlink(&meta);
+    #[cfg(any(windows, unix))]
+    ensure!(links == 1, "Refusing a hard-linked MA Client file");
+    Ok(Some(meta.len()))
+}
+
+fn check_cancel(control: &Control<'_>) -> Result<()> {
+    ensure!(!control.cancel.load(Ordering::Relaxed), "cancelled");
+    Ok(())
+}
+
+// Budget all missing directories, the lock and temporary pointer, and
+// exactly one binary. The binary publishes in place on the same volume.
+fn budget(root: &Path, bytes: Option<u64>) -> Result<()> {
+    let mut dir = root;
+    let mut counts = vec![0, Pointer::MAX_BYTES];
+    while !dir.try_exists()? {
+        counts.push(0);
+        dir = dir.parent().context("Missing MA Client storage volume")?;
+    }
+    counts.extend(bytes);
+    let additions = counts
+        .into_iter()
+        .map(|bytes| space::Allocation {
+            directory: dir.to_owned(),
+            bytes,
+            present: 0,
+        })
+        .collect();
+    space::check(&space::Plan {
+        additions,
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+/// Check the release, platform, version floor and available space before a
+/// download. Does not create the directory, reserve bytes or trust a cache hit.
+pub fn preflight(root: &Path, asset: &Asset) -> Result<()> {
+    let incoming = asset.version()?;
+    if let Some(existing) = state(root)? {
+        ensure!(
+            asset == &existing.highest || incoming > existing.highest.version()?,
+            "Older or conflicting MA Client release"
+        );
+    }
+    let size = regular(&asset.path(root))?;
+    ensure!(
+        size.is_none_or(|len| len == asset.size),
+        "Conflicting cached MA Client"
+    );
+    budget(root, size.is_none().then_some(asset.size))
+}
+
+// Hold a cooperative OS lock through the whole read-modify-publish cycle.
+// A lock file left after interruption is harmless: the OS releases its lock.
+fn lock(root: &Path) -> Result<File> {
+    let mut dirs = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.recursive(true).create(root)?;
+    space::existing_directory(root)?;
+    let path = root.join("update.lock");
+    regular(&path)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    lock.try_lock()
+        .context("Another MA Client update is in progress")?;
+    Ok(lock)
+}
+
+pub fn current(root: &Path, control: &Control<'_>) -> Result<Option<(Asset, PathBuf)>> {
+    check_cancel(control)?;
+    let Some(pointer) = state(root)? else {
+        return Ok(None);
+    };
+    let path = pointer.active.path(root);
+    pointer.active.verify(&path, control)?;
+    Ok(Some((pointer.active, path)))
+}
+
+fn publish(
+    root: &Path,
+    asset: &Asset,
+    mut input: impl Read,
+    control: &Control<'_>,
+) -> Result<PathBuf> {
+    let path = asset.path(root);
+    if regular(&path)?.is_some() {
+        asset.verify(&path, control)?;
+        return Ok(path);
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+    let total = usize::try_from(asset.size)?;
+    let mut buf = vec![0; 128 * 1024];
+    let mut done = 0;
+    (control.progress)(0, total);
+    while done < total {
+        check_cancel(control)?;
+        let count = buf.len().min(total - done);
+        let n = input.read(&mut buf[..count])?;
+        ensure!(n > 0, "Truncated MA Client download");
+        tmp.write_all(&buf[..n])?;
+        done += n;
+        (control.progress)(done, total);
+    }
+    check_cancel(control)?;
+    ensure!(input.read(&mut [0])? == 0, "Oversized MA Client download");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    tmp.as_file().sync_all()?;
+    asset.verify(tmp.path(), control)?;
+    check_cancel(control)?;
+    tmp.persist_noclobber(&path).map_err(|e| e.error)?;
+    Ok(path)
+}
+
+/// Publish an immutable release and atomically switch the active pointer.
+/// Exact cache hits are reverified without consuming the input.
+pub fn install(
+    root: &Path,
+    asset: &Asset,
+    input: impl Read,
+    control: &Control<'_>,
+) -> Result<PathBuf> {
+    check_cancel(control)?;
+    preflight(root, asset)?;
+    let _lock = lock(root)?;
+    preflight(root, asset)?;
+    let previous = current(root, control)?.map(|(asset, _)| asset);
+    if previous.as_ref() == Some(asset) {
+        return Ok(asset.path(root));
+    }
+    let path = publish(root, asset, input, control)?;
+    let next = Pointer {
+        active: asset.clone(),
+        previous,
+        highest: asset.clone(),
+    };
+    budget(root, None)?;
+    check_cancel(control)?;
+    preferences::save(&root.join("current.json"), &next)?;
+    Ok(path)
+}
+
+/// Restore the previous verified release once. Keep the highest version
+/// accepted so a subsequent ordinary update cannot silently downgrade it.
+pub fn rollback(root: &Path, control: &Control<'_>) -> Result<PathBuf> {
+    check_cancel(control)?;
+    let mut next = state(root)?.context("No installed MA Client")?;
+    let previous = next
+        .previous
+        .take()
+        .context("No previous MA Client release")?;
+    budget(root, None)?;
+    let _lock = lock(root)?;
+    let before = state(root)?.context("Missing MA Client pointer")?;
+    ensure!(
+        before.active == next.active && before.previous.as_ref() == Some(&previous),
+        "MA Client changed during rollback"
+    );
+    let path = previous.path(root);
+    previous.verify(&path, control)?;
+    next.active = previous;
+    check_cancel(control)?;
+    preferences::save(&root.join("current.json"), &next)?;
+    Ok(path)
+}
+
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::{fmt::Write as _, sync::atomic::AtomicBool};
+
+    fn asset(release: &str, data: &[u8]) -> Asset {
+        let mut sha256 = String::new();
+        for byte in Sha256::digest(data) {
+            write!(sha256, "{byte:02x}").unwrap();
+        }
+        Asset {
+            release: release.into(),
+            target: host_target().unwrap().into(),
+            sha256,
+            size: data.len() as u64,
+        }
+    }
+
+    fn control() -> Control<'static> {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        Control {
+            cancel: &STOP,
+            progress: &|_, _| {},
+        }
+    }
+
+    #[test]
+    fn upgrade_rollback_and_reactivate_preserve_version_floor() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = &tmp.path().join("prefs/ma-client");
+        let old = asset("0.9.0", b"old");
+        let new = asset("0.10.0", b"new");
+        let c = &control();
+        assert_eq!(current(root, c)?, None);
+        preflight(root, &old)?;
+        assert!(!root.exists());
+        let first = install(root, &old, &b"old"[..], c)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&first)?.permissions().mode() & 0o777, 0o700);
+        }
+        let second = install(root, &new, &b"new"[..], c)?;
+        assert_eq!(fs::read(&first)?, b"old");
+        assert_eq!(current(root, c)?, Some((new.clone(), second.clone())));
+        assert!(preflight(root, &old).is_err());
+        assert!(preflight(root, &asset("0.10.0", b"alt")).is_err());
+        assert_eq!(rollback(root, c)?, first);
+        assert_eq!(current(root, c)?, Some((old, first)));
+        assert!(rollback(root, c).is_err());
+        assert!(preflight(root, &asset("0.9.1", b"mid")).is_err());
+        assert_eq!(install(root, &new, std::io::empty(), c)?, second);
+        assert_eq!(install(root, &new, std::io::empty(), c)?, second);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_and_cancelled_downloads_leave_active_release_unchanged() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let old = asset("1.0.0", b"old");
+        let new = asset("2.0.0", b"new");
+        let path = install(root, &old, &b"old"[..], &control())?;
+        let before = fs::read(root.join("current.json"))?;
+        for bytes in [&b"ne"[..], b"new!", b"bad"] {
+            assert!(install(root, &new, bytes, &control()).is_err());
+        }
+        let stop = AtomicBool::new(false);
+        let cancel = Control {
+            cancel: &stop,
+            progress: &|n, _| stop.store(n > 0, Ordering::Relaxed),
+        };
+        assert!(install(root, &new, &b"new"[..], &cancel).is_err());
+        assert!(stop.load(Ordering::Relaxed));
+        assert_eq!(before, fs::read(root.join("current.json"))?);
+        assert_eq!(current(root, &control())?, Some((old, path)));
+        assert!(!new.path(root).exists());
+        assert_eq!(fs::read_dir(root)?.count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn rechecks_previous_active_and_inactive_files_without_overwriting() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let c = &control();
+        let old = install(root, &asset("1.0.0", b"old"), &b"old"[..], c)?;
+        let new = asset("2.0.0", b"new");
+        let active = install(root, &new, &b"new"[..], c)?;
+        fs::write(&old, b"bad")?;
+        assert!(rollback(root, c).is_err());
+        assert_eq!(current(root, c)?.unwrap().0, new);
+        fs::write(&old, b"old")?;
+        fs::write(&active, b"bad")?;
+        assert!(current(root, c).is_err());
+        assert_eq!(rollback(root, c)?, old);
+        assert!(install(root, &new, &b"new"[..], c).is_err());
+        assert_eq!(fs::read(active)?, b"bad");
+        assert_eq!(current(root, c)?.unwrap().1, old);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_metadata_fails_before_any_write() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = &tmp.path().join("store");
+        for release in [
+            "../1.0.0",
+            "0.1.0-beta.1",
+            "00.0.1",
+            "1.2",
+            "1.2.3.4",
+            "+1.2.3",
+        ] {
+            assert!(preflight(root, &asset(release, b"x")).is_err());
+        }
+        let valid = asset("1.2.3", b"x");
+        for bad in [
+            Asset {
+                target: "other".into(),
+                ..valid.clone()
+            },
+            Asset {
+                sha256: "A".repeat(64),
+                ..valid.clone()
+            },
+            Asset {
+                size: 0,
+                ..valid.clone()
+            },
+            Asset {
+                size: 512 * 1024 * 1024 + 1,
+                ..valid.clone()
+            },
+        ] {
+            assert!(install(root, &bad, &b"x"[..], &control()).is_err());
+        }
+        assert!(!root.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_concurrent_updates_corrupt_pointers_and_linked_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let item = asset("1.0.0", b"abc");
+        let writer = lock(root)?;
+        assert!(install(root, &item, &b"abc"[..], &control()).is_err());
+        drop(writer);
+        let path = install(root, &item, &b"abc"[..], &control())?;
+        fs::hard_link(path, root.join("alias"))?;
+        assert!(current(root, &control()).is_err());
+        let pointer = root.join("current.json");
+        fs::write(&pointer, b"{")?;
+        assert!(install(root, &asset("2.0.0", b"new"), &b"new"[..], &control()).is_err());
+        assert_eq!(fs::read(pointer)?, b"{");
+        Ok(())
+    }
+}
