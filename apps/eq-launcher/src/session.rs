@@ -515,7 +515,7 @@ impl Session {
                     ui.colored_label(GOLD, message);
                 }
             }
-            if ui.link("Choose existing proxy…").clicked() {
+            if ui.link("Choose existing proxy").clicked() {
                 self.browse_proxy();
             }
         });
@@ -597,7 +597,7 @@ impl Session {
                             return;
                         }
                         if ui
-                            .add_enabled(!self.offline, egui::Button::new("Choose existing proxy…"))
+                            .add_enabled(!self.offline, egui::Button::new("Choose existing proxy"))
                             .clicked()
                         {
                             self.browse_proxy();
