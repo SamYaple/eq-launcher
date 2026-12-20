@@ -23,6 +23,7 @@ use std::{
 };
 
 pub mod graphics;
+pub mod torrent;
 
 #[cfg(test)]
 mod tests;
@@ -270,9 +271,16 @@ enum Action {
     Skip(&'static str),
 }
 
-fn decide(plan: &Plan, entry: &Entry, control: &Control<'_>, rules: Option<&Rules>) -> Action {
+// An Add here means the target is eligible. Each provider must still check
+// the source, mount boundaries and storage before proposing an addition.
+fn target_action(
+    target: &Root,
+    entry: &Entry,
+    control: &Control<'_>,
+    rules: Option<&Rules>,
+) -> Action {
     // Report only manifest-relative paths. OS errors may expose private paths.
-    let installed = match plan.target.size(entry, false) {
+    let installed = match target.size(entry, false) {
         Ok(size) => size,
         Err(e) if e.is::<std::io::Error>() => {
             return Action::Skip("installation path is unreadable");
@@ -286,7 +294,7 @@ fn decide(plan: &Plan, entry: &Entry, control: &Control<'_>, rules: Option<&Rule
         if size != entry.size && rules.is_none() {
             return Action::Skip(SIZE);
         }
-        let Ok(actual) = crate::fingerprint(&plan.target.path.join(&entry.path), control) else {
+        let Ok(actual) = crate::fingerprint(&target.path.join(&entry.path), control) else {
             return Action::Skip("installed file is unreadable, file preserved");
         };
         if actual.size == entry.size && actual.sha256 == entry.sha256 {
@@ -313,6 +321,14 @@ fn decide(plan: &Plan, entry: &Entry, control: &Control<'_>, rules: Option<&Rule
     }
     if protected(&entry.path) {
         return Action::Skip("missing, protected path or unsupported file type");
+    }
+    Action::Add
+}
+
+fn decide(plan: &Plan, entry: &Entry, control: &Control<'_>, rules: Option<&Rules>) -> Action {
+    match target_action(&plan.target, entry, control, rules) {
+        Action::Add => {}
+        other => return other,
     }
     let size = match plan.donor.size(entry, false) {
         Ok(Some(size)) => size,

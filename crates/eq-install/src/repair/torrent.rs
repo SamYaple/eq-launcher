@@ -1,0 +1,336 @@
+//! Read-only torrent planning, independent of the transport. The caller
+//! authenticates the catalog, obtains explicit approval **before** creating
+//! a private stage or contacting peers, and requests only [Plan::additions].
+//! Never point a torrent client at the game or share local scan results.
+//!
+//! After downloading, [staged] verifies the complete approved set through
+//! the ordinary donor preview. Keep the temporary directory alive through
+//! [super::apply]. As with donors, use trusted, quiescent local directories.
+use super::{Action, Root, check_cancel, check_mounts, linked, target_action};
+use crate::{Control, Entry, Kind, Selection, allow::Rules, manifest::validate_path, space};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
+
+#[derive(Clone, Debug)]
+pub struct Plan {
+    target: Root,
+    // The deepest existing ancestor is pinned even on first use when the
+    // private preferences directory has not yet been created.
+    base: Root,
+    parent: PathBuf,
+    approved: Selection,
+    bytes: u64,
+    unresolved: Vec<String>,
+    budgets: Vec<space::VolumeBudget>,
+    space_error: Option<String>,
+}
+
+impl Plan {
+    pub fn additions(&self) -> &[Entry] {
+        &self.approved.files
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn unresolved(&self) -> &[String] {
+        &self.unresolved
+    }
+
+    pub fn budgets(&self) -> &[space::VolumeBudget] {
+        &self.budgets
+    }
+
+    pub fn space_error(&self) -> Option<&str> {
+        self.space_error.as_deref()
+    }
+
+    pub fn staging_parent(&self) -> &Path {
+        &self.parent
+    }
+
+    // A new, empty stage and all its files coexist with the destination.
+    // Charge each relative directory once per copy, conservatively including
+    // existing target directories. Transport-specific extra files or piece
+    // buffers on disk must be budgeted separately by the transport.
+    fn budget(&self) -> Result<Vec<space::VolumeBudget>> {
+        if self.additions().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut cost = space::Plan::default();
+        let mut dirs = HashSet::new();
+        let allocation = |root: &Root, bytes| space::Allocation {
+            directory: root.path.clone(),
+            bytes,
+            present: 0,
+        };
+        for entry in self.additions() {
+            cost.scratch.push(allocation(&self.base, entry.size));
+            cost.additions.push(allocation(&self.target, entry.size));
+            for (end, _) in entry.path.match_indices('/') {
+                dirs.insert(&entry.path[..end]);
+            }
+        }
+        for _ in dirs {
+            cost.scratch.push(allocation(&self.base, 0));
+            cost.additions.push(allocation(&self.target, 0));
+        }
+        let missing = self
+            .parent
+            .strip_prefix(&self.base.path)?
+            .components()
+            .count();
+        for _ in 0..=missing {
+            cost.scratch.push(allocation(&self.base, 0));
+        }
+        space::check(&cost)
+    }
+
+    fn check_paths(&self) -> Result<()> {
+        ensure!(
+            !self.additions().is_empty(),
+            "No eligible files to download"
+        );
+        if let Some(error) = self.space_error() {
+            anyhow::bail!("{error}. Preview again after freeing space.");
+        }
+        self.target.check()?;
+        self.base.check()?;
+        for entry in self.additions() {
+            check_mounts(&self.target, entry)?;
+            ensure!(
+                self.target.size(entry, false)?.is_none(),
+                "Installation changed since preview. Check files again."
+            );
+        }
+        Ok(())
+    }
+
+    /// Repeat the pre-download checks without writing or reserving space.
+    pub fn recheck(&self) -> Result<()> {
+        self.check_paths()?;
+        let (base, _) = locate(&self.parent)?;
+        ensure!(
+            self.base.identity == base.identity,
+            "Staging parent changed since preview"
+        );
+        self.budget()?;
+        Ok(())
+    }
+
+    /// Only after approval. Parent creation refuses concurrent replacements.
+    pub fn create_stage(&self) -> Result<tempfile::TempDir> {
+        self.recheck()?;
+        let mut path = self.base.path.clone();
+        for part in self.parent.strip_prefix(&self.base.path)?.components() {
+            path.push(part);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&path)?;
+            }
+            #[cfg(not(unix))]
+            fs::create_dir(&path)?;
+        }
+        let parent = Root::open(&path)?;
+        ensure!(
+            !self.target.contains(&parent)?,
+            "Cannot stage inside the game folder"
+        );
+        let mut temp = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temp.permissions(fs::Permissions::from_mode(0o700));
+        }
+        Ok(temp
+            .prefix(".eq-launcher-torrent-")
+            .tempdir_in(&parent.path)?)
+    }
+}
+
+// Find the volume on which a private directory would be created. Do not
+// follow a link to probe a deeper path, even if the link is dangling.
+fn locate(parent: &Path) -> Result<(Root, PathBuf)> {
+    ensure!(
+        !parent.as_os_str().is_empty()
+            && !parent.components().any(|part| part == Component::ParentDir),
+        "Invalid staging parent"
+    );
+    let path = std::path::absolute(parent)?;
+    let mut existing = None;
+    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        match fs::symlink_metadata(part) {
+            Ok(meta) => {
+                ensure!(meta.is_dir() && !linked(&meta), "Unsafe staging directory");
+                existing = Some(part);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let ancestor = existing.context("Missing staging volume")?;
+    let base = Root::open(ancestor)?;
+    let mut resolved = base.path.clone();
+    for part in path.strip_prefix(ancestor)?.components() {
+        validate_path(
+            part.as_os_str()
+                .to_str()
+                .context("Invalid staging folder name")?,
+        )?;
+        resolved.push(part);
+    }
+    Ok((base, resolved))
+}
+
+// Check direct API inputs too. Reject ambiguous file/directory spellings
+// before the transport can materialize any part of a download.
+fn validate(files: &[Entry], control: &Control<'_>) -> Result<()> {
+    let mut paths = HashMap::new();
+    for file in files {
+        check_cancel(control)?;
+        validate_path(&file.path)?;
+        ensure!(
+            file.sha256.len() == 64
+                && file
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "Invalid file checksum"
+        );
+        for (end, _) in file.path.match_indices('/') {
+            let dir = &file.path[..end];
+            let stored = paths.entry(dir.to_ascii_lowercase()).or_insert(Some(dir));
+            ensure!(*stored == Some(dir), "Conflicting directory paths");
+        }
+        ensure!(
+            paths.insert(file.path.to_ascii_lowercase(), None).is_none(),
+            "Duplicate or conflicting file paths"
+        );
+    }
+    Ok(())
+}
+
+/// Only selected required assets whose path, size and SHA-256 match the
+/// independently verified inventory can be requested. No filesystem writes,
+/// tracker announcements, network requests or automatic content sharing.
+pub fn preview(
+    target: &Path,
+    staging_parent: &Path,
+    selected: &Selection,
+    available: &[Entry],
+    control: &Control<'_>,
+    config: Option<&Path>,
+) -> Result<Plan> {
+    check_cancel(control)?;
+    ensure!(
+        !selected.revision.trim().is_empty()
+            && !selected.generation.trim().is_empty()
+            && !selected.files.is_empty(),
+        "incomplete selection"
+    );
+    validate(&selected.files, control)?;
+    validate(available, control)?;
+    let catalog: HashMap<_, _> = available
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+    let target = Root::open(target).context("Cannot open installation")?;
+    let (base, parent) = locate(staging_parent)?;
+    ensure!(
+        !target.contains(&base)?,
+        "Cannot stage inside the game folder"
+    );
+    let rules = config.and_then(|path| Rules::load(path, &target.path, selected).ok());
+    let mut additions = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut bytes = 0_u64;
+    for (i, file) in selected.files.iter().enumerate() {
+        check_cancel(control)?;
+        let decision = match target_action(&target, file, control, rules.as_ref()) {
+            Action::Add
+                if file.kind != Kind::Required || file.path.eq_ignore_ascii_case("eqhost.txt") =>
+            {
+                Action::Skip("missing, excluded from torrent repair")
+            }
+            Action::Add
+                if !catalog.get(file.path.as_str()).is_some_and(|item| {
+                    item.kind == Kind::Required
+                        && item.size == file.size
+                        && item.sha256 == file.sha256
+                }) =>
+            {
+                Action::Skip("missing, no matching torrent file")
+            }
+            Action::Add if check_mounts(&target, file).is_err() => {
+                Action::Skip("missing, mount boundary or unverified destination")
+            }
+            other => other,
+        };
+        check_cancel(control)?;
+        match decision {
+            Action::Add => {
+                bytes = bytes.checked_add(file.size).context("plan size overflow")?;
+                additions.push(file.clone());
+            }
+            Action::Skip(reason) => unresolved.push(format!("{}: {reason}", file.path)),
+            Action::Keep => {}
+        }
+        (control.progress)(i + 1, selected.files.len());
+    }
+    check_cancel(control)?;
+    let mut plan = Plan {
+        target,
+        base,
+        parent,
+        approved: Selection {
+            revision: selected.revision.clone(),
+            generation: selected.generation.clone(),
+            files: additions,
+            excluded: vec![],
+        },
+        bytes,
+        unresolved,
+        budgets: Vec::new(),
+        space_error: None,
+    };
+    match plan.budget() {
+        Ok(budgets) => plan.budgets = budgets,
+        Err(err) => plan.space_error = Some(format!("{err:#}")),
+    }
+    Ok(plan)
+}
+
+/// Convert staged content to a normal, verified donor plan. A partial or
+/// stale download must be reviewed again. No exceptions apply to the stage.
+pub fn staged(plan: &Plan, staged_root: &Path, control: &Control<'_>) -> Result<super::Plan> {
+    check_cancel(control)?;
+    plan.check_paths()?;
+    let parent = Root::open(plan.staging_parent())?;
+    let stage = Root::open(staged_root)?;
+    ensure!(
+        parent.identity != stage.identity
+            && parent.contains(&stage)?
+            && !plan.target.contains(&stage)?
+            && !stage.contains(&plan.target)?,
+        "Expected a separate private staging folder"
+    );
+    for entry in plan.additions() {
+        check_cancel(control)?;
+        check_mounts(&stage, entry)?;
+    }
+    let verified = super::preview(&plan.target.path, &stage.path, &plan.approved, control)?;
+    ensure!(
+        verified.target.identity == plan.target.identity
+            && verified.donor.identity == stage.identity
+            && verified.additions() == plan.additions(),
+        "Staged files or installation differ from the approved repair. Preview again."
+    );
+    Ok(verified)
+}

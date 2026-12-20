@@ -369,3 +369,171 @@ fn unsigned_manifest_cannot_install_programs_or_configure_git() {
     assert!(existing.unresolved().is_empty());
     assert!(existing.additions().is_empty());
 }
+
+#[test]
+fn torrent_authorizes_only_missing_required_data_then_reuses_local_approval() -> Result<()> {
+    let f = Fixture::new();
+    let staging = f.donor.join("prefs/cache");
+    let mut selected = selection(&[
+        "zones/one.eqg",
+        "eqgame.exe",
+        "broken.dat",
+        "maps/custom.txt",
+        "skin.dds",
+        "EQhost.TXT",
+        "userdata/notes.txt",
+        "present.s3d",
+        "not-listed.dat",
+    ]);
+    selected.files[4].kind = Kind::Skin;
+    fs::write(f.target.join("broken.dat"), b"own")?;
+    fs::write(f.target.join("present.s3d"), b"abc")?;
+    let mut available = selected.files[..8].to_vec();
+    available.push(selection(&["extra.dat"]).files.remove(0));
+    let plan = torrent::preview(&f.target, &staging, &selected, &available, &control(), None)?;
+    assert_eq!(plan.additions(), &selected.files[..1]);
+    assert_eq!(plan.bytes(), 3);
+    assert_eq!(plan.unresolved().len(), 7);
+    assert!(plan.space_error().is_none());
+    assert_eq!(plan.budgets().len(), 1);
+    // Two files, two relative parent directories, two missing staging
+    // ancestors and the private temporary folder on a shared volume.
+    assert!(plan.budgets()[0].required >= crate::space::MARGIN + 7 * 4096);
+    plan.recheck()?;
+    assert!(!f.donor.join("prefs").exists());
+    assert!(!f.target.join("zones").exists());
+
+    let stage = plan.create_stage()?;
+    let content = stage.path().join("payload");
+    fs::create_dir_all(content.join("zones"))?;
+    fs::write(content.join("zones/one.eqg"), b"abc")?;
+    fs::write(content.join("extra.dat"), b"abc")?;
+    let approved = torrent::staged(&plan, &content, &control())?;
+    assert!(!f.target.join("zones").exists());
+    assert_eq!(approved.additions(), plan.additions());
+    assert_eq!(apply(&approved, &control())?, 1);
+    assert_eq!(fs::read(f.target.join("zones/one.eqg"))?, b"abc");
+    assert_eq!(fs::read(f.target.join("broken.dat"))?, b"own");
+    assert!(!f.target.join("extra.dat").exists());
+    assert!(plan.recheck().is_err());
+    Ok(())
+}
+
+#[test]
+fn torrent_invalid_catalog_and_unmatched_entries_cannot_start_staging() -> Result<()> {
+    let f = Fixture::new();
+    let selected = selection(&["a.dat"]);
+    let preview =
+        |files: &[Entry]| torrent::preview(&f.target, &f.donor, &selected, files, &control(), None);
+    for names in [
+        &["../a.dat"][..],
+        &["a.dat", "A.DAT"],
+        &["a.dat", "a.dat/x.dat"],
+        &[".git/a.dat"],
+    ] {
+        assert!(preview(&selection(names).files).is_err());
+    }
+    let mut available = selected.files.clone();
+    available[0].sha256.clear();
+    assert!(preview(&available).is_err());
+    available[0].sha256 = "0".repeat(64);
+    assert!(preview(&available)?.create_stage().is_err());
+    available[0].sha256 = SHA_ABC.into();
+    available[0].size = 4;
+    assert!(preview(&available)?.additions().is_empty());
+    assert!(preview(&[])?.additions().is_empty());
+    assert!(
+        torrent::preview(
+            &f.target,
+            &f.target.join("cache"),
+            &selected,
+            &selected.files,
+            &control(),
+            None
+        )
+        .is_err()
+    );
+    let mut huge = selected.clone();
+    huge.files[0].size = u64::MAX;
+    let blocked = torrent::preview(&f.target, &f.donor, &huge, &huge.files, &control(), None)?;
+    assert!(blocked.space_error().is_some() && blocked.create_stage().is_err());
+    assert_eq!(fs::read_dir(&f.donor)?.count(), 0);
+    f.assert_empty();
+    Ok(())
+}
+
+#[test]
+fn torrent_rejects_stale_targets_corrupt_stage_and_post_verification_edits() -> Result<()> {
+    let f = Fixture::new();
+    let selected = selection(&["a.dat", "b.dat"]);
+    let plan = torrent::preview(
+        &f.target,
+        &f.donor,
+        &selected,
+        &selected.files,
+        &control(),
+        None,
+    )?;
+    let stage = plan.create_stage()?;
+    let verify = || torrent::staged(&plan, stage.path(), &control());
+    assert!(torrent::staged(&plan, &f.donor, &control()).is_err());
+    fs::write(stage.path().join("a.dat"), b"abc")?;
+    assert!(verify().is_err());
+    fs::write(stage.path().join("b.dat"), b"bad")?;
+    assert!(verify().is_err());
+    f.assert_empty();
+    fs::write(stage.path().join("b.dat"), b"abc")?;
+    let approved = verify()?;
+    fs::write(stage.path().join("a.dat"), b"bad")?;
+    assert!(apply(&approved, &control()).is_err());
+    f.assert_empty();
+    fs::write(stage.path().join("a.dat"), b"abc")?;
+    fs::write(f.target.join("b.dat"), b"own")?;
+    assert!(verify().is_err());
+    assert_eq!(fs::read(f.target.join("b.dat"))?, b"own");
+    fs::rename(&f.target, f.target.with_file_name("old"))?;
+    fs::create_dir(&f.target)?;
+    assert!(verify().is_err());
+    f.assert_empty();
+    Ok(())
+}
+
+#[test]
+fn torrent_honors_only_installed_exceptions_and_cancellation() -> Result<()> {
+    let f = Fixture::new();
+    let selected = selection(&["a.dat"]);
+    let config = f.donor.join("rules.json");
+    let target = f.target.join("a.dat");
+    fs::write(&target, b"own")?;
+    let difference = Finding {
+        path: "a.dat".into(),
+        state: State::HashMismatch,
+        actual: Some(crate::fingerprint(&target, &control())?),
+    };
+    Rules::load(&config, &f.target, &selected)?.set(&[&difference], true)?;
+    let inspect = |control: &Control<'_>| {
+        torrent::preview(
+            &f.target,
+            &f.donor,
+            &selected,
+            &selected.files,
+            control,
+            Some(&config),
+        )
+    };
+    let kept = inspect(&control())?;
+    assert!(kept.additions().is_empty() && kept.unresolved().is_empty());
+    fs::remove_file(&target)?;
+    let plan = inspect(&control())?;
+    let stage = plan.create_stage()?;
+    fs::write(stage.path().join("a.dat"), b"own")?;
+    assert!(torrent::staged(&plan, stage.path(), &control()).is_err());
+    let cancelled = Control {
+        cancel: &AtomicBool::new(true),
+        progress: &|_, _| panic!("cancelled"),
+    };
+    assert!(inspect(&cancelled).is_err());
+    assert!(torrent::staged(&plan, stage.path(), &cancelled).is_err());
+    f.assert_empty();
+    Ok(())
+}
