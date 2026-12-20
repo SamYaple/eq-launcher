@@ -84,6 +84,20 @@ fn offline_launch_running_guard_failed_upgrade_and_explicit_rollback() -> Result
         cancel: &AtomicBool::new(false),
         progress: &|_, _| {},
     };
+    // Windows may still list the recorder in process snapshots after its
+    // exit handle signals. Wait for both real guards before the next step.
+    let wait_until_idle = || -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let result = eq_install::play::check_ma_store_idle(store)
+                .and_then(|_| eq_install::play::check_idle(&game));
+            if result.is_ok() || std::time::Instant::now() >= deadline {
+                return result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    };
+    wait_until_idle()?;
     let first = install(store, &client, "1.0.0")?;
     let start = || -> Result<Child> {
         let (_, current) = ma_store::current(store, &control)?.unwrap();
@@ -102,9 +116,12 @@ fn offline_launch_running_guard_failed_upgrade_and_explicit_rollback() -> Result
     assert_eq!(ma_store::current(store, &control)?.unwrap().1, first);
     fs::write(game.join("finish"), [])?;
     assert!(running.wait()?.success());
+    drop(running);
+    wait_until_idle()?;
     fs::remove_file(game.join("started"))?;
     let broken = install(store, &client, "1.0.1")?;
     assert!(start().unwrap_err().to_string().contains("Could not start"));
+    wait_until_idle()?;
     assert!(!game.join("started").exists());
     assert_eq!(ma_store::current(store, &control)?.unwrap().1, broken);
     install(store, &client, "1.0.2")?;
