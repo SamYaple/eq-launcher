@@ -102,6 +102,8 @@ struct Pointer {
     active: Asset,
     previous: Option<Asset>,
     highest: Asset,
+    #[serde(default)]
+    started: bool,
 }
 
 impl Preference for Pointer {
@@ -237,6 +239,17 @@ pub(super) fn previous(root: &Path) -> Result<Option<Asset>> {
     Ok(state(root)?.and_then(|p| p.previous))
 }
 
+/// Called under the same lock as the final prelaunch verification. This
+/// records OS process creation only, not login or a successful play session.
+pub(super) fn record_start(root: &Path) -> Result<()> {
+    let mut pointer = state(root)?.context("Missing managed client pointer")?;
+    if !pointer.started {
+        pointer.started = true;
+        preferences::save(&root.join("current.json"), &pointer)?;
+    }
+    Ok(())
+}
+
 pub fn current(root: &Path, control: &Control<'_>) -> Result<Option<(Asset, PathBuf)>> {
     check_cancel(control)?;
     let Some(pointer) = state(root)? else {
@@ -312,16 +325,28 @@ pub(super) fn install_checked(
     let _lock = lock(root)?;
     validate()?;
     preflight(root, asset)?;
-    let previous = current(root, control)?.map(|(asset, _)| asset);
-    if previous.as_ref() == Some(asset) {
+    let active = current(root, control)?.map(|(asset, _)| asset);
+    if active.as_ref() == Some(asset) {
         return Ok(asset.path(root));
     }
+    // Preserve an earlier fallback through failed or untried upgrades.
+    // When none exists the verified active file is the best available.
+    let previous = match state(root)? {
+        Some(Pointer {
+            started: false,
+            previous: Some(prior),
+            ..
+        }) if prior.verify(&prior.path(root), control).is_ok() => Some(prior),
+        _ => active,
+    };
+    check_cancel(control)?;
     let path = publish(root, asset, input, control)?;
     validate()?;
     let next = Pointer {
         active: asset.clone(),
         previous,
         highest: asset.clone(),
+        started: false,
     };
     budget(root, None)?;
     check_cancel(control)?;
@@ -350,6 +375,7 @@ pub fn rollback(root: &Path, control: &Control<'_>) -> Result<PathBuf> {
     let path = previous.path(root);
     previous.verify(&path, control)?;
     next.active = previous;
+    next.started = false;
     check_cancel(control)?;
     crate::play::check_ma_store_idle(root)?;
     preferences::save(&root.join("current.json"), &next)?;
@@ -410,6 +436,39 @@ mod tests {
         assert!(preflight(root, &asset("0.9.1", b"mid")).is_err());
         assert_eq!(install(root, &new, std::io::empty(), c)?, second);
         assert_eq!(install(root, &new, std::io::empty(), c)?, second);
+        Ok(())
+    }
+
+    #[test]
+    fn untried_updates_preserve_the_fallback_until_process_creation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let c = &control();
+        let add = |release: &str| install(root, &asset(release, b"ok"), &b"ok"[..], c);
+        add("1.0.0")?;
+        add("2.0.0")?;
+        let third = add("3.0.0")?;
+        assert_eq!(previous(root)?.unwrap().release, "1.0.0");
+        {
+            let _lock = lock(root)?;
+            record_start(root)?;
+        }
+        add("4.0.0")?;
+        assert_eq!(rollback(root, c)?, third);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_older_fallback_does_not_displace_a_verified_active_file() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let c = &control();
+        let add = |release: &str| install(root, &asset(release, b"ok"), &b"ok"[..], c);
+        let first = add("1.0.0")?;
+        let second = add("2.0.0")?;
+        fs::remove_file(first)?;
+        add("3.0.0")?;
+        assert_eq!(rollback(root, c)?, second);
         Ok(())
     }
 
