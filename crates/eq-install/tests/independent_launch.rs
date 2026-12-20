@@ -14,13 +14,14 @@ use std::{
 
 const FIXTURE: &str = "EQ_TEST_RECORDER_DIRECTORY";
 const GAME: &str = "Game files";
+const MA_GAME: &str = "Second game files";
 const PROXY: &str = "Proxy files";
 const ROLES: &[&str] = &[
     "native",
     #[cfg(windows)]
     "original",
-    "settings",
     "tray",
+    "settings",
 ];
 
 // Only the recorder can write an acknowledgement. It also exits on a hard
@@ -84,9 +85,10 @@ fn launch(root: &Path) -> Result<()> {
     );
     let game = root.join(GAME);
     let proxy = root.join(PROXY).join(proxy_name());
+    let other = root.join(MA_GAME);
     let native = play::preview_native(
-        &game,
-        &game.join("Rust client.exe"),
+        &other,
+        &other.join("Rust client.exe"),
         play::NativeMode::Offline,
     )?;
     let settings = sso::inspect(&proxy, &game)?;
@@ -94,8 +96,10 @@ fn launch(root: &Path) -> Result<()> {
         play::launch(&native)?,
         #[cfg(windows)]
         play::launch(&play::preview(&game, None)?)?,
-        sso::open_settings(&sso::validate(&proxy)?)?,
         sso::start_background(&proxy, &game, &settings)?,
+        // A running proxy may be asked to show its settings explicitly.
+        // Starting a second background process must be rejected.
+        sso::open_settings(&sso::validate(&proxy)?)?,
     ];
     ensure!(
         until(Duration::from_secs(8), || {
@@ -125,9 +129,12 @@ fn children_survive_launcher_exit() -> Result<()> {
     let game = root.join(GAME);
     let proxy = root.join(PROXY);
     fs::create_dir(&game)?;
+    // Simultaneous clients must use distinct installations.
+    let other = root.join(MA_GAME);
+    fs::create_dir(&other)?;
     fs::create_dir(&proxy)?;
     let source = root.join("recorder.rs");
-    let native = game.join("Rust client.exe");
+    let native = other.join("Rust client.exe");
     fs::write(&source, RECORDER)?;
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     ensure!(
@@ -145,8 +152,11 @@ fn children_survive_launcher_exit() -> Result<()> {
     fs::write(
         proxy.join("proxyconfig.ini"),
         format!(
-            "[DEFAULT]\neq_directory={}\nproxy_enabled=true\nproxy_only=false\nlaunch_startup=false\n",
-            game.display()
+            "[DEFAULT]\neq_directory={}\nproxy_enabled=true\nproxy_only=false\nlaunch_startup=false\nlisten_port={}\n",
+            game.display(),
+            std::net::UdpSocket::bind("127.0.0.1:0")?
+                .local_addr()?
+                .port()
         ),
     )?;
 

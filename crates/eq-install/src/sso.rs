@@ -16,8 +16,10 @@ use std::{
     process::{Child, Command},
 };
 
+mod instance;
 #[cfg(test)]
 mod tests;
+pub use instance::{Instance, running};
 
 /// A fingerprint for detecting changes after approval. Neither a filename nor
 /// a local digest authenticates the publisher or proves release compatibility.
@@ -448,7 +450,11 @@ fn background_command(exe: &Path, target: &Path, expected: &Settings) -> Result<
 /// to the proxy, even on error. Otherwise wait for user-confirmed readiness.
 /// An existing instance can show its window and exit the second process.
 pub fn start_background(exe: &Path, target: &Path, expected: &Settings) -> Result<Child> {
-    background_command(exe, target, expected)?
-        .spawn()
-        .context("Cannot start P99 Login Proxy.")
+    static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = START
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Check the existing proxy window."))?;
+    let mut cmd = background_command(exe, target, expected)?;
+    expected.check_stopped()?;
+    cmd.spawn().context("Cannot start P99 Login Proxy.")
 }

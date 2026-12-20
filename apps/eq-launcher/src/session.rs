@@ -49,6 +49,8 @@ pub struct Session {
     offline: bool,
     use_sso: bool,
     proxy: Option<PathBuf>,
+    detected: Option<sso::Instance>,
+    confirmed: Option<(sso::Settings, sso::Instance)>,
     setup: Option<Setup>,
     managed: Option<Job>,
     custom_proxy: bool,
@@ -125,6 +127,20 @@ impl Session {
         Ok(settings)
     }
 
+    /// Only the user can verify tray readiness or whether startup already
+    /// launched EQ. Bind that confirmation to the exact settings and listener.
+    fn confirm_ready(&mut self) -> Result<()> {
+        self.ready = false;
+        self.confirmed = None;
+        ensure!(!self.active(), "Check the existing game first.");
+        let settings = self.inspect()?;
+        let instance = settings.instance()?;
+        self.confirmed = Some((settings, instance));
+        self.ready = true;
+        self.message = None;
+        Ok(())
+    }
+
     fn preview_game(&self) -> Result<(play::Plan, Option<sso::Settings>)> {
         self.check_remembered_client()?;
         ensure!(!self.active(), "A game launch is already active.");
@@ -177,13 +193,20 @@ impl Session {
             "Review the changed SSO selection."
         );
         if let Some(settings) = expected {
+            let confirmed = self.confirmed.take();
             ensure!(
-                std::mem::take(&mut self.ready) && settings == self.inspect()?,
+                std::mem::take(&mut self.ready)
+                    && settings == self.inspect()?
+                    && confirmed.as_ref().is_some_and(|(s, _)| s == &settings),
                 "Proxy settings changed. Confirm readiness again."
             );
             if plan.native_mode().is_none() {
                 sso::check_route(self.proxy.as_deref().context("Select proxy")?, &self.root)?;
             }
+            ensure!(
+                confirmed.as_ref().map(|(_, instance)| instance) == Some(&settings.instance()?),
+                "The proxy restarted. Confirm readiness again."
+            );
         }
         self.ready = false;
         self.game = Some(play::launch(&plan)?);
@@ -197,6 +220,7 @@ impl Session {
             "Check the existing proxy window."
         );
         let settings = self.inspect()?;
+        settings.check_stopped()?;
         ensure!(
             !settings.launch_startup || self.native.is_none(),
             "The proxy is configured to launch the Titanium Client. Start it separately or change the setting in the proxy before using the MA Client."
@@ -352,10 +376,22 @@ impl Session {
 
     fn enable_proxy(&mut self) {
         self.ready = false;
+        self.confirmed = None;
+        self.detected = None;
         self.proxy_error = None;
         self.proxy_dialog = true;
         if !self.custom_proxy {
             self.proxy = None;
+            match sso::running() {
+                Ok(Some(instance)) => {
+                    // Require the player to recognize a discovered executable.
+                    // Never start or inspect its settings on discovery alone.
+                    self.detected = Some(instance);
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => return self.proxy_failed(e),
+            }
             match Job::managed(self.root.clone()) {
                 Ok(job) => self.managed = Some(job),
                 Err(err) => self.proxy_failed(err),
@@ -364,9 +400,33 @@ impl Session {
     }
 
     fn proxy_failed(&mut self, err: anyhow::Error) {
-        self.use_sso = false;
         self.ready = false;
         self.proxy_error = Some(format!("{err:#}"));
+    }
+
+    fn choose_existing(&mut self, path: PathBuf) -> Result<()> {
+        let exe = sso::validate(&path)?;
+        self.proxy = Some(exe.path().to_owned());
+        self.custom_proxy = true;
+        self.detected = None;
+        self.confirmed = None;
+        self.ready = false;
+        self.proxy_error = None;
+        self.message = None;
+        Ok(())
+    }
+
+    fn browse_proxy(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose P99 Login Proxy")
+            .pick_file()
+        {
+            self.use_sso = true;
+            self.proxy_dialog = true;
+            if let Err(err) = self.choose_existing(path) {
+                self.proxy_failed(err);
+            }
+        }
     }
 
     fn proxy_ui(&mut self, ui: &mut Ui) {
@@ -374,7 +434,7 @@ impl Session {
             ui.horizontal(|ui| {
                 if ui.add_enabled(!self.offline,
                     egui::Checkbox::new(&mut self.use_sso, "Use P99 Login Proxy"))
-                    .on_hover_text("Verifies the proxy and downloads v2.0.1 from GitHub if needed. Opening the proxy is a separate step.")
+                    .on_hover_text("Checks for a running proxy first. Otherwise verifies or downloads v2.0.1 from GitHub.")
                     .on_disabled_hover_text("Unavailable offline")
                     .changed()
                 {
@@ -422,7 +482,15 @@ impl Session {
             }
             if let Some(error) = &self.proxy_error {
                 ui.colored_label(GOLD, error);
-                ui.label("Check the proxy under More → Advanced proxy setup, or retry by checking the box again.");
+                ui.label("Use the proxy directly or choose a trusted copy below.");
+            } else if let Some(instance) = &self.detected {
+                ui.label("A proxy is running. Only use it if you recognize this installation.");
+                let path = instance.path().to_owned();
+                Self::path_line(ui, &path);
+                if ui.button("Use running proxy").clicked()
+                    && let Err(err) = self.choose_existing(path) {
+                    self.proxy_failed(err);
+                }
             } else if let Some(exe) = self.proxy.clone() {
                 Self::path_line(ui, &exe);
                 ui.label("Set this EQ folder as primary and configure SSO in the proxy. If it’s already running, check the tray.");
@@ -437,7 +505,18 @@ impl Session {
                         self.ask(self.preview_background());
                     }
                 });
-                ui.checkbox(&mut self.ready, "The proxy is ready and hasn’t started EQ.");
+                if ui.checkbox(&mut self.ready, "The proxy is ready and hasn’t started EQ.").changed() {
+                    self.confirmed = None;
+                    if self.ready && let Err(e) = self.confirm_ready() {
+                        self.message = Some(format!("{e:#}"));
+                    }
+                }
+                if let Some(message) = &self.message {
+                    ui.colored_label(GOLD, message);
+                }
+            }
+            if ui.link("Choose existing proxy…").clicked() {
+                self.browse_proxy();
             }
         });
         if self.managed.is_none() && (modal.should_close() || attempted) {
@@ -515,6 +594,13 @@ impl Session {
                         }
                         if !can_navigate {
                             return;
+                        }
+                        if ui
+                            .add_enabled(!self.offline, egui::Button::new("Choose existing proxy…"))
+                            .clicked()
+                        {
+                            self.browse_proxy();
+                            ui.close();
                         }
                         if ui
                             .add_enabled(!self.offline, egui::Button::new("Advanced proxy setup"))

@@ -127,15 +127,23 @@ fn resume_shows_play_without_restoring_readiness_or_starting_a_launch() -> Resul
 }
 
 struct Fixture {
+    _guard: std::sync::MutexGuard<'static, ()>,
     _temp: tempfile::TempDir,
     session: Session,
     config: PathBuf,
     proxy: PathBuf,
     client: PathBuf,
+    port: u16,
 }
 
 impl Fixture {
     fn new(startup: bool) -> Result<Self> {
+        // Running process discovery intentionally rejects multiple proxies.
+        static PROXY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = PROXY.lock().unwrap_or_else(|e| e.into_inner());
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("EQ game files");
         let portable = temp.path().join("Proxy files");
@@ -152,6 +160,15 @@ fn main() {
     let cwd = env::current_dir().unwrap().canonicalize().unwrap();
     let args: Vec<_> = env::args_os().skip(1).collect();
     writeln!(output, "{}\t{:?}", cwd.display(), args).unwrap();
+    if let Ok(port) = std::fs::read_to_string(env::current_exe().unwrap().with_extension("hold")) {
+        let exe = env::current_exe().unwrap();
+        let _socket = std::net::UdpSocket::bind(format!("127.0.0.1:{port}")).unwrap();
+        std::fs::write(exe.with_extension("listening"), b"").unwrap();
+        let start = std::time::Instant::now();
+        while !exe.with_extension("stop").exists() && start.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 }
 "#,
         )?;
@@ -174,7 +191,7 @@ fn main() {
         fs::copy(&client, root.join("eqgame.exe"))?;
         fs::write(
             root.join("eqhost.txt"),
-            "[LoginServer]\nHost=127.0.0.1:6998\n",
+            format!("[LoginServer]\nHost=127.0.0.1:{port}\n"),
         )?;
         let session = Session {
             root,
@@ -184,6 +201,8 @@ fn main() {
             ..Default::default()
         };
         let fixture = Self {
+            _guard: guard,
+            port,
             _temp: temp,
             session,
             config: portable.join("proxyconfig.ini"),
@@ -198,11 +217,48 @@ fn main() {
         fs::write(
             &self.config,
             format!(
-                "[DEFAULT]\neq_directory={}\nproxy_enabled=true\nlisten_host=127.0.0.1\nlisten_port=6998\nproxy_only=false\nlaunch_startup={startup}\nlaunch_admin=false\n",
-                self.session.root.display()
+                "[DEFAULT]\neq_directory={}\nproxy_enabled=true\nlisten_host=127.0.0.1\nlisten_port={}\nproxy_only=false\nlaunch_startup={startup}\nlaunch_admin=false\n",
+                self.session.root.display(),
+                self.port
             ),
         )?;
         Ok(())
+    }
+
+    fn hold(&self) -> Result<()> {
+        fs::write(self.proxy.with_extension("hold"), self.port.to_string())?;
+        Ok(())
+    }
+
+    fn standalone(&self) -> Result<Standalone> {
+        self.hold()?;
+        let child = Command::new(&self.proxy)
+            .current_dir(self.proxy.parent().unwrap())
+            .spawn()?;
+        let process = Standalone(child, self.proxy.clone());
+        wait_until_bound(&self.proxy)?;
+        Ok(process)
+    }
+}
+
+fn wait_until_bound(proxy: &Path) -> Result<()> {
+    let start = std::time::Instant::now();
+    while !proxy.with_extension("listening").exists() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(5),
+            "Recorder did not bind"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok(())
+}
+
+struct Standalone(Child, PathBuf);
+
+impl Drop for Standalone {
+    fn drop(&mut self) {
+        let _ = fs::write(self.1.with_extension("stop"), b"");
+        let _ = self.0.wait();
     }
 }
 
@@ -245,6 +301,7 @@ fn one_call(exe: &Path, cwd: &Path, args: &[&std::ffi::OsStr]) -> Result<()> {
 #[test]
 fn background_then_explicit_readiness_and_direct_launch() -> Result<()> {
     let mut f = Fixture::new(false)?;
+    f.hold()?;
     let s = &mut f.session;
     s.ask(s.preview_background());
     confirm(s, true);
@@ -253,7 +310,8 @@ fn background_then_explicit_readiness_and_direct_launch() -> Result<()> {
     assert!(s.preview_game().is_err());
 
     let original = s.root.join("eqgame.exe");
-    s.ready = true;
+    wait_until_bound(&f.proxy)?;
+    s.confirm_ready()?;
     assert!(s.game.is_none() && !original.with_extension("calls").exists());
     s.launch_game()?;
     assert!(s.active() && !s.ready);
@@ -262,6 +320,7 @@ fn background_then_explicit_readiness_and_direct_launch() -> Result<()> {
     assert_eq!(s.game.as_ref().unwrap().id(), pid);
     assert!(s.preview_game().is_err() && s.preview_background().is_err());
 
+    fs::write(f.proxy.with_extension("stop"), b"")?;
     assert!(s.proxy_child.as_mut().unwrap().wait()?.success());
     assert!(s.game.as_mut().unwrap().wait()?.success());
     s.poll(&egui::Context::default());
@@ -285,6 +344,10 @@ fn startup_handoff_blocks_duplicate_play_even_after_proxy_exit() -> Result<()> {
         "Auto-start conflicts with the MA Client"
     );
     s.native = None;
+    s.ask(s.preview_background());
+    confirm(s, false);
+    assert!(!s.active() && s.proxy_child.is_none());
+    assert!(!f.proxy.with_extension("calls").exists());
     s.ask(s.preview_background());
     confirm(s, true);
     assert!(s.handoff && s.active() && s.game.is_none());
@@ -318,13 +381,14 @@ fn changed_proxy_settings_invalidate_background_approval() -> Result<()> {
 #[test]
 fn changed_route_or_settings_prevents_original_game_launch() -> Result<()> {
     let mut f = Fixture::new(false)?;
-    f.session.ready = true;
+    let _proxy = f.standalone()?;
+    f.session.confirm_ready()?;
     let (plan, settings) = f.session.preview_game()?;
     f.configure(true)?;
     assert!(f.session.start_game(plan, settings).is_err());
     assert!(f.session.review.is_none() && f.session.game.is_none());
     f.configure(false)?;
-    f.session.ready = true;
+    f.session.confirm_ready()?;
     let (plan, settings) = f.session.preview_game()?;
     fs::write(
         f.session.root.join("eqhost.txt"),
@@ -335,7 +399,7 @@ fn changed_route_or_settings_prevents_original_game_launch() -> Result<()> {
     f.session.ready = true;
     assert!(f.session.preview_game().is_err());
     assert!(!f.session.root.join("eqgame.calls").exists());
-    assert!(!f.proxy.with_extension("calls").exists());
+    one_call(&f.proxy, f.proxy.parent().unwrap(), &[])?;
     assert!(!f.client.with_extension("calls").exists());
     Ok(())
 }
@@ -349,7 +413,9 @@ fn rust_client_launch_is_a_separate_non_sso_decision() -> Result<()> {
     let (plan, _) = s.preview_game()?;
     assert_eq!(
         plan.native_mode(),
-        Some(play::NativeMode::Proxy("127.0.0.1:6998".parse()?))
+        Some(play::NativeMode::Proxy(
+            format!("127.0.0.1:{}", f.port).parse()?
+        ))
     );
     s.use_sso = false;
     s.ready = false;
@@ -366,4 +432,89 @@ fn rust_client_launch_is_a_separate_non_sso_decision() -> Result<()> {
         &s.root,
         &["--eq-dir".as_ref(), s.root.as_os_str()],
     )
+}
+
+#[test]
+fn reuse_standalone_without_relaunch_or_preference_changes() -> Result<()> {
+    let mut f = Fixture::new(true)?;
+    let ini = fs::read(&f.config)?;
+    let mut standalone = f.standalone()?;
+    let s = &mut f.session;
+    s.enable_proxy();
+    assert!(s.managed.is_none() && s.proxy.is_none());
+    let path = s
+        .detected
+        .as_ref()
+        .context("missing running proxy")?
+        .path()
+        .to_owned();
+    s.choose_existing(path)?;
+    assert!(s.preview_background().is_err());
+    s.native = Some(f.client.clone());
+    s.proxy_dialog = false;
+    assert!(s.launch_game().is_err());
+    s.confirm_ready()?;
+    s.launch_game()?;
+    assert!(s.launch_game().is_err());
+    assert!(s.game.as_mut().unwrap().wait()?.success());
+    s.poll(&egui::Context::default());
+    assert!(s.launch_game().is_err());
+    assert!(s.proxy_child.is_none());
+    one_call(
+        &f.client,
+        &s.root,
+        &["--eq-dir".as_ref(), s.root.as_os_str()],
+    )?;
+    drop(std::mem::take(s));
+    assert!(standalone.0.try_wait()?.is_none());
+    assert_eq!(fs::read(f.config)?, ini);
+    one_call(&f.proxy, f.proxy.parent().unwrap(), &[])
+}
+
+#[test]
+fn standalone_race_mismatched_copy_and_closed_listener_fail_closed() -> Result<()> {
+    let mut f = Fixture::new(false)?;
+    f.session.ask(f.session.preview_background());
+    let standalone = f.standalone()?;
+    assert!(f.session.answer(true).is_err());
+    assert!(f.session.proxy_child.is_none());
+    let other = f.proxy.with_file_name(if cfg!(windows) {
+        "P99LoginProxy-other.exe"
+    } else {
+        "P99LoginProxy-other.AppImage"
+    });
+    fs::copy(&f.proxy, &other)?;
+    f.session.choose_existing(other)?;
+    assert!(f.session.confirm_ready().is_err() && !f.session.ready);
+    f.session.choose_existing(f.proxy.clone())?;
+    let wrong = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let actual = std::mem::replace(&mut f.port, wrong.local_addr()?.port());
+    f.configure(false)?;
+    assert!(f.session.confirm_ready().is_err() && !f.session.ready);
+    f.port = actual;
+    f.configure(false)?;
+    f.session.native = Some(f.client.clone());
+    f.session.confirm_ready()?;
+    drop(standalone);
+    assert!(f.session.launch_game().is_err());
+    assert!(!f.client.with_extension("calls").exists());
+    let _held = std::net::UdpSocket::bind(("127.0.0.1", f.port))?;
+    assert!(f.session.preview_background().is_err());
+    one_call(&f.proxy, f.proxy.parent().unwrap(), &[])
+}
+
+#[test]
+fn same_program_restarted_requires_new_confirmation() -> Result<()> {
+    let mut f = Fixture::new(false)?;
+    let first = f.standalone()?;
+    f.session.native = Some(f.client.clone());
+    f.session.confirm_ready()?;
+    drop(first);
+    fs::remove_file(f.proxy.with_extension("stop"))?;
+    fs::remove_file(f.proxy.with_extension("listening"))?;
+    let _second = f.standalone()?;
+    assert!(f.session.launch_game().is_err());
+    assert!(!f.session.ready && !f.client.with_extension("calls").exists());
+    f.session.confirm_ready()?;
+    Ok(())
 }
