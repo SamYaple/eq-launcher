@@ -193,9 +193,13 @@ For an approved live test, use a disposable machine with space for two
 copies. Run `cargo test --locked -p eq-launcher live_bundle -- --ignored --nocapture`
 with the same build variables. This contacts public swarms, downloads into
 a temporary folder, verifies the results and repeats the preview. Set
-`EQ_TEST_SAMPLE=1` to limit it to one file per layer or `EQ_TEST_PEER` to
-an additional IPv4 seed address and port for LAN troubleshooting. These two
-settings are exclusive to the ignored test. Normal checks run offline.
+`EQ_TEST_SAMPLE=1` to limit the ignored test to one file per layer.
+Normal checks run offline.
+
+Private test builds only can set `EQ_REPAIR_LAN_PEER` at compile time to an
+additional private IPv4 seed address and port. It appears in the confirmation
+dialog and works alongside public discovery. This is useful when the router
+cannot loop traffic back to a local seed. Leave it unset for distribution.
 
 Only open local manifests and sources you trust. Scans and donor repairs work
 offline. Donor repair cannot replace damaged files or install executables.

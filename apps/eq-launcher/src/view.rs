@@ -201,6 +201,9 @@ pub fn confirm_torrent(
         ));
         ui.label(display_path(&target.display().to_string()));
         ui.label("The tracker, DHT and peers can see your IP address and which torrents you request. The launcher exchanges torrent metadata and does not upload game files.");
+        if let Some(peer) = preview.peer {
+            ui.label(format!("This test build also connects to LAN seed {peer}."));
+        }
         ui.label("If you cancel during installation, files already added will stay in place.");
         if !plan.unresolved().is_empty() {
             ui.colored_label(

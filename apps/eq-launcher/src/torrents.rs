@@ -24,12 +24,26 @@ pub struct Bundle {
 
 pub const BUNDLE: Option<Bundle> = include!(concat!(env!("OUT_DIR"), "/bundle.rs"));
 
+// A private test build can reach its seed even when the router cannot
+// reflect connections back to the seed's external address. Never accept
+// LAN addresses supplied by downloaded metadata or the project tracker.
+fn lan_peer(value: Option<&str>) -> Result<Option<SocketAddr>> {
+    let Some(value) = value else { return Ok(None) };
+    let addr: std::net::SocketAddrV4 = value.parse().context("Invalid LAN peer")?;
+    ensure!(
+        addr.ip().is_private() && addr.port() != 0,
+        "Expected a private IPv4 peer and port"
+    );
+    Ok(Some(addr.into()))
+}
+
 #[derive(Debug)]
 pub struct Preview {
     pub plan: torrent::Plan,
     pub layers: usize,
     pub names: Vec<String>,
     pub settings: Settings,
+    pub peer: Option<SocketAddr>,
     bundle: Bundle,
 }
 
@@ -74,6 +88,7 @@ impl Bundle {
             layers: names.len(),
             names,
             settings,
+            peer: lan_peer(option_env!("EQ_REPAIR_LAN_PEER"))?,
             bundle: self,
         })
     }
@@ -81,15 +96,8 @@ impl Bundle {
 
 impl Preview {
     pub fn apply(&self, control: &Control<'_>) -> Result<usize> {
-        self.download(self.settings, &[], control)
-    }
-
-    fn download(
-        &self,
-        settings: Settings,
-        peers: &[SocketAddr],
-        control: &Control<'_>,
-    ) -> Result<usize> {
+        let settings = self.settings;
+        let peers = self.peer.as_slice();
         self.plan.recheck()?;
         let quiet = Control {
             cancel: control.cancel,
@@ -118,6 +126,22 @@ mod tests {
     use super::*;
     use eq_install::{State, scan};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn private_test_seed_is_opt_in_and_numeric() -> Result<()> {
+        assert!(lan_peer(None)?.is_none());
+        assert!(lan_peer(Some("192.168.1.2:51413"))?.is_some());
+        for invalid in [
+            "10.0.0.1:0",
+            "127.0.0.1:51413",
+            "example.org:51413",
+            "[::1]:51413",
+            "203.0.113.1:80",
+        ] {
+            assert!(lan_peer(Some(invalid)).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn preview_needs_confirmation_and_never_opens_peers() -> Result<()> {
@@ -201,7 +225,7 @@ mod tests {
                 .collect();
             selection.files.sort_by(|a, b| a.path.cmp(&b.path));
         }
-        let preview = bundle.preview(&target, &stage, &selection, &control)?;
+        let mut preview = bundle.preview(&target, &stage, &selection, &control)?;
         assert_eq!(preview.layers, groups.len());
         assert_eq!(preview.plan.additions().len(), selection.files.len());
         assert!(preview.plan.unresolved().is_empty() && !stage.exists());
@@ -211,20 +235,8 @@ mod tests {
             selection.files.len(),
             preview.plan.bytes()
         );
-        let peers = std::env::var("EQ_TEST_PEER")
-            .ok()
-            .map(|p| p.parse())
-            .transpose()?
-            .into_iter()
-            .collect::<Vec<_>>();
-        let added = preview.download(
-            Settings {
-                max_download_mb_per_sec: 60,
-                ..Settings::default()
-            },
-            &peers,
-            &control,
-        )?;
+        preview.settings.max_download_mb_per_sec = 60;
+        let added = preview.apply(&control)?;
         assert_eq!(added, selection.files.len());
         assert!(stage.read_dir()?.next().is_none());
         let report = scan::inspect(&target, &selection, &control)?;
