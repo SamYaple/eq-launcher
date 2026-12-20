@@ -37,20 +37,40 @@ pub struct Policy<'a> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Checkpoint {
+    purpose: Purpose,
     channel: String,
     version: u64,
     index_sha256: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Purpose {
+    Data,
+    Client,
+}
+
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Index {
+struct Index<T> {
     schema: u32,
     key_id: String,
     channel: String,
     version: u64,
     issued_at: u64,
     expires_at: u64,
+    #[serde(flatten)]
+    content: T,
+    // Flattened payloads consume their own fields. Capture everything left
+    // explicitly so a mixed data/client envelope cannot be accepted.
+    #[serde(flatten)]
+    unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+// Each payload type accepts exactly its own fields. Mixing client and data
+// fields, or adding unrecognized fields, must fail before authentication.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pins {
     manifest_sha256: String,
     catalog_sha256: String,
 }
@@ -59,7 +79,7 @@ struct Index {
 /// reopening files that could have changed after verification.
 #[derive(Debug)]
 pub struct VerifiedRelease<'a> {
-    index: Index,
+    index: Index<Pins>,
     checkpoint: Checkpoint,
     manifest: &'a [u8],
     catalog: &'a [u8],
@@ -91,11 +111,11 @@ impl<'a> VerifiedRelease<'a> {
     }
 
     pub fn manifest_sha256(&self) -> &str {
-        &self.index.manifest_sha256
+        &self.index.content.manifest_sha256
     }
 
     pub fn catalog_sha256(&self) -> &str {
-        &self.index.catalog_sha256
+        &self.index.content.catalog_sha256
     }
 
     pub fn checkpoint(&self) -> &Checkpoint {
@@ -118,16 +138,19 @@ fn sha256(bytes: &[u8]) -> String {
     hex
 }
 
-/// Verify a schema 1 release and both SHA-256 pins. Versions are positive.
-/// A same-version retry must use the identical signed index. The validity
-/// interval includes issued_at and excludes expires_at.
-pub fn verify<'a>(
+fn valid_pin(pin: &str) -> bool {
+    pin.len() == 64
+        && pin
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn authenticate<T: serde::de::DeserializeOwned>(
     policy: &Policy<'_>,
     index_bytes: &[u8],
     signature_bytes: &[u8],
-    manifest: &'a [u8],
-    catalog: &'a [u8],
-) -> Result<VerifiedRelease<'a>> {
+    purpose: Purpose,
+) -> Result<(Index<T>, Checkpoint)> {
     ensure!(
         (1..=MAX_INDEX_BYTES).contains(&index_bytes.len()),
         "Invalid release index size"
@@ -136,12 +159,6 @@ pub fn verify<'a>(
         signature_bytes.len() == 64,
         "Expected a raw Ed25519 signature"
     );
-    for bytes in [manifest, catalog] {
-        ensure!(
-            (1..=MAX_ARTIFACT_BYTES).contains(&bytes.len()),
-            "Invalid release artifact size"
-        );
-    }
     ensure!(identifier(policy.channel), "Invalid release channel");
     ensure!(
         (1..=64).contains(&policy.keys.len()),
@@ -158,7 +175,8 @@ pub fn verify<'a>(
     }
 
     // Only use the untrusted key ID to look up a preconfigured key.
-    let index: Index = serde_json::from_slice(index_bytes).context("Invalid release index")?;
+    let index: Index<T> = serde_json::from_slice(index_bytes).context("Invalid release index")?;
+    ensure!(index.unknown.is_empty(), "Unexpected release index fields");
     let key = policy
         .keys
         .iter()
@@ -182,19 +200,17 @@ pub fn verify<'a>(
     );
 
     let checkpoint = Checkpoint {
+        purpose,
         channel: index.channel.clone(),
         version: index.version,
         index_sha256: sha256(index_bytes),
     };
     if let Some(prior) = policy.previous {
         ensure!(
-            prior.channel == index.channel
+            prior.purpose == purpose
+                && prior.channel == index.channel
                 && prior.version > 0
-                && prior.index_sha256.len() == 64
-                && prior
-                    .index_sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                && valid_pin(&prior.index_sha256),
             "Invalid release checkpoint for this channel"
         );
         ensure!(
@@ -202,12 +218,33 @@ pub fn verify<'a>(
             "Release rollback or conflicting version"
         );
     }
+    Ok((index, checkpoint))
+}
+
+/// Verify a schema 1 release and both SHA-256 pins. Versions are positive.
+/// A same-version retry must use the identical signed index. The validity
+/// interval includes issued_at and excludes expires_at.
+pub fn verify<'a>(
+    policy: &Policy<'_>,
+    index_bytes: &[u8],
+    signature_bytes: &[u8],
+    manifest: &'a [u8],
+    catalog: &'a [u8],
+) -> Result<VerifiedRelease<'a>> {
+    for bytes in [manifest, catalog] {
+        ensure!(
+            (1..=MAX_ARTIFACT_BYTES).contains(&bytes.len()),
+            "Invalid release artifact size"
+        );
+    }
+    let (index, checkpoint) =
+        authenticate::<Pins>(policy, index_bytes, signature_bytes, Purpose::Data)?;
     ensure!(
-        sha256(manifest) == index.manifest_sha256,
+        sha256(manifest) == index.content.manifest_sha256,
         "Manifest SHA-256 mismatch"
     );
     ensure!(
-        sha256(catalog) == index.catalog_sha256,
+        sha256(catalog) == index.content.catalog_sha256,
         "Layer catalog SHA-256 mismatch"
     );
     Ok(VerifiedRelease {
@@ -215,6 +252,199 @@ pub fn verify<'a>(
         checkpoint,
         manifest,
         catalog,
+    })
+}
+
+pub const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
+pub const LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
+pub const MAX_CLIENT_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Client {
+    release: String,
+    notes: String,
+    assets: Vec<Asset>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Asset {
+    target: String,
+    name: String,
+    size: u64,
+    sha256: String,
+}
+
+/// A signed asset description. Only the trusted transport decides the host
+/// and storage location. Verify both size and SHA-256 before publication.
+#[derive(Clone, Debug)]
+pub struct ClientAsset(Asset);
+
+impl ClientAsset {
+    pub fn target(&self) -> &str {
+        &self.0.target
+    }
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+    pub fn size(&self) -> u64 {
+        self.0.size
+    }
+    pub fn sha256(&self) -> &str {
+        &self.0.sha256
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifiedClient {
+    checkpoint: Checkpoint,
+    key_id: String,
+    expires_at: u64,
+    release: String,
+    notes: String,
+    assets: Vec<ClientAsset>,
+}
+
+impl VerifiedClient {
+    pub fn checkpoint(&self) -> &Checkpoint {
+        &self.checkpoint
+    }
+    pub fn version(&self) -> u64 {
+        self.checkpoint.version
+    }
+    pub fn channel(&self) -> &str {
+        &self.checkpoint.channel
+    }
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+    pub fn release(&self) -> &str {
+        &self.release
+    }
+    pub fn notes(&self) -> &str {
+        &self.notes
+    }
+    pub fn asset(&self, target: &str) -> Option<&ClientAsset> {
+        self.assets.iter().find(|asset| asset.target() == target)
+    }
+}
+
+/// Bare SemVer without a leading "v" or build metadata. Release names are
+/// display/transport identifiers. The signed index version orders updates.
+pub fn validate_release(release: &str, channel: &str) -> Result<()> {
+    ensure!(
+        identifier(channel) && release.len() <= 64,
+        "Invalid channel or release name"
+    );
+    let version = semver::Version::parse(release).context("Invalid client release version")?;
+    ensure!(version.build.is_empty(), "Build metadata is not supported");
+    ensure!(
+        !channel.eq_ignore_ascii_case("stable") || version.pre.is_empty(),
+        "Prerelease client on stable channel"
+    );
+    Ok(())
+}
+
+fn valid_name(asset: &Asset, release: &str) -> bool {
+    let name = &asset.name;
+    if name.len() > 128
+        || !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || crate::manifest::validate_path(name).is_err()
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.split(['.', '-', '_']).any(|part| {
+        matches!(
+            part,
+            "setup"
+                | "install"
+                | "installer"
+                | "uninstall"
+                | "bootstrapper"
+                | "msi"
+                | "msix"
+                | "zip"
+                | "rar"
+                | "tar"
+                | "gz"
+                | "7z"
+                | "xz"
+                | "bz2"
+                | "zst"
+        )
+    }) {
+        return false;
+    }
+    match asset.target.as_str() {
+        WINDOWS_TARGET => lower.ends_with(".exe"),
+        LINUX_TARGET => {
+            !name.contains('.')
+                || name.ends_with(".AppImage")
+                || *name == format!("eq-client-v{release}-{LINUX_TARGET}")
+        }
+        _ => false,
+    }
+}
+
+/// Authenticate a signed schema 1 MA Client index. A release may cover a
+/// subset of platforms. Always look up the exact platform before downloading.
+pub fn verify_client(
+    policy: &Policy<'_>,
+    index_bytes: &[u8],
+    signature_bytes: &[u8],
+) -> Result<VerifiedClient> {
+    let (index, checkpoint) =
+        authenticate::<Client>(policy, index_bytes, signature_bytes, Purpose::Client)?;
+    let Client {
+        release,
+        notes,
+        assets,
+    } = index.content;
+    validate_release(&release, &index.channel)?;
+    ensure!(
+        notes.len() <= 2048
+            && notes
+                .chars()
+                .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')),
+        "Invalid client release notes"
+    );
+    ensure!(
+        (1..=2).contains(&assets.len()),
+        "Expected one or two client assets"
+    );
+    for (i, asset) in assets.iter().enumerate() {
+        ensure!(
+            valid_name(asset, &release),
+            "Invalid client platform or asset filename"
+        );
+        ensure!(
+            (1..=MAX_CLIENT_BYTES).contains(&asset.size) && valid_pin(&asset.sha256),
+            "Invalid client asset size or digest"
+        );
+        ensure!(
+            assets[..i]
+                .iter()
+                .all(|earlier| earlier.target != asset.target
+                    && !earlier.name.eq_ignore_ascii_case(&asset.name)),
+            "Duplicate client asset or platform"
+        );
+    }
+    Ok(VerifiedClient {
+        checkpoint,
+        key_id: index.key_id,
+        expires_at: index.expires_at,
+        release,
+        notes,
+        assets: assets.into_iter().map(ClientAsset).collect(),
     })
 }
 
@@ -356,5 +586,128 @@ mod tests {
         let duplicate = index().to_string().replacen('{', "{\"schema\":1,", 1);
         let bytes = duplicate.as_bytes();
         assert!(verify(&p, bytes, pair.sign(bytes).as_ref(), MANIFEST, CATALOG).is_err());
+    }
+
+    fn client() -> Value {
+        let mut doc = index();
+        let object = doc.as_object_mut().unwrap();
+        object.remove("manifest_sha256");
+        object.remove("catalog_sha256");
+        doc["release"] = "0.1.0".into();
+        doc["notes"] = "Synthetic client.\nSecond line.".into();
+        doc["assets"] = json!([
+            {"target":WINDOWS_TARGET, "name":"MA-Client.exe", "size":10, "sha256":sha256(b"client-win")},
+            {"target":LINUX_TARGET, "name":"ma-client.AppImage", "size":12, "sha256":sha256(b"client-linux")}
+        ]);
+        doc
+    }
+
+    fn signed_client(
+        pair: &Ed25519KeyPair,
+        policy: &Policy<'_>,
+        doc: &Value,
+    ) -> Result<VerifiedClient> {
+        let bytes = serde_json::to_vec(doc)?;
+        verify_client(policy, &bytes, pair.sign(&bytes).as_ref())
+    }
+
+    #[test]
+    fn authenticates_precise_client_targets_and_rejects_cross_use() -> Result<()> {
+        let pair = signer();
+        let keys = [key("first", &pair)];
+        let mut p = policy(&keys);
+        let verified = signed_client(&pair, &p, &client())?;
+        assert_eq!(verified.release(), "0.1.0");
+        assert_eq!(verified.notes(), "Synthetic client.\nSecond line.");
+        assert_eq!(
+            verified.asset(WINDOWS_TARGET).unwrap().name(),
+            "MA-Client.exe"
+        );
+        let linux = verified.asset(LINUX_TARGET).unwrap();
+        assert_eq!(linux.sha256(), sha256(b"client-linux"));
+        assert_eq!(linux.size(), 12);
+        assert!(verified.asset("aarch64-unknown-linux-gnu").is_none());
+        assert!(signed_client(&pair, &p, &index()).is_err());
+        assert!(signed(&pair, &p, &client()).is_err());
+        let mut mixed = client();
+        mixed["catalog_sha256"] = sha256(CATALOG).into();
+        assert!(signed_client(&pair, &p, &mixed).is_err());
+        let mut production_shape = client();
+        production_shape["assets"][0]["name"] =
+            format!("eq-client-v0.1.0-{WINDOWS_TARGET}.exe").into();
+        production_shape["assets"][1]["name"] = format!("eq-client-v0.1.0-{LINUX_TARGET}").into();
+        signed_client(&pair, &p, &production_shape)?;
+        p.previous = Some(verified.checkpoint());
+        signed_client(&pair, &p, &client())?;
+        let mut stale = client();
+        stale["version"] = 1.into();
+        assert!(signed_client(&pair, &p, &stale).is_err());
+        let mut data = index();
+        data["version"] = 3.into();
+        assert!(signed(&pair, &p, &data).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn requires_valid_tags_and_plain_noninstaller_binaries() -> Result<()> {
+        let pair = signer();
+        let keys = [key("first", &pair)];
+        let mut p = policy(&keys);
+        for name in [
+            "../client.exe",
+            "setup.exe",
+            "client-installer.exe",
+            "client.zip.exe",
+            "bad..file.exe",
+            "client.zip",
+            "https://example.org/client.exe",
+            "NUL.exe",
+            "-client.exe",
+            "file:stream.exe",
+            "app.AppImage",
+            "a b.exe",
+        ] {
+            let mut doc = client();
+            doc["assets"][0]["name"] = name.into();
+            assert!(signed_client(&pair, &p, &doc).is_err(), "{name}");
+        }
+        for (field, value) in [
+            ("target", json!("unknown")),
+            ("target", json!(WINDOWS_TARGET)),
+            ("size", json!(MAX_CLIENT_BYTES + 1)),
+            ("size", json!(0)),
+            ("sha256", json!("F".repeat(64))),
+            ("name", json!("client.exe")),
+            ("name", json!("client.tar.gz")),
+            ("name", json!("a".repeat(129))),
+            ("url", json!("https://example.org/")),
+        ] {
+            let mut doc = client();
+            doc["assets"][1][field] = value;
+            assert!(signed_client(&pair, &p, &doc).is_err(), "{field}");
+        }
+        let mut doc = client();
+        doc["assets"][1] = doc["assets"][0].clone();
+        doc["assets"][1]["name"] = "second.exe".into();
+        assert!(signed_client(&pair, &p, &doc).is_err());
+        doc["assets"] = json!([]);
+        assert!(signed_client(&pair, &p, &doc).is_err());
+        for tag in [
+            "v1.0.0",
+            "1.0",
+            "1.0.0+test",
+            "1.0.0-beta.1",
+            "1.0.0-../",
+            "01.2.3",
+        ] {
+            assert!(validate_release(tag, "stable").is_err(), "{tag}");
+        }
+        let mut beta = client();
+        beta["channel"] = "beta".into();
+        beta["release"] = "1.0.0-beta.1".into();
+        beta["assets"][1]["name"] = "ma-client".into();
+        p.channel = "beta";
+        signed_client(&pair, &p, &beta)?;
+        Ok(())
     }
 }
