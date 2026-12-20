@@ -859,7 +859,7 @@ impl Launcher {
             ui.colored_label(GOLD, message);
         }
         if let Some(wizard) = &mut self.install {
-            let action = wizard.draw(ui);
+            let action = wizard.draw(ui, self.session.visible);
             self.installer_action(action);
             return;
         }
@@ -891,38 +891,25 @@ impl Launcher {
             return;
         }
         let idle = self.job.is_none() && !self.confirming;
-        ui.horizontal(|ui| {
-            ui.heading("Files & packs");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        idle,
-                        egui::Button::new(if self.session.visible {
-                            "Back to Play"
-                        } else {
-                            "Back to launcher"
-                        }),
-                    )
-                    .clicked()
-                {
-                    self.files = false;
-                    // Never carry a pending repair plan across a game session.
-                    if matches!(
-                        self.output,
-                        Some(Outcome::Preview(_) | Outcome::Graphics(_))
-                    ) {
-                        self.output = None;
-                        self.review = None;
-                    }
-                    if self.session.visible && self.target.as_deref() != Some(self.session.root()) {
-                        let root = self.session.root().to_owned();
-                        self.set_inventory(&root);
-                        self.target = Some(root);
-                        self.donor = None;
-                    }
-                }
-            });
-        });
+        if back_link(ui, self.session.visible, idle) {
+            self.files = false;
+            // Never carry a pending repair plan across a game session.
+            if matches!(
+                self.output,
+                Some(Outcome::Preview(_) | Outcome::Graphics(_))
+            ) {
+                self.output = None;
+                self.review = None;
+            }
+            if self.session.visible && self.target.as_deref() != Some(self.session.root()) {
+                let root = self.session.root().to_owned();
+                self.set_inventory(&root);
+                self.target = Some(root);
+                self.donor = None;
+            }
+            return;
+        }
+        ui.heading("Files & packs");
         if self.job.is_some() {
             // Keep progress and Cancel above the options even on small windows.
             if std::mem::take(&mut self.reveal_results) {

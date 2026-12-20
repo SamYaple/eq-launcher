@@ -21,7 +21,7 @@ fn frame(ctx: &egui::Context, wizard: &mut Wizard, key: Option<Key>) {
             });
         }
     }
-    let mut output = ctx.run_ui(input, |ui| match wizard.draw(ui) {
+    let mut output = ctx.run_ui(input, |ui| match wizard.draw(ui, false) {
         Action::Stay => (),
         Action::Installed(path) => assert_eq!(wizard.installed.as_ref(), Some(&path)),
         _ => panic!("Unexpected navigation"),

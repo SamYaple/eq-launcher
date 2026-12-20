@@ -166,6 +166,77 @@ fn source_and_inventory_follow_the_target_without_a_file_picker() -> Result<()> 
 }
 
 #[test]
+fn back_link_above_title_returns_to_the_calling_page() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for install in [false, true] {
+        for play in [false, true] {
+            let mut app = Launcher::new()?;
+            if play {
+                app.select_game(root.path(), SelectionSource::Resume)?;
+            }
+            app.files = !install;
+            app.install = install.then(install::Wizard::default);
+            let ctx = egui::Context::default();
+            theme(&ctx);
+            let mut frame = |events| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            DEFAULT_SIZE,
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| app.draw(ui),
+                );
+                out.textures_delta.clear();
+                out
+            };
+            let out = frame(vec![]);
+            let rect = |name: &str| {
+                out.shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == name => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("Missing {name}"))
+            };
+            let link = rect(if play {
+                "Back to Play"
+            } else {
+                "Back to launcher"
+            });
+            let title = rect(if install {
+                "New Titanium installation"
+            } else {
+                "Files & packs"
+            });
+            assert!(link.bottom() <= title.top() && link.left() < title.left() + 25.);
+            let pos = if install {
+                link.center()
+            } else {
+                egui::pos2(title.left() + 7., link.center().y)
+            };
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }));
+            frame(events);
+            assert!(!app.files && app.install.is_none());
+            assert_eq!(app.session.visible, play);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
     let ctx = egui::Context::default();
     theme(&ctx);
@@ -213,6 +284,7 @@ fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
     app.install = Some(install::Wizard::default());
     for size in [DEFAULT_SIZE, larger] {
         let out = frame(&mut app, size);
+        visible(&out, "Back to launcher");
         visible(&out, "Review installation");
     }
     Ok(())

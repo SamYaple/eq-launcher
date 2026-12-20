@@ -372,6 +372,10 @@ impl Session {
         let modal = egui::Modal::new(egui::Id::new("proxy-controls")).show(ctx, |ui| {
             ui.set_width(430.);
             ui.spacing_mut().item_spacing.y = 10.;
+            if self.managed.is_none() && back_link(ui, true, true) {
+                ui.close();
+                return;
+            }
             ui.heading("P99 Login Proxy");
             if let Some(job) = &self.managed {
                 job.draw(ui);
@@ -395,9 +399,6 @@ impl Session {
                     }
                 });
                 ui.checkbox(&mut self.ready, "The proxy is ready and hasn’t started EQ.");
-            }
-            if ui.button("Back to Play").clicked() {
-                ui.close();
             }
         });
         if self.managed.is_none() && (modal.should_close() || attempted) {
@@ -442,26 +443,17 @@ impl Session {
     pub fn draw(&mut self, ui: &mut Ui, health: &str, can_verify: bool) -> Action {
         self.poll(ui.ctx());
         ui.spacing_mut().item_spacing.y = 11.;
-        let setup_open = self.setup.is_some();
         let enabled = self.review.is_none() && !self.active();
         let can_navigate = enabled && !self.updating && !self.proxy_dialog;
         let mut back = false;
         let mut action = Action::Stay;
-        ui.horizontal(|ui| {
-            ui.heading(if setup_open {
-                "Proxy setup"
-            } else {
-                "Play EverQuest"
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(setup) = &self.setup {
-                    back = ui
-                        .add_enabled(
-                            can_navigate && !setup.busy(),
-                            egui::Button::new("Back to Play"),
-                        )
-                        .clicked();
-                } else {
+        if let Some(setup) = &self.setup {
+            back = back_link(ui, true, can_navigate && !setup.busy());
+            ui.heading("Proxy setup");
+        } else {
+            ui.horizontal(|ui| {
+                ui.heading("Play EverQuest");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_enabled_ui(can_navigate, |ui| {
                         ui.menu_button("More", |ui| {
                             if ui.button("Files & packs").clicked() {
@@ -488,9 +480,9 @@ impl Session {
                             }
                         });
                     });
-                }
+                });
             });
-        });
+        }
         Self::path_line(ui, &self.root);
         if let Some(setup) = &mut self.setup {
             if let Some(exe) = setup.draw(ui, &self.root) {

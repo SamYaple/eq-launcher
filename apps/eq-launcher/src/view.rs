@@ -300,6 +300,44 @@ pub fn form_card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     });
 }
 
+pub fn back_link(ui: &mut Ui, to_play: bool, enabled: bool) -> bool {
+    let label = if to_play {
+        "Back to Play"
+    } else {
+        "Back to launcher"
+    };
+    // The bundled font lacks a left arrow. Reserve its space in the link
+    // so the icon and label share one hit target and keyboard focus.
+    let color = ui.visuals().hyperlink_color;
+    let mut text = egui::text::LayoutJob::default();
+    text.append(
+        label,
+        21.,
+        egui::TextFormat {
+            font_id: egui::TextStyle::Body.resolve(ui.style()),
+            color,
+            ..Default::default()
+        },
+    );
+    let link = ui.add_enabled(enabled, egui::Link::new(text));
+    let tip = link.rect.left_center() + egui::vec2(1., 0.);
+    let stroke = egui::Stroke::new(
+        1.5,
+        if enabled {
+            color
+        } else {
+            color.gamma_multiply(0.5)
+        },
+    );
+    ui.painter()
+        .line_segment([tip, tip + egui::vec2(13., 0.)], stroke);
+    ui.painter().add(egui::Shape::line(
+        vec![tip + egui::vec2(5., -5.), tip, tip + egui::vec2(5., 5.)],
+        stroke,
+    ));
+    link.clicked()
+}
+
 pub fn primary(ui: &mut Ui, label: &str, enabled: bool) -> bool {
     ui.add_enabled(
         enabled,

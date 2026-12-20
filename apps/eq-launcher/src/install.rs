@@ -482,21 +482,12 @@ impl Wizard {
         ui.ctx().request_repaint();
     }
 
-    pub fn draw(&mut self, ui: &mut Ui) -> Action {
+    pub fn draw(&mut self, ui: &mut Ui, to_play: bool) -> Action {
         let mut action = Action::Stay;
-        ui.horizontal(|ui| {
-            ui.heading("New Titanium installation");
-            if self.worker.is_none() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(self.plan.is_none(), egui::Button::new("Back to launcher"))
-                        .clicked()
-                    {
-                        action = Action::Back;
-                    }
-                });
-            }
-        });
+        if self.worker.is_none() && back_link(ui, to_play, self.plan.is_none()) {
+            return Action::Back;
+        }
+        ui.heading("New Titanium installation");
         if self.worker.is_some() {
             self.progress(ui);
             // Publish the selection immediately, even if the user closes
