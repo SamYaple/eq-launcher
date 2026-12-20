@@ -36,6 +36,8 @@ struct Profile {
 struct Component {
     id: String,
     label: Option<String>,
+    /// A map-only leaf applies when the zone component was independently selected.
+    map_for: Option<String>,
     #[serde(default)]
     graphics: bool,
     #[serde(default)]
@@ -237,6 +239,15 @@ pub fn resolve(json: &[u8], profile: &str, extras: &[String]) -> Result<Selectio
     while let Some(id) = pending.pop() {
         if selected.insert(id) {
             pending.extend(index[id].requires.iter().map(String::as_str));
+        }
+    }
+    // Evaluate after the dependency closure so order never matters. Map
+    // leaves cannot select more content, including the zones they depict.
+    for component in &manifest.components {
+        if let Some(zone) = &component.map_for
+            && !selected.contains(zone.as_str())
+        {
+            selected.remove(component.id.as_str());
         }
     }
 
@@ -470,7 +481,46 @@ impl Manifest {
             }
         }
         doc.validate_files(&ids)?;
+        doc.validate_map_layers()?;
         Ok(doc)
+    }
+
+    fn validate_map_layers(&self) -> Result<()> {
+        if self.components.iter().all(|c| c.map_for.is_none()) {
+            return Ok(());
+        }
+        let mut maps = BTreeSet::new();
+        let mut content = BTreeSet::new();
+        let mut other = BTreeSet::new();
+        for file in &self.files {
+            if file.kind == Kind::Map {
+                maps.insert(&file.component);
+            } else {
+                other.insert(&file.component);
+                if file.kind == Kind::Required {
+                    content.insert(&file.component);
+                }
+            }
+        }
+        for c in &self.components {
+            if c.graphics {
+                content.remove(&c.id);
+            }
+        }
+        for c in &self.components {
+            if let Some(zone) = &c.map_for {
+                ensure!(
+                    !c.graphics
+                        && c.requires.is_empty()
+                        && maps.contains(&c.id)
+                        && !other.contains(&c.id)
+                        && content.contains(zone),
+                    "invalid map_for condition on {} for {zone}",
+                    c.id
+                );
+            }
+        }
+        Ok(())
     }
 
     // Process leaves before dependants. Neither graph checking nor resolution
@@ -666,6 +716,77 @@ mod tests {
     fn check(doc: &Value, extras: &[&str]) -> Result<Selection> {
         let extras = extras.iter().map(|id| id.to_string()).collect::<Vec<_>>();
         resolve(&serde_json::to_vec(doc)?, "classic", &extras)
+    }
+
+    #[test]
+    fn stock_maps_follow_independently_selected_zones() {
+        let mut doc = demo();
+        for component in doc["components"].as_array_mut().unwrap() {
+            match component["id"].as_str() {
+                Some("maps") => component["requires"] = json!(["maps-labels"]),
+                Some("maps-labels") => component["map_for"] = json!("luclin"),
+                _ => (),
+            }
+        }
+        for (extras, expected) in [
+            (vec!["maps"], 1),
+            (vec!["luclin"], 0),
+            (vec!["maps", "luclin"], 2),
+            (vec!["luclin", "maps"], 2),
+        ] {
+            let selection = check(&doc, &extras).unwrap();
+            assert_eq!(
+                selection
+                    .files
+                    .iter()
+                    .filter(|f| f.kind == Kind::Map)
+                    .count(),
+                expected
+            );
+            assert_eq!(
+                selection.files.iter().any(|f| f.component == "luclin"),
+                extras.contains(&"luclin")
+            );
+            assert_eq!(
+                selection.excluded.contains(&"maps/demo_1.txt".to_owned()),
+                expected != 2
+            );
+        }
+        doc["profiles"][0]["components"] = json!(["classic", "luclin"]);
+        doc["profiles"][0]["optional"] = json!(["maps"]);
+        assert!(
+            check(&doc, &["maps"])
+                .unwrap()
+                .files
+                .iter()
+                .any(|f| f.component == "maps-labels")
+        );
+    }
+
+    #[test]
+    fn map_conditions_cannot_hide_required_files_or_pull_in_an_expansion() {
+        for (owner, zone, requires) in [
+            ("classic", "luclin", vec![]),
+            ("maps", "missing", vec![]),
+            ("maps", "maps-labels", vec![]),
+            ("maps", "luclin", vec!["luclin"]),
+        ] {
+            let mut doc = demo();
+            let c = doc["components"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|c| c["id"] == owner)
+                .unwrap();
+            c["map_for"] = json!(zone);
+            c["requires"] = json!(requires);
+            assert!(
+                check(&doc, &[])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("map_for")
+            );
+        }
     }
 
     #[test]

@@ -61,6 +61,15 @@ bundled.
 
 ## Map inventory
 
+Offer one **Stock maps** choice by putting the component with Classic maps
+first among the optional map packs. Have it require the expansion map
+components, keeping those off the optional list. For example, a component
+with `"id":"kunark-maps","map_for":"kunark"` contributes maps only when
+both the stock pack and Kunark content are selected. This also works for
+zones included by a profile or dependency. Only map-only components without
+dependencies can use `map_for`. The target must contain required content
+and cannot be a graphics pack. Leave independent third-party packs separate.
+
 Use `kind` of `map` for zone files. Keep conventional maps directly under
 `maps/`. To distribute overlapping packs for a compatible native client,
 give each pack a stable subdirectory and keep the normal zone filenames.
