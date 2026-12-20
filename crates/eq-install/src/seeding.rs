@@ -1,19 +1,10 @@
 //! Per-installation opt-in. Only `Ok(Some(true))` permits seeding. Treat
 //! unknown installations and all errors as disabled. Reload when changing
 //! folders and before starting a new session. Verify the files separately.
-use crate::{
-    preferences::{self, Preference},
-    repair::Root,
-};
-use anyhow::{Context, Result, ensure};
+use crate::preferences::{self, Preference, identity, read_settings};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::{
-    collections::HashSet,
-    fmt::Write,
-    path::{Component, Path},
-    time::UNIX_EPOCH,
-};
+use std::{collections::HashSet, path::Path};
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -52,68 +43,10 @@ impl Preference for Settings {
     }
 }
 
-fn digest(bytes: &[u8]) -> Result<String> {
-    let mut key = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        write!(key, "{byte:02x}")?;
-    }
-    Ok(key)
-}
-
-// The path distinguishes installations even when an old directory is moved.
-// The volume, file ID and birth time reject a replacement at the same path,
-// including reuse of an inode. Changes to files inside do not change consent.
-fn identity(path: &Path) -> Result<(Root, String, String)> {
-    ensure!(
-        path.is_absolute() && !path.components().any(|c| c == Component::ParentDir),
-        "Choose an absolute installation path without '..'"
-    );
-    let root = Root::open(path)?;
-    let location = digest(root.path.as_os_str().as_encoded_bytes())?;
-    let meta = root.path.metadata()?;
-    let created = meta
-        .created()
-        .context("Cannot determine installation creation time")?
-        .duration_since(UNIX_EPOCH)?
-        .as_nanos();
-    #[cfg(unix)]
-    let (volume, index) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
-    #[cfg(windows)]
-    let (volume, index) = {
-        let handle = winapi_util::Handle::from_path_any(&root.path)?;
-        let info = winapi_util::file::information(&handle)?;
-        (info.volume_serial_number(), info.file_index())
-    };
-    ensure!(
-        volume != 0 && index != 0 && created != 0,
-        "Cannot identify installation folder"
-    );
-    let directory = digest(format!("{volume}:{index}:{created}").as_bytes())?;
-    root.check()?;
-    Ok((root, location, directory))
-}
-
-fn read_settings(settings_path: &Path, folder: &Root) -> Result<Option<Settings>> {
-    let settings = preferences::load::<Settings>(settings_path)?;
-    // The preference helper has checked existing ancestors for links. Check
-    // directory identity too, to catch aliases such as alternate drive names.
-    for parent in std::path::absolute(settings_path)?.ancestors().skip(1) {
-        ensure!(
-            !parent.try_exists()? || !same_file::is_same_file(parent, &folder.path)?,
-            "Store seeding preferences outside the installation"
-        );
-    }
-    folder.check()?;
-    Ok(settings)
-}
-
 /// `None` means no choice for this exact installation. A decline is `Some(false)`.
 pub fn load(settings_path: &Path, root: &Path) -> Result<Option<bool>> {
     let (folder, location, directory) = identity(root)?;
-    let settings = read_settings(settings_path, &folder)?;
+    let settings = read_settings::<Settings>(settings_path, &folder)?;
     Ok(settings.and_then(|s| {
         s.choices
             .into_iter()
@@ -126,7 +59,7 @@ pub fn load(settings_path: &Path, root: &Path) -> Result<Option<bool>> {
 /// Retain other installations and replace any stale choice at this location.
 pub fn save(settings_path: &Path, root: &Path, enabled: bool) -> Result<()> {
     let (folder, location, directory) = identity(root)?;
-    let mut settings = read_settings(settings_path, &folder)?.unwrap_or(Settings {
+    let mut settings = read_settings::<Settings>(settings_path, &folder)?.unwrap_or(Settings {
         version: 1,
         choices: Vec::new(),
     });

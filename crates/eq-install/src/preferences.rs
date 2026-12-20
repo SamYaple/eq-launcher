@@ -1,6 +1,9 @@
 //! Shared, bounded JSON preferences in a private per-user directory.
+use crate::repair::Root;
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use std::{fmt::Write as _, time::UNIX_EPOCH};
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
@@ -101,4 +104,65 @@ pub(crate) fn save<T: Preference>(path: &Path, settings: &T) -> Result<()> {
         temp.persist_noclobber(&path)?;
     }
     Ok(())
+}
+
+fn digest(bytes: &[u8]) -> Result<String> {
+    let mut key = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(key, "{byte:02x}")?;
+    }
+    Ok(key)
+}
+
+// The path distinguishes installations even when an old directory is moved.
+// The volume, file ID and birth time reject a replacement at the same path,
+// including reuse of an inode. Changes to files inside do not change the directory identity.
+pub(crate) fn identity(path: &Path) -> Result<(Root, String, String)> {
+    ensure!(
+        path.is_absolute() && !path.components().any(|c| c == Component::ParentDir),
+        "Choose an absolute installation path without '..'"
+    );
+    let root = Root::open(path)?;
+    let location = digest(root.path.as_os_str().as_encoded_bytes())?;
+    let meta = root.path.metadata()?;
+    let created = meta
+        .created()
+        .context("Cannot determine installation creation time")?
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos();
+    #[cfg(unix)]
+    let (volume, index) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(windows)]
+    let (volume, index) = {
+        let handle = winapi_util::Handle::from_path_any(&root.path)?;
+        let info = winapi_util::file::information(&handle)?;
+        (info.volume_serial_number(), info.file_index())
+    };
+    ensure!(
+        volume != 0 && index != 0 && created != 0,
+        "Cannot identify installation folder"
+    );
+    let directory = digest(format!("{volume}:{index}:{created}").as_bytes())?;
+    root.check()?;
+    Ok((root, location, directory))
+}
+
+pub(crate) fn read_settings<T: Preference>(
+    settings_path: &Path,
+    folder: &Root,
+) -> Result<Option<T>> {
+    let settings = load::<T>(settings_path)?;
+    // The preference helper has checked existing ancestors for links. Check
+    // directory identity too, to catch aliases such as alternate drive names.
+    for parent in std::path::absolute(settings_path)?.ancestors().skip(1) {
+        ensure!(
+            !parent.try_exists()? || !same_file::is_same_file(parent, &folder.path)?,
+            "Store preferences outside the installation"
+        );
+    }
+    folder.check()?;
+    Ok(settings)
 }

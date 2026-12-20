@@ -2,6 +2,8 @@
 //! For manual clients the user trusts the initial selection, and the digest
 //! guards against changes after preview. The installation and executable
 //! directories must remain trusted during the final check and launch.
+pub mod choice;
+
 use crate::{Control, hash_file, ma_store, space::existing_directory};
 use anyhow::{Context, Result, ensure};
 use same_file::Handle;
