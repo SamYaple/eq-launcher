@@ -2,6 +2,90 @@ use super::*;
 use eq_install::State;
 use std::fs;
 
+fn managed_folder(root: &Path) -> Result<()> {
+    fs::create_dir(root)?;
+    fs::write(root.join("eqgame.exe"), b"fixture only")?;
+    let doc = serde_json::json!({
+        "schema":1,"revision":"titanium-cds-1","generation":"titanium",
+        "profiles":[{"id":"titanium","server":"eqemu","executable":"original","components":["titanium"]}],
+        "components":[{"id":"titanium"}],
+        "files":[{"path":"test.dat","component":"titanium","kind":"required","size":1,"sha256":"0".repeat(64)}]
+    });
+    fs::write(root.join(titanium::INVENTORY), serde_json::to_vec(&doc)?)?;
+    Ok(())
+}
+
+#[test]
+fn restore_play_on_restart_and_keep_it_when_another_setup_is_cancelled() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("prefs/installation.json");
+    let root = temp.path().join("First game");
+    managed_folder(&root)?;
+    let mut first = Launcher::startup(Ok(file.clone()))?;
+    assert!(!first.session.visible && !file.exists());
+    first.select_game(&root, SelectionSource::Play)?;
+    let saved = fs::read(&file)?;
+    let mut next = Launcher::startup(Ok(file.clone()))?;
+    assert!(next.session.visible && !next.files && next.install.is_none());
+    assert_eq!(next.session.root(), root);
+    assert_eq!(next.target.as_ref(), Some(&root));
+    assert_eq!(next.catalog.name, titanium::INVENTORY);
+    assert_eq!(next.health(), "Not checked this session");
+    render(&mut next);
+    assert!(next.job.is_none() && !next.session.active() && next.review.is_none());
+    next.install = Some(install::Wizard::default());
+    next.installer_action(install::Action::Back);
+    assert!(next.session.visible && next.install.is_none());
+    assert_eq!(fs::read(&file)?, saved);
+    fs::rename(&root, temp.path().join("moved"))?;
+    let missing = Launcher::startup(Ok(file.clone()))?;
+    assert!(!missing.session.visible && missing.notice.is_some() && missing.target.is_none());
+    assert_eq!(fs::read(file)?, saved);
+    assert!(!root.exists());
+    Ok(())
+}
+
+#[test]
+fn finishing_setup_remembers_the_folder_before_any_follow_up_click() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("installation.json");
+    let first = temp.path().join("one");
+    let second = temp.path().join("two");
+    managed_folder(&first)?;
+    managed_folder(&second)?;
+    let mut app = Launcher::startup(Ok(file.clone()))?;
+    app.select_game(&first, SelectionSource::Play)?;
+    app.donor = Some(temp.path().to_owned());
+    app.install = Some(install::Wizard::default());
+    app.installer_action(install::Action::Installed(second.clone()));
+    assert!(app.install.is_some() && app.donor.is_none() && app.job.is_none());
+    let resumed = Launcher::startup(Ok(file.clone()))?;
+    assert_eq!(resumed.session.root(), second);
+    app.installer_action(install::Action::Verify(second));
+    assert!(app.files && app.install.is_none());
+    finish(&mut app);
+    assert!(app.health().ends_with("1 difference"));
+    fs::write(first.join(titanium::INVENTORY), b"malformed")?;
+    app.select_game(&first, SelectionSource::Play)?;
+    assert!(app.error.is_some() && app.output.is_none() && app.review.is_none());
+    assert_eq!(app.catalog.name, DEMO_NAME);
+    assert_eq!(installation::load(&file)?, Some(first));
+    Ok(())
+}
+
+#[test]
+fn preference_error_does_not_block_play_or_replace_invalid_settings() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("installation.json");
+    fs::write(&file, "bad preferences")?;
+    let mut app = Launcher::startup(Ok(file.clone()))?;
+    assert!(app.notice.is_some() && !app.session.visible);
+    app.select_game(temp.path(), SelectionSource::Play)?;
+    assert!(app.notice.is_some() && app.session.visible);
+    assert_eq!(fs::read_to_string(file)?, "bad preferences");
+    Ok(())
+}
+
 #[test]
 fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
     let ctx = egui::Context::default();

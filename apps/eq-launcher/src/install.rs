@@ -22,6 +22,7 @@ use std::{
 
 pub enum Action {
     Back,
+    Installed(PathBuf),
     Verify(PathBuf),
     Play(PathBuf),
     Stay,
@@ -475,6 +476,11 @@ impl Wizard {
         });
         if self.worker.is_some() {
             self.progress(ui);
+            // Publish the selection immediately, even if the user closes
+            // the success screen before choosing Play or Verify.
+            if let Some(path) = &self.installed {
+                return Action::Installed(path.clone());
+            }
             return Action::Stay;
         }
         ui.add_enabled_ui(self.plan.is_none(), |ui| {

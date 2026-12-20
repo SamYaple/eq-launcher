@@ -93,10 +93,25 @@ preserve `eqhost.txt` and stop if other managed files have been edited or
 the package layout has changed. An interrupted update may require manual
 recovery from `.eq-launcher-p99-v*-backup-*`. Do not delete backups.
 
+## Returning to an installation
+
+After choosing a game folder or completing setup, the launcher opens
+directly to **Play EverQuest** on subsequent starts. **Check files…**
+opens file health for that installation. **More** lets you change the
+game folder or start another Titanium installation. Cancelling setup
+keeps the previous selection.
+
+The launcher saves just the local game folder in `installation.json`
+under the per-user configuration directory. If the drive is unavailable,
+the setup screen returns and the saved path is preserved. Restarting
+loads the local inventory if present. It does not start a scan, a
+download, the proxy or the game. Use the P99 check button to look for
+updates after resuming.
+
 ## Play and optional SSO
 
 Under **Play EverQuest**, use **Choose folder…** to open an installation.
-If a folder is already selected, use **Play & SSO…**. The original Windows
+If a folder is already selected, Play opens directly. The original Windows
 client starts with `eqgame.exe patchme`. Linux requires system Wine.
 For an existing Rust client, choose its executable. Project 1999 is the
 default mode. A current build opens its interactive login screen using

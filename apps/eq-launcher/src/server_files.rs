@@ -49,13 +49,7 @@ pub struct Panel {
 }
 
 pub fn installed(root: &Path) -> Option<u32> {
-    let mut file = std::fs::File::open(root.join(titanium::INVENTORY)).ok()?;
-    use std::io::Read;
-    let mut buf = vec![];
-    (&mut file)
-        .take(16 * 1024 * 1024)
-        .read_to_end(&mut buf)
-        .ok()?;
+    let buf = titanium::read_inventory(root).ok()??;
     let doc: serde_json::Value = serde_json::from_slice(&buf).ok()?;
     doc.get("revision")?
         .as_str()?
@@ -279,13 +273,16 @@ fn browser_fallback_requires_click_and_uses_only_the_fixed_homepage() {
 }
 
 impl Updates {
-    pub fn open(&mut self, root: &Path) {
-        let current = installed(root);
+    pub fn resume(&mut self, root: &Path) {
         *self = Self {
-            version: current,
+            version: installed(root),
             ..Default::default()
         };
-        if current.is_some() {
+    }
+
+    pub fn open(&mut self, root: &Path) {
+        self.resume(root);
+        if self.version.is_some() {
             self.checking_site = true;
             self.panel
                 .start(|control| Ok(ResultPage::Latest(p99::latest(control)?)));
@@ -383,4 +380,18 @@ impl Updates {
         }
         self.confirm || self.panel.reviewed.is_some() || (self.panel.busy() && !self.checking_site)
     }
+}
+
+#[test]
+fn resuming_managed_game_offers_updates_without_checking_site() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    std::fs::write(
+        temp.path().join(titanium::INVENTORY),
+        br#"{"revision":"titanium-p99-v62"}"#,
+    )?;
+    let mut updates = Updates::default();
+    updates.resume(temp.path());
+    assert_eq!(updates.version, Some(62));
+    assert!(!updates.panel.busy() && !updates.checking_site);
+    Ok(())
 }

@@ -21,8 +21,10 @@ fn frame(ctx: &egui::Context, wizard: &mut Wizard, key: Option<Key>) {
             });
         }
     }
-    let mut output = ctx.run_ui(input, |ui| {
-        assert!(matches!(wizard.draw(ui), Action::Stay));
+    let mut output = ctx.run_ui(input, |ui| match wizard.draw(ui) {
+        Action::Stay => (),
+        Action::Installed(path) => assert_eq!(wizard.installed.as_ref(), Some(&path)),
+        _ => panic!("Unexpected navigation"),
     });
     output.textures_delta.clear();
     assert!(!output.shapes.is_empty());

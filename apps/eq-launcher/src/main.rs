@@ -16,9 +16,14 @@ mod tests;
 
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, RichText, Ui};
-use eq_install::{Kind, Selection, manifest};
+use eq_install::{Kind, Selection, installation, manifest, titanium};
 use job::{Job, Outcome, Request};
-use std::{collections::BTreeSet, path::PathBuf, sync::mpsc::TryRecvError, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::mpsc::TryRecvError,
+    time::Duration,
+};
 use view::*;
 
 fn main() -> eframe::Result {
@@ -33,9 +38,18 @@ fn main() -> eframe::Result {
         opts,
         Box::new(|cc| {
             theme(&cc.egui_ctx);
-            Ok(Box::new(Launcher::new()?))
+            Ok(Box::new(Launcher::startup(installation::settings_path())?))
         }),
     )
+}
+
+const DEMO_NAME: &str = "Demo · synthetic files";
+
+enum SelectionSource {
+    Resume,
+    Play,
+    Installed,
+    Health,
 }
 
 struct Catalog {
@@ -53,7 +67,7 @@ impl Catalog {
     fn demo() -> Result<Self> {
         Self::load(
             include_bytes!("../../../manifests/demo.json").to_vec(),
-            "Demo · synthetic files".into(),
+            DEMO_NAME.into(),
         )
     }
     fn load(bytes: Vec<u8>, name: String) -> Result<Self> {
@@ -74,6 +88,18 @@ impl Catalog {
             extras: BTreeSet::new(),
             conflict,
         })
+    }
+
+    fn installed(root: &Path) -> Result<Option<Self>> {
+        let Some(bytes) = titanium::read_inventory(root)? else {
+            return Ok(None);
+        };
+        let catalog = Self::load(bytes, titanium::INVENTORY.into())?;
+        ensure!(
+            catalog.profile == "titanium" && catalog.conflict.is_none(),
+            "Invalid Titanium inventory"
+        );
+        Ok(Some(catalog))
     }
 
     fn open(path: PathBuf) -> Result<Self> {
@@ -162,7 +188,7 @@ impl Catalog {
             Ok(())
         })
         .inner?;
-        if self.name == "Demo · synthetic files" {
+        if self.name == DEMO_NAME {
             ui.colored_label(
                 GOLD,
                 "For a real scan, open Titanium.inventory.json from your installed game.",
@@ -297,6 +323,8 @@ fn entry(
 }
 
 struct Launcher {
+    preferences: Option<PathBuf>,
+    notice: Option<String>,
     files: bool,
     reveal_results: bool,
     session: session::Session,
@@ -314,6 +342,8 @@ struct Launcher {
 impl Launcher {
     fn new() -> Result<Self> {
         Ok(Self {
+            preferences: None,
+            notice: None,
             files: false,
             reveal_results: false,
             session: session::Session::default(),
@@ -434,8 +464,26 @@ impl Launcher {
 
     fn settings(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            let mut changed = folder(ui, "Installation", &mut self.target);
-            changed |= folder(ui, "Source folder", &mut self.donor);
+            let mut selected = self.target.clone();
+            if folder(ui, "Installation", &mut selected)
+                && let Some(root) = selected
+            {
+                // File checks can also target empty folders and partial repairs.
+                // Only recognize a game automatically during initial setup.
+                if !self.session.visible
+                    && (root.join(titanium::INVENTORY).is_file()
+                        || root.join("eqgame.exe").is_file())
+                {
+                    if let Err(e) = self.select_game(&root, SelectionSource::Health) {
+                        self.notice = Some(format!("Cannot open installation. {e:#}"));
+                    }
+                } else {
+                    self.set_inventory(&root);
+                    self.target = Some(root);
+                    self.donor = None;
+                }
+            }
+            let mut changed = folder(ui, "Source folder", &mut self.donor);
             ui.label(
                 RichText::new(
                     "For repairs, choose a second EQ folder as the source. Scans are read-only.",
@@ -555,31 +603,123 @@ impl Launcher {
         }
     }
 
+    // Keep setup out of the normal path once the user has chosen an installation.
+    // Loading preferences never launches a program, checks a site or starts a scan.
+    fn startup(settings: Result<PathBuf>) -> Result<Self> {
+        let mut app = Self::new()?;
+        let restored = settings.and_then(|file| {
+            app.preferences = Some(file.clone());
+            installation::load(&file)
+        });
+        match restored {
+            Ok(Some(root)) => {
+                if let Err(e) = app.select_game(&root, SelectionSource::Resume) {
+                    app.notice = Some(format!(
+                        "Saved folder unavailable: {}. Reconnect it or choose another folder. {e:#}",
+                        root.display()
+                    ));
+                }
+            }
+            Ok(None) => (),
+            Err(e) => app.notice = Some(format!("Cannot read the saved game folder. {e:#}")),
+        }
+        Ok(app)
+    }
+
+    fn set_inventory(&mut self, root: &Path) {
+        self.output = None;
+        self.review = None;
+        self.error = None;
+        self.reveal_results = false;
+        self.catalog = match Catalog::installed(root) {
+            Ok(Some(catalog)) => catalog,
+            result => {
+                if let Err(e) = result {
+                    self.error = Some(format!("Could not open the installed inventory. {e:#}"));
+                }
+                Catalog::demo().expect("embedded demo validated at startup")
+            }
+        };
+    }
+
+    fn select_game(&mut self, root: &Path, source: SelectionSource) -> Result<()> {
+        eq_install::space::existing_directory(root)
+            .context("Choose an existing EQ folder without links")?;
+        self.set_inventory(root);
+        self.donor = None;
+        self.target = Some(root.to_owned());
+        if matches!(source, SelectionSource::Play) {
+            self.session.show(root);
+        } else {
+            self.session.resume(root);
+        }
+        if !matches!(source, SelectionSource::Resume)
+            && let Some(file) = &self.preferences
+        {
+            self.notice = installation::save(file, root)
+                .err()
+                .map(|e| format!("This folder is open, but could not be remembered. {e:#}"));
+        }
+        Ok(())
+    }
+
+    fn choose_game(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Installation")
+            .pick_folder()
+            && let Err(e) = self.select_game(&path, SelectionSource::Play)
+        {
+            self.notice = Some(format!("Cannot open that game folder. {e:#}"));
+        }
+    }
+
+    fn health(&self) -> String {
+        if self.error.is_some() {
+            return "Check inventory or scan errors".into();
+        }
+        if self.catalog.name == DEMO_NAME {
+            return "Choose a verification inventory".into();
+        }
+        match &self.output {
+            Some(Outcome::Scanned(report, _) | Outcome::GraphicsApplied(report, _)) => {
+                use eq_install::State;
+                let verified = report
+                    .findings
+                    .iter()
+                    .filter(|f| f.state == State::Verified)
+                    .count();
+                let differences = report
+                    .findings
+                    .iter()
+                    .filter(|f| {
+                        !matches!(
+                            f.state,
+                            State::Verified | State::Excluded | State::Unexpected
+                        )
+                    })
+                    .count();
+                let unit = if differences == 1 {
+                    "difference"
+                } else {
+                    "differences"
+                };
+                format!("Last scan   {verified} verified  ·  {differences} {unit}")
+            }
+            _ => "Not checked this session".into(),
+        }
+    }
+
     fn home(&mut self, ui: &mut Ui) {
         use brand::Icon;
-        let selected = self.target.is_some();
-        let path = self.target.as_ref().map(|p| p.display().to_string());
         if entry(
             ui,
             Icon::Play,
             "Play EverQuest",
-            path.as_deref()
-                .unwrap_or("Choose your EQ folder to set up Play and SSO."),
-            if selected {
-                "Play & SSO…"
-            } else {
-                "Choose folder…"
-            },
+            "Choose your EQ folder to set up Play and SSO.",
+            "Choose folder…",
             true,
         ) {
-            if !selected {
-                self.target = rfd::FileDialog::new()
-                    .set_title("Installation")
-                    .pick_folder();
-            }
-            if let Some(target) = &self.target {
-                self.session.show(target);
-            }
+            self.choose_game();
         }
         ui.add_space(6.);
         if entry(
@@ -603,76 +743,71 @@ impl Launcher {
         ) {
             self.files = true;
         }
-        if selected
-            && ui.button("Change game folder…").clicked()
-            && let Some(target) = rfd::FileDialog::new()
-                .set_title("Installation")
-                .pick_folder()
-        {
-            self.target = Some(target);
-            self.donor = None;
-            self.output = None;
-            self.review = None;
-            self.error = None;
-            self.catalog = Catalog::demo().expect("embedded demo validated at startup");
+    }
+
+    fn installer_action(&mut self, action: install::Action) {
+        let play = matches!(action, install::Action::Play(_));
+        match action {
+            install::Action::Back => self.install = None,
+            install::Action::Installed(path) => {
+                if let Err(e) = self.select_game(&path, SelectionSource::Installed) {
+                    self.notice = Some(format!(
+                        "Installed, but the folder could not be opened. {e:#}"
+                    ));
+                }
+            }
+            install::Action::Play(path) | install::Action::Verify(path) => {
+                self.install = None;
+                if self.target.as_ref() != Some(&path) {
+                    self.notice = Some(
+                        "The installed folder is unavailable. Choose it again to continue.".into(),
+                    );
+                    return;
+                }
+                if play {
+                    self.session.show(&path);
+                } else {
+                    self.files = true;
+                    if self.catalog.name != DEMO_NAME && self.error.is_none() {
+                        self.start(Request::Scan);
+                    } else if self.error.is_none() {
+                        self.error = Some(
+                            "The installed inventory is missing. Choose a trusted inventory."
+                                .into(),
+                        );
+                    }
+                }
+            }
+            install::Action::Stay => (),
         }
     }
 
     fn page(&mut self, ui: &mut Ui) {
-        if self.session.visible {
-            self.session.draw(ui);
-            if self.session.take_inventory_change()
-                && let Some(root) = &self.target
-            {
-                self.output = None;
-                self.review = None;
-                match Catalog::open(root.join(eq_install::titanium::INVENTORY)) {
-                    Ok(catalog) => {
-                        self.catalog = catalog;
-                        self.error = None;
-                    }
-                    Err(e) => {
-                        self.files = true;
-                        self.error = Some(format!("Could not reload the updated inventory. {e:#}"));
-                    }
-                }
-            }
-            return;
+        if let Some(message) = &self.notice {
+            ui.colored_label(GOLD, message);
         }
         if let Some(wizard) = &mut self.install {
             let action = wizard.draw(ui);
-            match action {
-                install::Action::Back => self.install = None,
-                install::Action::Play(ref path) | install::Action::Verify(ref path) => {
-                    self.install = None;
-                    self.target = Some(path.clone());
-                    self.donor = None;
-                    self.output = None;
-                    self.review = None;
-                    self.error = None;
-                    self.files = matches!(action, install::Action::Verify(_));
-                    match Catalog::open(path.join(eq_install::titanium::INVENTORY)) {
-                        Ok(catalog) => {
-                            self.catalog = catalog;
-                            if self.files {
-                                self.start(Request::Scan);
-                            } else {
-                                self.session.show(path);
-                            }
-                        }
-                        Err(e) => {
-                            self.files = true;
-                            self.error =
-                                Some(format!("Could not load the installed inventory. {e:#}"));
-                        }
-                    }
-                }
-                install::Action::Stay => (),
-            }
+            self.installer_action(action);
             return;
         }
         if !self.files {
-            self.home(ui);
+            if !self.session.visible {
+                self.home(ui);
+                return;
+            }
+            let health = self.health();
+            let action = self.session.draw(ui, &health);
+            if self.session.take_inventory_change() {
+                let root = self.session.root().to_owned();
+                self.set_inventory(&root);
+            }
+            match action {
+                session::Action::Stay => (),
+                session::Action::Files => self.files = true,
+                session::Action::Change => self.choose_game(),
+                session::Action::Install => self.install = Some(install::Wizard::default()),
+            }
             return;
         }
         let idle = self.job.is_none() && !self.confirming;
@@ -680,13 +815,31 @@ impl Launcher {
             ui.heading("Files & packs");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(idle, egui::Button::new("Back to launcher"))
+                    .add_enabled(
+                        idle,
+                        egui::Button::new(if self.session.visible {
+                            "Back to Play"
+                        } else {
+                            "Back to launcher"
+                        }),
+                    )
                     .clicked()
                 {
                     self.files = false;
-                    self.output = None;
-                    self.review = None;
-                    self.error = None;
+                    // Never carry a pending repair plan across a game session.
+                    if matches!(
+                        self.output,
+                        Some(Outcome::Preview(_) | Outcome::Graphics(_))
+                    ) {
+                        self.output = None;
+                        self.review = None;
+                    }
+                    if self.session.visible && self.target.as_deref() != Some(self.session.root()) {
+                        let root = self.session.root().to_owned();
+                        self.set_inventory(&root);
+                        self.target = Some(root);
+                        self.donor = None;
+                    }
                 }
             });
         });

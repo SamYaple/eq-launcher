@@ -26,6 +26,12 @@ pub const FILE_COUNT: usize = 4867;
 pub const GAME_BYTES: u64 = 3_777_223_461;
 pub const INVENTORY: &str = "Titanium.inventory.json";
 
+/// Read the local inventory without following links or opening special files.
+/// Missing metadata is normal for installations created outside the launcher.
+pub fn read_inventory(directory: &Path) -> Result<Option<Vec<u8>>> {
+    p99::update::read_inventory(&crate::repair::Root::open(directory)?)
+}
+
 // Pins identify a byte-for-byte copy of this particular Archive item. They
 // make no claim of publisher authenticity or compatibility with other media.
 const ZIP_HASH: &str = "da8ab58020dc9755a2d2197d4453f4f1176660dfb73209b54b9cfc08a541069d";

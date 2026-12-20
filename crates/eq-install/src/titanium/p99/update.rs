@@ -123,14 +123,22 @@ fn verify(root: &Root, file: &Entry, control: &Control<'_>) -> Result<()> {
     Ok(())
 }
 
-fn managed(root: &Root) -> Result<(Entry, u32, Vec<Entry>)> {
-    let size = size(root, &entry(INVENTORY, &[]))?.context(MANAGED)?;
+pub(in crate::titanium) fn read_inventory(root: &Root) -> Result<Option<Vec<u8>>> {
+    let Some(size) = size(root, &entry(INVENTORY, &[]))? else {
+        return Ok(None);
+    };
     ensure!(size <= INVENTORY_LIMIT, "Oversized Titanium inventory");
     let mut bytes = Vec::new();
     File::open(root.path.join(INVENTORY))?
         .take(INVENTORY_LIMIT + 1)
         .read_to_end(&mut bytes)?;
     ensure!(size == bytes.len() as u64, "Titanium inventory changed");
+    root.check()?;
+    Ok(Some(bytes))
+}
+
+fn managed(root: &Root) -> Result<(Entry, u32, Vec<Entry>)> {
+    let bytes = read_inventory(root)?.context(MANAGED)?;
     let selected = manifest::resolve(&bytes, "titanium", &[])?;
     let version = selected
         .revision

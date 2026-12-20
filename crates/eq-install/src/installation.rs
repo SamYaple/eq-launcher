@@ -28,13 +28,7 @@ impl Preference for Settings {
             for component in self.root.components() {
                 match component {
                     Component::Prefix(p) => ensure!(
-                        matches!(
-                            p.kind(),
-                            Prefix::Disk(_)
-                                | Prefix::VerbatimDisk(_)
-                                | Prefix::UNC(..)
-                                | Prefix::VerbatimUNC(..)
-                        ),
+                        matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
                         "Unsupported installation path"
                     ),
                     Component::Normal(n) => ensure!(

@@ -110,7 +110,8 @@ fn check_directory(meta: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn existing_directory(directory: &Path) -> Result<PathBuf> {
+/// Check each ancestor without following links, then return an absolute path.
+pub fn existing_directory(directory: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(directory)?;
     for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         check_directory(&fs::symlink_metadata(ancestor)?)?;
