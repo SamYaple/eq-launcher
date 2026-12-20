@@ -73,21 +73,24 @@ fn is_sample_target(root: &Path) -> bool {
     std::fs::read_dir(root).is_ok_and(|mut entries| {
         entries.all(|e| {
             e.is_ok_and(|f| {
-                matches!(
-                    f.file_name().to_str(),
-                    Some(
-                        "core.dat"
-                            | "classic.dat"
-                            | "luclin.dat"
-                            | "shared.dat"
-                            | "local.ini"
-                            | "maps"
-                            | "uifiles"
-                            | "graphics"
-                            | "demo.dds"
-                            | ".eq-launcher-graphics"
+                f.file_name()
+                    .to_string_lossy()
+                    .starts_with(".eq-launcher-repair-")
+                    || matches!(
+                        f.file_name().to_str(),
+                        Some(
+                            "core.dat"
+                                | "classic.dat"
+                                | "luclin.dat"
+                                | "shared.dat"
+                                | "local.ini"
+                                | "maps"
+                                | "uifiles"
+                                | "graphics"
+                                | "demo.dds"
+                                | ".eq-launcher-graphics"
+                        )
                     )
-                )
             })
         })
     })
@@ -383,6 +386,8 @@ struct Launcher {
     target: Option<PathBuf>,
     donor: Option<PathBuf>,
     local_repair: bool,
+    include_damaged: bool,
+    unfinished: Vec<String>,
     job: Option<Job>,
     closing: bool,
     output: Option<Outcome>,
@@ -406,6 +411,8 @@ impl Launcher {
             target: None,
             donor: None,
             local_repair: false,
+            include_damaged: false,
+            unfinished: Vec::new(),
             job: None,
             closing: false,
             output: None,
@@ -440,6 +447,7 @@ impl Launcher {
     }
 
     fn start(&mut self, request: Request) {
+        self.unfinished.clear();
         self.files = true;
         self.confirming = false;
         self.output = None;
@@ -469,7 +477,7 @@ impl Launcher {
                     &target,
                     selection.clone(),
                 ));
-                self.job = Some(Job::start(request, target, selection));
+                self.job = Some(Job::start(request, target, selection, self.include_damaged));
                 self.reveal_results = true;
             }
             Err(e) => self.error = Some(format!("{e:#}")),
@@ -484,7 +492,7 @@ impl Launcher {
             && self.donor.is_some()
             && self.job.is_none()
             && self.error.is_none()
-            && !plan.additions().is_empty()
+            && (!plan.additions().is_empty() || !plan.replacements().is_empty())
             && !plan.budgets().is_empty()
             && plan.space_error().is_none())
         .then_some(plan)
@@ -560,7 +568,10 @@ impl Launcher {
     fn poll(&mut self) {
         let Some(job) = self.job.as_ref() else { return };
         match job.result.try_recv() {
-            Ok(Ok(result)) => self.output = Some(result),
+            Ok(Ok((result, pending))) => {
+                self.unfinished = pending;
+                self.output = Some(result);
+            }
             Ok(Err(e)) => {
                 self.error = Some(format!(
                     "{e:#}. Check the folders and preview again before retrying."
@@ -650,6 +661,10 @@ impl Launcher {
                         }
                         if !self.local_repair && self.bundle.is_none() {
                             ui.colored_label(MUTED, "No torrent catalog in this build.");
+                        } else {
+                            changed |= ui.checkbox(&mut self.include_damaged, "Include damaged files")
+                                .on_hover_text("Preview replacements for modified game data. You can review each file before approving. Originals are backed up.")
+                                .changed();
                         }
                     })
                 });
@@ -704,6 +719,20 @@ impl Launcher {
     }
 
     fn results(&mut self, ui: &mut Ui) {
+        if !self.unfinished.is_empty() && self.output.is_some() {
+            ui.colored_label(GOLD, "An earlier repair was interrupted. Preview the remaining files again before continuing.");
+            egui::CollapsingHeader::new(format!("Unfinished files ({})", self.unfinished.len()))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("pending")
+                        .max_height(100.)
+                        .show_rows(ui, 22., self.unfinished.len(), |ui, range| {
+                            for path in &self.unfinished[range] {
+                                ui.label(path);
+                            }
+                        });
+                });
+        }
         if let Some(job) = &self.job {
             let (done, total) = job.progress();
             ui.horizontal(|ui| {
@@ -822,6 +851,8 @@ impl Launcher {
     }
 
     fn set_inventory(&mut self, root: &Path) {
+        self.include_damaged = false;
+        self.unfinished.clear();
         self.local_repair = false;
         self.donor = None;
         self.output = None;
@@ -1154,6 +1185,30 @@ impl Launcher {
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 self.page(ui);
+                                // Keyboard navigation can focus a widget that was
+                                // culled below the viewport. Reveal it on focus
+                                // changes without fighting manual scrolling.
+                                let focus = ui.memory(|m| m.focused());
+                                let last = ui.data_mut(|data| {
+                                    std::mem::replace(
+                                        data.get_temp_mut_or_default::<Option<egui::Id>>(
+                                            layout_id.with("focus"),
+                                        ),
+                                        focus,
+                                    )
+                                });
+                                if focus != last
+                                    && let Some(id) = focus
+                                    && let Some(response) = ui.ctx().read_response(id)
+                                    && response.layer_id == ui.layer_id()
+                                    && !ui.clip_rect().contains_rect(response.rect)
+                                {
+                                    ui.scroll_to_rect_animation(
+                                        response.rect.expand(4.),
+                                        None,
+                                        egui::style::ScrollAnimation::none(),
+                                    );
+                                }
                                 ui.min_rect().height()
                             })
                             .inner

@@ -115,15 +115,27 @@ fn display_path(path: &str) -> String {
 }
 
 pub fn repair_issues(ui: &mut Ui, plan: &Plan) {
-    file_issues(ui, plan.additions(), plan.unresolved());
-    if !plan.additions().is_empty() {
+    file_issues(
+        ui,
+        plan.additions(),
+        plan.replacements(),
+        plan.backup_bytes(),
+        plan.unresolved(),
+    );
+    if !plan.additions().is_empty() || !plan.replacements().is_empty() {
         storage(ui, plan.budgets(), plan.space_error());
     }
 }
 
 pub fn torrent_issues(ui: &mut Ui, preview: &mut crate::torrents::Preview) {
     let plan = &preview.plan;
-    file_issues(ui, plan.additions(), plan.unresolved());
+    file_issues(
+        ui,
+        plan.additions(),
+        plan.replacements(),
+        plan.backup_bytes(),
+        plan.unresolved(),
+    );
     if !plan.additions().is_empty() {
         ui.label(format!(
             "{} torrent layers · {:.1} MB of files",
@@ -149,10 +161,50 @@ pub fn torrent_issues(ui: &mut Ui, preview: &mut crate::torrents::Preview) {
     }
 }
 
-fn file_issues(ui: &mut Ui, missing: &[eq_install::Entry], skipped: &[String]) {
+fn replacements(ui: &mut Ui, files: &[eq_install::Entry], backup: u64) {
+    if files.is_empty() {
+        return;
+    }
+    ui.colored_label(
+        GOLD,
+        format!("Back up and replace {} modified files", files.len()),
+    );
+    ui.label(format!(
+        "Keep {} of originals in a .eq-launcher-repair- folder inside this installation.",
+        capacity(backup)
+    ));
+    egui::ScrollArea::vertical()
+        .id_salt("replace")
+        .max_height(110.)
+        .show_rows(ui, 22., files.len(), |ui, range| {
+            for file in &files[range] {
+                let text = format!("{}    {} bytes", file.path, file.size);
+                ui.add(egui::Label::new(&text).truncate())
+                    .on_hover_text(text);
+            }
+        });
+}
+
+fn file_issues(
+    ui: &mut Ui,
+    requested: &[eq_install::Entry],
+    modified: &[eq_install::Entry],
+    backup: u64,
+    skipped: &[String],
+) {
+    let replace: std::collections::HashSet<_> = modified.iter().map(|f| &f.path).collect();
+    let missing: Vec<_> = requested
+        .iter()
+        .filter(|f| !replace.contains(&f.path))
+        .collect();
     ui.strong("Repair preview");
-    ui.label("No changes yet. Existing files will stay in place.");
-    if missing.is_empty() && skipped.is_empty() {
+    if modified.is_empty() {
+        ui.label("No changes yet. Existing files will stay in place.");
+    } else {
+        ui.label("No files have changed. Clear Include damaged files to skip replacements.");
+        replacements(ui, modified, backup);
+    }
+    if missing.is_empty() && skipped.is_empty() && modified.is_empty() {
         ui.colored_label(MINT, "No repairs needed for this selection.");
         return;
     }
@@ -193,19 +245,20 @@ pub fn confirm_torrent(
 ) -> Option<bool> {
     confirmation(ctx, "Download and repair", |ui| {
         let plan = &preview.plan;
-        ui.heading("Download missing files?");
+        ui.heading("Download and repair these files?");
         ui.label(format!(
-            "Add {} files ({:.1} MB) from {} public torrents. Existing files will stay in place.",
-            plan.additions().len(),
+            "Add {} missing files. Download {:.1} MB from {} public torrents.",
+            plan.additions().len() - plan.replacements().len(),
             plan.bytes() as f64 / 1e6,
             preview.layers
         ));
+        replacements(ui, plan.replacements(), plan.backup_bytes());
         ui.label(display_path(&target.display().to_string()));
         ui.label("The tracker, DHT and peers can see your IP address and which torrents you request. Downloads never upload game files. Seeding is a separate setting under More.");
         if let Some(peer) = preview.peer {
             ui.label(format!("This test build also connects to LAN seed {peer}."));
         }
-        ui.label("If you cancel during installation, files already added will stay in place.");
+        ui.label("If you cancel, completed repairs will stay in place.");
         if !plan.unresolved().is_empty() {
             ui.colored_label(
                 GOLD,
@@ -221,14 +274,21 @@ pub fn confirm_repair(
     target: &Path,
     donor: &Path,
 ) -> Option<bool> {
-    confirmation(ctx, "Add verified files", |ui| {
-        ui.heading("Add the missing files?");
+    let action = if plan.replacements().is_empty() {
+        "Add verified files"
+    } else {
+        "Back up and repair"
+    };
+    confirmation(ctx, action, |ui| {
+        ui.heading("Apply this repair?");
         ui.label(format!(
-            "Copy {} verified files ({} bytes). Existing files will not be replaced or deleted.",
+            "Add {} missing files. Copy {} bytes in total.",
             plan.additions().len(),
             plan.bytes()
         ));
+        replacements(ui, plan.replacements(), plan.backup_bytes());
         egui::ScrollArea::vertical()
+            .id_salt("donor-paths")
             .max_height(150.)
             .show(ui, |ui| {
                 for (label, path) in [("From", donor), ("To", target)] {
@@ -481,6 +541,22 @@ pub fn field<R>(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui) -> R) -
     .inner
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_FOLDERS: std::cell::RefCell<std::collections::VecDeque<PathBuf>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn pick_folder(_label: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_FOLDERS.with(|q| q.borrow_mut().pop_front())
+    }
+    #[cfg(not(test))]
+    {
+        rfd::FileDialog::new().set_title(_label).pick_folder()
+    }
+}
+
 pub fn folder(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bool {
     let mut changed = false;
     field(ui, label, |ui| {
@@ -502,7 +578,7 @@ pub fn folder(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bool {
             if ui
                 .add_sized([90., BUTTON_HEIGHT], egui::Button::new("Browse"))
                 .clicked()
-                && let Some(p) = rfd::FileDialog::new().set_title(label).pick_folder()
+                && let Some(p) = pick_folder(label)
             {
                 *path = Some(p);
                 changed = true;

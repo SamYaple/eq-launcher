@@ -522,6 +522,148 @@ fn cancellation_keeps_the_preview_but_a_new_scan_invalidates_confirmation() -> R
 }
 
 #[test]
+fn keyboard_repair_recovers_without_unreviewed_replacements() -> Result<()> {
+    use egui::Key;
+    let base = tempfile::tempdir()?;
+    let source = base.path().join("Source folder");
+    let target = base.path().join("Tést folder");
+    fs::create_dir(&source)?;
+    fs::create_dir(&target)?;
+    for path in ["core.dat", "classic.dat"] {
+        fs::write(source.join(path), path)?;
+    }
+    let frame = |app: &mut Launcher, ctx: &egui::Context, key: Option<Key>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, DEFAULT_SIZE)),
+            ..Default::default()
+        };
+        if let Some(key) = key {
+            for pressed in [true, false] {
+                input.events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        out
+    };
+    for recovery in [false, true] {
+        let mut app = Launcher::new()?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.);
+        // Exercise all controls with Tab/Enter. Only the native dialog's
+        // returned folder is supplied by the fixture.
+        TEST_FOLDERS.with(|q| q.borrow_mut().extend([target.clone(), source.clone()]));
+        let activate = |app: &mut Launcher, name: &str, occurrence: usize| {
+            for _ in 0..50 {
+                // Allow the scroll offset and previous-frame response to settle.
+                frame(app, &ctx, None);
+                frame(app, &ctx, None);
+                frame(app, &ctx, None);
+                let out = frame(app, &ctx, None);
+                let focused = ctx
+                    .memory(|m| m.focused())
+                    .and_then(|id| ctx.read_response(id));
+                let label = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == name => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .nth(occurrence);
+                if let (Some(button), Some(pos)) = (focused, label)
+                    && button.rect.contains(pos)
+                {
+                    frame(app, &ctx, Some(Key::Enter));
+                    return;
+                }
+                frame(app, &ctx, Some(Key::Tab));
+            }
+            panic!("Could not focus {name} #{occurrence}");
+        };
+        activate(&mut app, "Manage files", 0);
+        activate(&mut app, "Browse", 0);
+        assert_eq!(app.target.as_ref(), Some(&target));
+        activate(&mut app, "Local folder", 0);
+        activate(&mut app, "Browse", 1);
+        assert_eq!(app.donor.as_ref(), Some(&source));
+        if recovery {
+            activate(&mut app, "Preview repair", 0);
+            let Outcome::Preview(plan) = finish(&mut app) else {
+                panic!()
+            };
+            assert!(plan.replacements().is_empty());
+            assert_eq!(app.unfinished, ["classic.dat"]);
+            activate(&mut app, "Include damaged files", 0);
+            assert!(app.include_damaged && app.output.is_none());
+        }
+        activate(&mut app, "Preview repair", 0);
+        let Outcome::Preview(plan) = finish(&mut app) else {
+            panic!()
+        };
+        assert_eq!(plan.replacements().len(), usize::from(recovery));
+        for cancel in [true, false] {
+            activate(&mut app, "Review repair", 0);
+            assert!(app.confirming);
+            if cancel {
+                frame(&mut app, &ctx, None);
+                frame(&mut app, &ctx, Some(Key::Escape));
+                assert!(!app.confirming && app.job.is_none());
+                if recovery {
+                    assert_eq!(fs::read(target.join("classic.dat"))?, b"damaged");
+                } else {
+                    assert!(!target.join("classic.dat").exists());
+                }
+            } else {
+                activate(
+                    &mut app,
+                    if recovery {
+                        "Back up and repair"
+                    } else {
+                        "Add verified files"
+                    },
+                    0,
+                );
+            }
+        }
+        let Outcome::Scanned(report, changed) = finish(&mut app) else {
+            panic!()
+        };
+        assert_eq!(*changed, if recovery { 1 } else { 2 });
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .filter(|f| f.state == State::Verified)
+                .count(),
+            2
+        );
+        assert!(app.unfinished.is_empty());
+        if !recovery {
+            fs::write(target.join("classic.dat"), "damaged")?;
+            let dir = target.join(".eq-launcher-repair-fixture");
+            fs::create_dir(&dir)?;
+            let files = app.catalog.selection()?.files;
+            fs::write(
+                dir.join("journal.json"),
+                serde_json::to_vec(&serde_json::json!({"version":1,"files":files,"originals":{}}))?,
+            )?;
+        }
+    }
+    assert_eq!(fs::read(target.join("classic.dat"))?, b"classic.dat");
+    Ok(())
+}
+
+#[test]
 fn repair_dialog_escapes_safely_and_requires_moving_focus_to_approve() -> Result<()> {
     use egui::Key::{Enter, Escape, Tab};
     let temp = tempfile::tempdir()?;

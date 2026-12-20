@@ -90,10 +90,16 @@ impl Bundle {
         staging: &Path,
         selected: &Selection,
         control: &Control<'_>,
+        include_damaged: bool,
     ) -> Result<Preview> {
         let release = self.release(control)?;
         let catalog = release.catalog();
-        let plan = torrent::preview(
+        let preview = if include_damaged {
+            torrent::preview_with_replacements
+        } else {
+            torrent::preview
+        };
+        let plan = preview(
             root,
             staging,
             selected,
@@ -252,7 +258,7 @@ mod tests {
                 .collect();
             selection.files.sort_by(|a, b| a.path.cmp(&b.path));
         }
-        let mut preview = bundle.preview(&target, &stage, &selection, &control)?;
+        let mut preview = bundle.preview(&target, &stage, &selection, &control, false)?;
         assert_eq!(preview.layers, groups.len());
         assert_eq!(preview.plan.additions().len(), selection.files.len());
         assert!(preview.plan.unresolved().is_empty() && !stage.exists());
@@ -279,7 +285,7 @@ mod tests {
             "Verified {added} installed files across {} layers",
             preview.layers
         );
-        let again = bundle.preview(&target, &stage, &selection, &control)?;
+        let again = bundle.preview(&target, &stage, &selection, &control, false)?;
         assert!(again.plan.additions().is_empty() && again.plan.unresolved().is_empty());
         Ok(())
     }

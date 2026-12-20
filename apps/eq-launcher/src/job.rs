@@ -41,19 +41,29 @@ impl Request {
             Self::ApplyTorrent(_) => "Downloading from peers",
             Self::Scan => "Checking installation",
             Self::Preview(_) => "Checking source files",
-            Self::Apply(_) => "Adding files and checking installation",
+            Self::Apply(_) => "Repairing files and checking installation",
             Self::PreviewGraphics(..) => "Checking textures, saved originals and packs",
             Self::ApplyGraphics(_) => "Switching graphics and checking installation",
         }
     }
 
-    fn run(self, root: PathBuf, selection: Selection, control: &Control<'_>) -> Result<Outcome> {
+    fn run(
+        self,
+        root: PathBuf,
+        selection: Selection,
+        control: &Control<'_>,
+        include_damaged: bool,
+    ) -> Result<Outcome> {
         let added = match self {
             Self::PreviewTorrent(bundle) => {
                 let staging = eq_install::config_dir()?.join("staging");
-                return Ok(Outcome::Torrent(Box::new(
-                    bundle.preview(&root, &staging, &selection, control)?,
-                )));
+                return Ok(Outcome::Torrent(Box::new(bundle.preview(
+                    &root,
+                    &staging,
+                    &selection,
+                    control,
+                    include_damaged,
+                )?)));
             }
             Self::ApplyTorrent(preview) => preview.apply(control)?,
             Self::PreviewGraphics(source, files) => {
@@ -73,7 +83,12 @@ impl Request {
             }
             Self::Preview(source) => {
                 let path = crate::review::config_path().ok();
-                return Ok(Outcome::Preview(repair::preview_with_exceptions(
+                let preview = if include_damaged {
+                    repair::preview_with_replacements
+                } else {
+                    repair::preview_with_exceptions
+                };
+                return Ok(Outcome::Preview(preview(
                     &root,
                     &source,
                     &selection,
@@ -96,11 +111,16 @@ pub struct Job {
     pub download_bytes: Option<usize>,
     cancel: Arc<AtomicBool>,
     progress: Arc<std::sync::Mutex<(usize, usize)>>,
-    pub result: mpsc::Receiver<Result<Outcome>>,
+    pub result: mpsc::Receiver<Result<(Outcome, Vec<String>)>>,
 }
 
 impl Job {
-    pub fn start(request: Request, root: PathBuf, selection: Selection) -> Self {
+    pub fn start(
+        request: Request,
+        root: PathBuf,
+        selection: Selection,
+        include_damaged: bool,
+    ) -> Self {
         let label = request.label();
         let download_bytes = match &request {
             Request::ApplyTorrent(preview) => usize::try_from(preview.plan.bytes()).ok(),
@@ -118,7 +138,13 @@ impl Job {
                     *state.lock().unwrap() = (n, total);
                 },
             };
-            let _ = tx.send(request.run(root, selection, &control));
+            let result = request
+                .run(root.clone(), selection, &control, include_damaged)
+                .and_then(|outcome| {
+                    let unfinished = repair::pending_with_control(&root, &control)?;
+                    Ok((outcome, unfinished))
+                });
+            let _ = tx.send(result);
         });
         Self {
             label,

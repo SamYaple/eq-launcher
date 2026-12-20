@@ -86,7 +86,7 @@ impl Review {
         if added > 0 {
             ui.colored_label(
                 MINT,
-                format!("Added {added} files and checked the installation again."),
+                format!("Repaired {added} files and checked the installation again."),
             );
         }
         let mut different = Vec::new();
