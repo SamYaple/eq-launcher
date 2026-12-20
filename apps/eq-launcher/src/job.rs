@@ -27,6 +27,7 @@ pub enum Request {
 
 #[derive(Debug)]
 pub enum Outcome {
+    Inventory(Box<crate::torrents::Bundle>),
     Torrent(Box<crate::torrents::Preview>),
     Scanned(Report, usize),
     Preview(repair::Plan),
@@ -116,17 +117,43 @@ pub struct Job {
 }
 
 impl Job {
+    pub fn inventory() -> Self {
+        Self::spawn("Checking signed file lists", None, |control| {
+            let release = eq_install::trust::data::refresh(control)?;
+            Ok((
+                Outcome::Inventory(Box::new(crate::torrents::Bundle::signed(release))),
+                Vec::new(),
+            ))
+        })
+    }
+
     pub fn start(
         request: Request,
         root: PathBuf,
         selection: Selection,
         include_damaged: bool,
+        approved: Option<crate::torrents::Bundle>,
     ) -> Self {
         let label = request.label();
         let download_bytes = match &request {
             Request::ApplyTorrent(preview) => usize::try_from(preview.plan.bytes()).ok(),
             _ => None,
         };
+        Self::spawn(label, download_bytes, move |control| {
+            if let Some(bundle) = approved {
+                bundle.recheck(control)?;
+            }
+            let outcome = request.run(root.clone(), selection, control, include_damaged)?;
+            let unfinished = repair::pending_with_control(&root, control)?;
+            Ok((outcome, unfinished))
+        })
+    }
+
+    fn spawn(
+        label: &'static str,
+        download_bytes: Option<usize>,
+        task: impl FnOnce(&Control<'_>) -> Result<(Outcome, Vec<String>)> + Send + 'static,
+    ) -> Self {
         let (tx, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(std::sync::Mutex::new((0, 0)));
@@ -139,13 +166,7 @@ impl Job {
                     *state.lock().unwrap() = (n, total);
                 },
             };
-            let result = request
-                .run(root.clone(), selection, &control, include_damaged)
-                .and_then(|outcome| {
-                    let unfinished = repair::pending_with_control(&root, &control)?;
-                    Ok((outcome, unfinished))
-                });
-            let _ = tx.send(result);
+            let _ = tx.send(task(&control));
         });
         Self {
             label,

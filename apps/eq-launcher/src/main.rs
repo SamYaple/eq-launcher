@@ -8,6 +8,7 @@ mod review;
 mod server_files;
 mod session;
 mod sharing;
+mod signed_inventory;
 mod torrents;
 mod view;
 
@@ -52,7 +53,11 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             theme(&cc.egui_ctx);
             let mut launcher = Launcher::startup(installation::settings_path())?;
-            launcher.enable_torrents(torrents::BUNDLE)?;
+            if eq_install::trust::data::configured() {
+                launcher.refresh_inventory(None);
+            } else {
+                launcher.enable_torrents(torrents::BUNDLE)?;
+            }
             launcher.session.start_auto_update();
             Ok(Box::new(launcher))
         }),
@@ -423,6 +428,8 @@ struct Launcher {
     install: Option<install::Wizard>,
     catalog: Catalog,
     bundle: Option<torrents::Bundle>,
+    refresh: Option<signed_inventory::Pending>,
+    inventory_error: Option<String>,
     sharing: Option<sharing::Sharing>,
     target: Option<PathBuf>,
     donor: Option<PathBuf>,
@@ -448,6 +455,8 @@ impl Launcher {
             install: None,
             catalog: Catalog::demo()?,
             bundle: None,
+            refresh: None,
+            inventory_error: None,
             sharing: None,
             target: None,
             donor: None,
@@ -464,7 +473,7 @@ impl Launcher {
     }
 
     fn enable_torrents(&mut self, bundle: Option<torrents::Bundle>) -> Result<()> {
-        if let Some(source) = bundle
+        if let Some(source) = &bundle
             && (self.catalog.name == DEMO_NAME || self.catalog.profiles.is_empty())
             && self.error.is_none()
         {
@@ -476,7 +485,7 @@ impl Launcher {
     }
 
     fn bind_sharing(&mut self, setup: bool) {
-        self.sharing = match (&self.preferences, self.bundle, self.session.visible) {
+        self.sharing = match (&self.preferences, self.bundle.clone(), self.session.visible) {
             (Some(file), Some(bundle), true) => Some(sharing::Sharing::open(
                 file,
                 self.session.root(),
@@ -488,6 +497,14 @@ impl Launcher {
     }
 
     fn start(&mut self, request: Request) {
+        if self.needs_refresh(&request) {
+            self.refresh_inventory(Some(request));
+            return;
+        }
+        self.start_checked(request);
+    }
+
+    fn start_checked(&mut self, request: Request) {
         self.unfinished.clear();
         self.files = true;
         self.confirming = false;
@@ -518,7 +535,18 @@ impl Launcher {
                     &target,
                     selection.clone(),
                 ));
-                self.job = Some(Job::start(request, target, selection, self.include_damaged));
+                let pin = if self.catalog.name == torrents::NAME {
+                    self.bundle.clone()
+                } else {
+                    None
+                };
+                self.job = Some(Job::start(
+                    request,
+                    target,
+                    selection,
+                    self.include_damaged,
+                    pin,
+                ));
                 self.reveal_results = true;
             }
             Err(e) => self.error = Some(format!("{e:#}")),
@@ -608,6 +636,10 @@ impl Launcher {
 
     fn poll(&mut self) {
         let Some(job) = self.job.as_ref() else { return };
+        if self.refresh.is_some() {
+            self.poll_inventory();
+            return;
+        }
         match job.result.try_recv() {
             Ok(Ok((result, pending))) => {
                 self.unfinished = pending;
@@ -649,7 +681,7 @@ impl Launcher {
                 }
             }
             let mut changed = false;
-            if let (Some(bundle), Some(root)) = (self.bundle, self.target.clone())
+            if let (Some(bundle), Some(root)) = (self.bundle.clone(), self.target.clone())
                 && root.join(titanium::INVENTORY).is_file()
             {
                 ui.separator();
@@ -675,6 +707,7 @@ impl Launcher {
                 });
             }
             ui.separator();
+            self.inventory_status(ui);
             match self.catalog.controls(ui) {
                 Ok(c) => changed |= c,
                 Err(e) => {
@@ -738,7 +771,7 @@ impl Launcher {
                 .clicked()
             {
                 if !self.local_repair
-                    && let Some(bundle) = self.bundle
+                    && let Some(bundle) = self.bundle.clone()
                 {
                     self.start(Request::PreviewTorrent(bundle));
                 } else if let Some(donor) = self.donor.clone() {
@@ -817,7 +850,7 @@ impl Launcher {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         } else {
             match &mut self.output {
-                None => {}
+                None | Some(Outcome::Inventory(_)) => {}
                 Some(Outcome::Scanned(result, added)) => {
                     ui.strong(format!("Scan results   /   {}", result.revision));
                     if let Some(review) = &mut self.review {
@@ -902,14 +935,15 @@ impl Launcher {
         self.reveal_results = false;
         self.catalog = match Catalog::installed(root) {
             Ok(Some(catalog)) => catalog,
-            Ok(None) if self.bundle.is_some() => match self.bundle.expect("configured").inventory()
-            {
-                Ok(catalog) => catalog,
-                Err(e) => {
-                    self.error = Some(format!("Cannot load zones and packs. {e:#}"));
-                    Catalog::unavailable()
+            Ok(None) if self.bundle.is_some() => {
+                match self.bundle.as_ref().expect("configured").inventory() {
+                    Ok(catalog) => catalog,
+                    Err(e) => {
+                        self.error = Some(format!("Cannot load zones and packs. {e:#}"));
+                        Catalog::unavailable()
+                    }
                 }
-            },
+            }
             Ok(None) if !self.session.visible && is_sample_target(root) => {
                 Catalog::demo().expect("embedded demo validated at startup")
             }
@@ -1080,6 +1114,17 @@ impl Launcher {
     }
 
     fn page(&mut self, ui: &mut Ui) {
+        if self.refresh.is_some() {
+            self.results(ui);
+            return;
+        }
+        if let Some(message) = &self.inventory_error {
+            ui.colored_label(GOLD, message);
+            if ui.button("Retry file list").clicked() {
+                self.refresh_inventory(None);
+                return;
+            }
+        }
         if let Some(message) = &self.notice {
             ui.colored_label(GOLD, message);
         }

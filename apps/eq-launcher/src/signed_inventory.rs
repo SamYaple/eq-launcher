@@ -1,0 +1,134 @@
+//! A signed inventory is refreshed before planning. An approved plan stays
+//! bound to its original release and never silently follows a new one.
+use super::{DEMO_NAME, GOLD, Job, Launcher, Outcome, Request, Result, TryRecvError, Ui, torrents};
+use torrents::Bundle;
+
+pub struct Pending(Option<Request>);
+
+impl Launcher {
+    pub(super) fn needs_refresh(&self, request: &Request) -> bool {
+        matches!(self.bundle, Some(Bundle::Signed(_)))
+            && (matches!(request, Request::PreviewTorrent(_))
+                || self.catalog.name == torrents::NAME
+                    && matches!(
+                        request,
+                        Request::Scan | Request::Preview(_) | Request::PreviewGraphics(..)
+                    ))
+    }
+
+    pub(super) fn refresh_inventory(&mut self, request: Option<Request>) {
+        self.output = None;
+        self.review = None;
+        self.confirming = false;
+        self.inventory_error = None;
+        self.refresh = Some(Pending(request));
+        self.job = Some(Job::inventory());
+    }
+
+    pub(super) fn poll_inventory(&mut self) {
+        let result = match self.job.as_ref().unwrap().result.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(Ok((Outcome::Inventory(bundle), _))) => Ok(*bundle),
+            Ok(Err(e)) => Err(e),
+            _ => Err(anyhow::anyhow!("File list check stopped")),
+        };
+        self.job = None;
+        let Pending(request) = self.refresh.take().unwrap();
+        if self.closing {
+            return;
+        }
+        if let Err(e) = result.and_then(|bundle| self.use_inventory(bundle, request)) {
+            if let Some(sharing) = &mut self.sharing {
+                sharing.stop();
+            }
+            self.inventory_error = Some(format!(
+                "Cannot verify zones and packs. Check your connection and system clock, then retry. {e:#}"
+            ));
+        }
+    }
+
+    fn use_inventory(&mut self, bundle: Bundle, request: Option<Request>) -> Result<()> {
+        let next = bundle.inventory()?;
+        let packs = self.catalog.name == torrents::NAME;
+        let changed = packs && next.bytes != self.catalog.bytes;
+        let first = self.bundle.is_none();
+        let revised = match (&self.bundle, &bundle) {
+            (Some(Bundle::Signed(old)), Bundle::Signed(new)) => old.version() != new.version(),
+            _ => true,
+        };
+        if changed
+            || first
+                && (self.catalog.name == DEMO_NAME || self.catalog.profiles.is_empty())
+                && self.error.is_none()
+        {
+            self.catalog = next;
+            self.include_damaged = false;
+            self.donor = None;
+            self.local_repair = false;
+        }
+        self.bundle = Some(bundle.clone());
+        if first {
+            self.bind_sharing(false);
+        } else if revised && let Some(sharing) = &mut self.sharing {
+            sharing.set_bundle(bundle.clone());
+        }
+        if changed {
+            self.files = true;
+            self.error =
+                Some("Zones and packs changed. Review the new selection before continuing.".into());
+        } else if let Some(request) = request {
+            self.start_checked(match request {
+                Request::PreviewTorrent(_) => Request::PreviewTorrent(bundle),
+                other => other,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn inventory_status(&self, ui: &mut Ui) {
+        if let Some(bundle) = &self.bundle
+            && let Some(label) = bundle.revision_label()
+        {
+            let text = format!("{} · {label}", torrents::NAME);
+            if let Some(detail) = bundle.warning() {
+                ui.colored_label(GOLD, text).on_hover_text(detail);
+            } else {
+                ui.weak(text);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_release_requires_fresh_review_and_resets_replacement_consent() -> Result<()> {
+        let mut app = Launcher::new()?;
+        app.use_inventory(Bundle::test_only(), None)?;
+        app.catalog.bytes.push(b' ');
+        app.include_damaged = true;
+        app.use_inventory(Bundle::test_only(), Some(Request::Scan))?;
+        assert!(app.files && app.job.is_none() && app.output.is_none());
+        assert!(!app.include_damaged);
+        assert!(app.error.as_deref().unwrap().contains("Review"));
+        Ok(())
+    }
+
+    #[test]
+    fn identical_refresh_preserves_choices_and_local_installation_ownership() -> Result<()> {
+        let mut app = Launcher::new()?;
+        app.use_inventory(Bundle::test_only(), None)?;
+        app.catalog.set_extra(0, true);
+        let choices = app.catalog.extras.clone();
+        app.use_inventory(Bundle::test_only(), None)?;
+        assert_eq!(app.catalog.extras, choices);
+        app.catalog.name = eq_install::titanium::INVENTORY.into();
+        app.catalog.bytes.push(b' ');
+        app.use_inventory(Bundle::test_only(), None)?;
+        assert_eq!(app.catalog.name, eq_install::titanium::INVENTORY);
+        assert_eq!(app.catalog.bytes.last(), Some(&b' '));
+        Ok(())
+    }
+}
