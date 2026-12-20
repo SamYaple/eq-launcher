@@ -27,6 +27,17 @@ pub const FILE_COUNT: usize = 4867;
 pub const GAME_BYTES: u64 = 3_777_223_461;
 pub const INVENTORY: &str = "Titanium.inventory.json";
 const INVENTORY_RESERVE: u64 = 16 * 1024 * 1024;
+// The seven user-approved SHA-256 pins correspond to the exact mounted
+// members of the supported disc images, data1.hdr then data1.cab through data6.cab.
+const CABINET_SHA256: [&str; 7] = [
+    "019077aa8589ec68378f7e26caf62378f4e45eb36ee053638d57272ef2daa883",
+    "2c0030bce0a295516b7e75bd96fd144a8162bc60433dfb13d16669fe343f3093",
+    "1b641089b8c078163a00c660f742b0acf9b1adbebff75adb6b74e121f50c6e82",
+    "13be87090226d607e2779d77f3669c956ae8318bae01c467aedfc769481ef8ba",
+    "99ae4b6023dd4d0e8b4a8b6d781e94519025e6c7fb0b33bcddfc426ef29f04e6",
+    "fcc3401c389d39730dfb30230f0e4542dcccafc634dee1b8f6f93e59f772683a",
+    "fce2227b16ee03e84d29a766e0754d52532ce16ea316e225a382c635b726eb52",
+];
 
 /// Read the local inventory without following links or opening special files.
 /// Missing metadata is normal for installations created outside the launcher.
@@ -70,6 +81,8 @@ pub enum Source {
     Archive,
     Zip(PathBuf),
     Isos(Vec<PathBuf>),
+    /// Initially selected mounted disc. A swap may change its mount path.
+    Cds(PathBuf),
 }
 
 #[derive(Debug)]
@@ -93,10 +106,10 @@ impl Plan {
         self.p99.as_ref()
     }
     fn initial_budget(&self) -> Result<VolumeBudget> {
-        let remaining = if matches!(self.source, Source::Isos(_)) {
-            Remaining::Images
-        } else {
-            Remaining::All
+        let remaining = match self.source {
+            Source::Isos(_) => Remaining::Images,
+            Source::Cds(_) => Remaining::Payload,
+            _ => Remaining::All,
         };
         self.stage_budget(&self.parent, remaining)
     }
@@ -116,6 +129,15 @@ impl Plan {
         let mut cost = allocation_plan(&self.parent, Remaining::All);
         cost.zip[0].present = present;
         self.check_remaining(&self.parent, cost)?;
+        Ok(())
+    }
+
+    fn disc_budget(&self, output: &Path, written: u64) -> Result<()> {
+        ensure!(written <= GAME_BYTES, "Unexpected disc output length");
+        self.recheck()?;
+        let mut cost = allocation_plan(output, Remaining::Payload);
+        cost.additions[0].present = written;
+        self.check_remaining(output, cost)?;
         Ok(())
     }
 
@@ -260,6 +282,11 @@ pub fn preview_with_settings(
     )?;
     absent(&destination)?;
     let remaining = match &source {
+        Source::Cds(root) => {
+            ensure!(root.is_absolute(), "Choose the mounted disc folder");
+            space::existing_directory(root).context("Insert the first CD and select its drive")?;
+            Remaining::Payload
+        }
         Source::Isos(paths) => {
             image_sizes(paths)?;
             Remaining::Images
@@ -325,6 +352,7 @@ fn read_images(
     fs::create_dir(&dir)?;
     let zip = root.join("media.zip");
     match &plan.source {
+        Source::Cds(_) => anyhow::bail!("Physical discs must be read one at a time"),
         Source::Isos(paths) => {
             let mut ordered = [const { None }; 5];
             let mut cost = allocation_plan(&plan.parent, Remaining::Images);
@@ -441,6 +469,20 @@ fn publish_new(payload: &Path, destination: &Path) -> Result<()> {
 /// Consumes the reviewed plan. The caller must obtain explicit consent first.
 /// A failed or cancelled job drops only its own temporary tree.
 pub fn install(plan: Plan, control: &Control<'_>, stage: &dyn Fn(&'static str)) -> Result<()> {
+    install_with_discs(plan, control, stage, &mut |_, _| {
+        anyhow::bail!("Choose the interactive CD installation to change discs")
+    })
+}
+
+/// The callback returns a mounted folder for the requested 1-based disc.
+/// A retry carries the error from the previous attempt. No drive handles
+/// are retained during the callback, so the user can eject the old CD.
+pub fn install_with_discs(
+    plan: Plan,
+    control: &Control<'_>,
+    stage: &dyn Fn(&'static str),
+    next: &mut dyn FnMut(usize, Option<&str>) -> Result<PathBuf>,
+) -> Result<()> {
     active(control)?;
     plan.recheck()?;
     plan.initial_budget()?;
@@ -455,21 +497,42 @@ pub fn install(plan: Plan, control: &Control<'_>, stage: &dyn Fn(&'static str)) 
         .prefix(".eq-launcher-install-")
         .tempdir_in(&plan.parent)?;
     let root = temp.path();
-    let paths = read_images(&plan, root, control, stage)?;
-    active(control)?;
-    plan.recheck()?;
-    plan.stage_budget(root, Remaining::Cabinets)?;
-    let cabinets = root.join("cabinets");
     let payload = root.join("payload");
-    fs::create_dir(&cabinets)?;
     fs::create_dir(&payload)?;
-    stage("Reading disc cabinets");
-    let mut files = discs::extract(&paths, &cabinets, &payload, control, || {
-        stage("Extracting game files");
+    let mut files = if matches!(plan.source, Source::Cds(_)) {
+        const LABELS: [&str; 5] = [
+            "Reading CD 1 of 5",
+            "Reading CD 2 of 5",
+            "Reading CD 3 of 5",
+            "Reading CD 4 of 5",
+            "Reading CD 5 of 5",
+        ];
+        discs::extract_cds(&payload, control, &mut |n, reason, written| {
+            active(control)?;
+            let label = LABELS
+                .get(n.wrapping_sub(1))
+                .context("Invalid disc number")?;
+            let folder = next(n, reason)?;
+            active(control)?;
+            plan.disc_budget(&payload, written)?;
+            stage(label);
+            Ok(folder)
+        })?
+    } else {
+        let paths = read_images(&plan, root, control, stage)?;
+        active(control)?;
         plan.recheck()?;
-        plan.stage_budget(&payload, Remaining::Payload)?;
-        Ok(())
-    })?;
+        plan.stage_budget(root, Remaining::Cabinets)?;
+        let cabinets = root.join("cabinets");
+        fs::create_dir(&cabinets)?;
+        stage("Reading disc cabinets");
+        discs::extract(&paths, &cabinets, &payload, control, || {
+            stage("Extracting game files");
+            plan.recheck()?;
+            plan.stage_budget(&payload, Remaining::Payload)?;
+            Ok(())
+        })?
+    };
     ensure!(
         files.len() == FILE_COUNT
             && files.iter().map(|f| f.size).sum::<u64>() == GAME_BYTES

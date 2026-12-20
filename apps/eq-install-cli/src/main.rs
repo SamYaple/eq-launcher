@@ -194,6 +194,9 @@ fn run(command: Command) -> Result<(String, bool)> {
             }
             titanium::Source::Zip(path) => format!("Local ZIP {}", path.display()),
             titanium::Source::Isos(_) => "Five local ISO images".to_owned(),
+            titanium::Source::Cds(_) => {
+                anyhow::bail!("Use the graphical launcher for physical CDs")
+            }
         };
         let summary = format!(
             "Source  {info}\nNew installation  {}\n{} game files including executables and a local inventory. No programs will run.\nPeak space required {} bytes, available {} bytes.",
