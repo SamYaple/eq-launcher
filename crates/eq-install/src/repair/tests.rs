@@ -371,14 +371,14 @@ fn unsigned_manifest_cannot_install_programs_or_configure_git() {
 }
 
 #[test]
-fn torrent_authorizes_only_missing_required_data_then_reuses_local_approval() -> Result<()> {
+fn torrent_authorizes_only_missing_eligible_data_then_reuses_local_approval() -> Result<()> {
     let f = Fixture::new();
     let staging = f.donor.join("prefs/cache");
     let mut selected = selection(&[
         "zones/one.eqg",
         "eqgame.exe",
         "broken.dat",
-        "maps/custom.txt",
+        "maps/custom/private.txt",
         "skin.dds",
         "EQhost.TXT",
         "userdata/notes.txt",

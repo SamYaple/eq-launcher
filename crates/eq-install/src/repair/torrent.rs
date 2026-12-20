@@ -16,6 +16,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub mod catalog;
+
 #[derive(Clone, Debug)]
 pub struct Plan {
     target: Root,
@@ -191,10 +193,10 @@ fn locate(parent: &Path) -> Result<(Root, PathBuf)> {
 
 // Check direct API inputs too. Reject ambiguous file/directory spellings
 // before the transport can materialize any part of a download.
-fn validate(files: &[Entry], control: &Control<'_>) -> Result<()> {
+fn validate(files: &[Entry], mut cancelled: impl FnMut() -> Result<()>) -> Result<()> {
     let mut paths = HashMap::new();
     for file in files {
-        check_cancel(control)?;
+        cancelled()?;
         validate_path(&file.path)?;
         ensure!(
             file.sha256.len() == 64
@@ -217,7 +219,89 @@ fn validate(files: &[Entry], control: &Control<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Only selected required assets whose path, size and SHA-256 match the
+// Match the private publisher's data-only policy. Paths are also checked
+// for portability and ambiguity before use. Kind must match on both sides.
+fn eligible(file: &Entry) -> bool {
+    if file.path.len() > 4096 || super::protected(&file.path) {
+        return false;
+    }
+    let path = file.path.to_ascii_lowercase();
+    let parts: Vec<_> = path.split('/').collect();
+    if parts.len() > 32
+        || parts.iter().any(|part| {
+            let prefix = part.split(['.', '_', ' ', '-']).next().unwrap_or_default();
+            *part == "titanium.stock"
+                || matches!(
+                    prefix,
+                    "account"
+                        | "accounts"
+                        | "backup"
+                        | "backups"
+                        | "cache"
+                        | "character"
+                        | "characters"
+                        | "config"
+                        | "credential"
+                        | "credentials"
+                        | "eqclient"
+                        | "eqhost"
+                        | "eqlog"
+                        | "launcher"
+                        | "log"
+                        | "logs"
+                        | "password"
+                        | "passwords"
+                        | "player"
+                        | "players"
+                        | "private"
+                        | "profile"
+                        | "profiles"
+                        | "saved"
+                        | "screenshot"
+                        | "screenshots"
+                        | "setting"
+                        | "settings"
+                        | "userdata"
+                        | "user"
+                        | "users"
+                )
+        })
+    {
+        return false;
+    }
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    let map_name = |name: &str| {
+        name.strip_suffix(".txt").is_some_and(|stem| {
+            stem.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    };
+    match (parts.as_slice(), &file.kind) {
+        (["maps", name], Kind::Map) => map_name(name),
+        (["maps", "packs", id, name], Kind::Map) => {
+            map_name(name) && crate::packs::validate_pack_id(id).is_ok()
+        }
+        (["uifiles", _, _, ..], Kind::Skin) => {
+            matches!(ext, "xml" | "dds" | "png" | "bmp" | "tga" | "jpg")
+        }
+        (["graphics", "packs", id, _, ..], Kind::Skin) => {
+            matches!(ext, "dds" | "png" | "bmp") && crate::packs::validate_pack_id(id).is_ok()
+        }
+        (["maps" | "uifiles" | "graphics", ..], _) => false,
+        (_, Kind::Required) => {
+            !matches!(ext, "txt" | "xml")
+                || matches!(
+                    path.as_str(),
+                    "spells_us.txt" | "eqstr_us.txt" | "dbstr_us.txt"
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Only selected data assets whose path, size and SHA-256 match the
 /// independently verified inventory can be requested. No filesystem writes,
 /// tracker announcements, network requests or automatic content sharing.
 pub fn preview(
@@ -235,8 +319,8 @@ pub fn preview(
             && !selected.files.is_empty(),
         "incomplete selection"
     );
-    validate(&selected.files, control)?;
-    validate(available, control)?;
+    validate(&selected.files, || check_cancel(control))?;
+    validate(available, || check_cancel(control))?;
     let catalog: HashMap<_, _> = available
         .iter()
         .map(|file| (file.path.as_str(), file))
@@ -254,16 +338,10 @@ pub fn preview(
     for (i, file) in selected.files.iter().enumerate() {
         check_cancel(control)?;
         let decision = match target_action(&target, file, control, rules.as_ref()) {
-            Action::Add
-                if file.kind != Kind::Required || file.path.eq_ignore_ascii_case("eqhost.txt") =>
-            {
-                Action::Skip("missing, excluded from torrent repair")
-            }
+            Action::Add if !eligible(file) => Action::Skip("missing, excluded from torrent repair"),
             Action::Add
                 if !catalog.get(file.path.as_str()).is_some_and(|item| {
-                    item.kind == Kind::Required
-                        && item.size == file.size
-                        && item.sha256 == file.sha256
+                    item.kind == file.kind && item.size == file.size && item.sha256 == file.sha256
                 }) =>
             {
                 Action::Skip("missing, no matching torrent file")
