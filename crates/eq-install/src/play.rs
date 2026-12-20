@@ -1,8 +1,8 @@
-//! Launch only a local client explicitly trusted by the user. The digest
-//! guards against changes after preview, not against a malicious initial
-//! selection. As with any path-based spawn, the installation and executable
+//! Managed clients must be the current verified release at preview and launch.
+//! For manual clients the user trusts the initial selection, and the digest
+//! guards against changes after preview. The installation and executable
 //! directories must remain trusted during the final check and launch.
-use crate::{Control, hash_file, space::existing_directory};
+use crate::{Control, hash_file, ma_store, space::existing_directory};
 use anyhow::{Context, Result, ensure};
 use same_file::Handle;
 use std::{
@@ -21,6 +21,41 @@ struct FileSnapshot {
     path: PathBuf,
     handle: Arc<Handle>,
     digest: String,
+    managed: bool,
+}
+
+// Compare directory identities to cover aliases and Windows case differences.
+fn contains(directory: &Path, child: &Path) -> Result<bool> {
+    let handle = Handle::from_path(directory)?;
+    for ancestor in child.ancestors() {
+        if handle == Handle::from_path(ancestor)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn managed_digest(
+    store: &Path,
+    game: &Path,
+    parent: &Path,
+    selected: &Handle,
+    control: &Control<'_>,
+) -> Result<Option<String>> {
+    if !store.try_exists()? || !contains(store, parent)? {
+        return Ok(None);
+    }
+    ensure!(
+        !contains(game, store)? && !contains(game, parent)? && !contains(store, game)?,
+        "Keep the managed MA Client separate from the EQ installation"
+    );
+    let (asset, path) =
+        ma_store::current(store, control)?.context("No active managed MA Client release")?;
+    ensure!(
+        *selected == Handle::from_path(path)?,
+        "Select the current managed MA Client release"
+    );
+    Ok(Some(asset.sha256))
 }
 
 fn check_path(path: &Path) -> Result<()> {
@@ -53,9 +88,9 @@ fn check_path(path: &Path) -> Result<()> {
 }
 
 impl FileSnapshot {
-    fn read(path: &Path, executable: bool) -> Result<Self> {
+    fn read(path: &Path, executable: bool, native: Option<(&Path, &Path)>) -> Result<Self> {
         check_path(path)?;
-        existing_directory(path.parent().context("Choose a file")?)?;
+        let parent = existing_directory(path.parent().context("Choose a file")?)?;
         let meta = fs::symlink_metadata(path).context("Could not locate the selected program")?;
         ensure!(
             meta.is_file() && meta.len() > 0,
@@ -85,13 +120,19 @@ impl FileSnapshot {
             );
         }
         let handle = Arc::new(Handle::from_path(path)?);
-        let digest = hash_file(
-            path,
-            &Control {
-                cancel: &AtomicBool::new(false),
-                progress: &|_, _| {},
-            },
-        )?;
+        let control = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        };
+        // current() has already hashed the managed file. Bind that result
+        // to our open handle rather than reading the whole binary twice.
+        let (digest, managed) = if let Some((store, game)) = native
+            && let Some(digest) = managed_digest(store, game, &parent, &handle, &control)?
+        {
+            (digest, true)
+        } else {
+            (hash_file(path, &control)?, false)
+        };
         ensure!(
             *handle == Handle::from_path(path)?,
             "File replaced during verification"
@@ -100,12 +141,13 @@ impl FileSnapshot {
             path: path.to_owned(),
             handle,
             digest,
+            managed,
         })
     }
 
-    fn recheck(&self, executable: bool) -> Result<()> {
+    fn recheck(&self, executable: bool, native: Option<(&Path, &Path)>) -> Result<()> {
         ensure!(
-            *self == Self::read(&self.path, executable)?,
+            *self == Self::read(&self.path, executable, native)?,
             "Program changed since preview"
         );
         Ok(())
@@ -130,6 +172,7 @@ pub struct Plan {
     args: Vec<OsString>,
     used: Arc<AtomicBool>,
     native: Option<NativeMode>,
+    store: Option<PathBuf>,
 }
 
 impl Plan {
@@ -180,7 +223,10 @@ impl Plan {
 /// Prepare the original client (None) or a user-selected native client.
 /// No process starts until the caller explicitly confirms with launch().
 pub fn preview(root: &Path, native: Option<&Path>) -> Result<Plan> {
-    prepare(root, native, system_wine)
+    let store = native
+        .and_then(|_| crate::config_dir().ok())
+        .map(|dir| dir.join("ma-client"));
+    prepare(root, native, store, system_wine)
 }
 
 /// Use the interactive login screen. Never supply account credentials or --online.
@@ -216,6 +262,7 @@ fn system_wine() -> Result<PathBuf> {
 fn prepare(
     root: &Path,
     native: Option<&Path>,
+    store: Option<PathBuf>,
     wine: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<Plan> {
     check_path(root)?;
@@ -232,7 +279,7 @@ fn prepare(
         if cfg!(windows) {
             (game, None, vec!["patchme".into()])
         } else {
-            let snapshot = FileSnapshot::read(&game, false).context("Check eqgame.exe")?;
+            let snapshot = FileSnapshot::read(&game, false, None).context("Check eqgame.exe")?;
             (
                 wine()?,
                 Some(snapshot),
@@ -240,7 +287,12 @@ fn prepare(
             )
         }
     };
-    let program = FileSnapshot::read(&executable, true).context("Check the client executable")?;
+    let program = FileSnapshot::read(
+        &executable,
+        true,
+        store.as_deref().map(|dir| (dir, root.as_path())),
+    )
+    .context("Check the client executable")?;
     Ok(Plan {
         root,
         directory,
@@ -249,6 +301,7 @@ fn prepare(
         args,
         used: Arc::new(AtomicBool::new(false)),
         native: native.map(|_| NativeMode::default()),
+        store,
     })
 }
 
@@ -260,11 +313,11 @@ pub fn launch(plan: &Plan) -> Result<Child> {
         "Launch already attempted"
     );
     if let Some(game) = &plan.wine_game {
-        game.recheck(false)
+        game.recheck(false, None)
             .context("Check eqgame.exe and preview again")?;
     }
     plan.program
-        .recheck(true)
+        .recheck(true, plan.store.as_deref().map(|dir| (dir, plan.root())))
         .context("Check the executable and preview again")?;
     existing_directory(plan.root())?;
     ensure!(
@@ -292,6 +345,90 @@ mod tests {
             fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).unwrap();
         }
         (temp, root, client)
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    mod managed {
+        use super::*;
+
+        fn install(store: &Path, client: &Path, release: &str) -> Result<PathBuf> {
+            let control = Control {
+                cancel: &AtomicBool::new(false),
+                progress: &|_, _| {},
+            };
+            let asset = ma_store::Asset {
+                release: release.into(),
+                target: ma_store::host_target()?.into(),
+                sha256: hash_file(client, &control)?,
+                size: fs::metadata(client)?.len(),
+            };
+            ma_store::install(store, &asset, fs::File::open(client)?, &control)
+        }
+
+        fn select(game: &Path, store: &Path, path: &Path) -> Result<Plan> {
+            prepare(game, Some(path), Some(store.to_owned()), system_wine)
+        }
+
+        #[test]
+        fn switching_release_invalidates_approval_even_for_identical_bytes() -> Result<()> {
+            let (temp, root, client) = fixture();
+            let store = &temp.path().join("ma-client");
+            let old = install(store, &client, "1.0.0")?;
+            let approved = select(&root, store, &old)?;
+            let new = install(store, &client, "1.0.1")?;
+            assert!(select(&root, store, &new)?.program.managed);
+            assert!(select(&root, store, &old).is_err());
+            let err = launch(&approved).unwrap_err();
+            assert!(err.root_cause().to_string().contains("current managed"));
+            assert!(
+                launch(&approved)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("already attempted")
+            );
+            #[cfg(windows)]
+            assert!(
+                select(
+                    &root,
+                    store,
+                    &temp.path().join("MA-CLIENT").join(old.file_name().unwrap())
+                )
+                .is_err()
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn refuses_corruption_on_both_checks_and_keeps_manual_clients_independent() -> Result<()> {
+            let (temp, root, client) = fixture();
+            let store = &temp.path().join("ma-client");
+            let current = install(store, &client, "1.0.0")?;
+            let approved = select(&root, store, &current)?;
+            fs::write(&current, b"NOT A REAL PROGRAM")?;
+            let err = launch(&approved).unwrap_err();
+            assert!(err.root_cause().to_string().contains("SHA-256"));
+            assert!(select(&root, store, &current).is_err());
+            fs::remove_file(store.join("current.json"))?;
+            assert!(select(&root, store, &current).is_err());
+            assert!(!select(&root, store, &client)?.program.managed);
+            Ok(())
+        }
+
+        #[test]
+        fn blocks_untracked_nested_executables_and_overlap_with_game() -> Result<()> {
+            let (temp, root, client) = fixture();
+            let store = &temp.path().join("ma-client");
+            let current = install(store, &client, "1.0.0")?;
+            let nested = store.join("sub");
+            fs::create_dir(&nested)?;
+            let untracked = nested.join("client.exe");
+            fs::copy(&client, &untracked)?;
+            assert!(select(&root, store, &untracked).is_err());
+            for game in [temp.path(), store, &nested] {
+                assert!(select(game, store, &current).is_err());
+            }
+            Ok(())
+        }
     }
 
     #[test]
@@ -446,7 +583,7 @@ fn main() {
         }
         // The recorder substitutes for Wine on Linux. No real Wine or game
         // process is needed, even on a host where Wine is installed.
-        let original = prepare(&root, None, || Ok(client.clone())).unwrap();
+        let original = prepare(&root, None, None, || Ok(client.clone())).unwrap();
         assert!(launch(&original).unwrap().wait().unwrap().success());
         let expected = if cfg!(windows) {
             "patchme".to_string()
@@ -455,7 +592,7 @@ fn main() {
         };
         assert_eq!(fs::read_to_string(&observed).unwrap(), expected);
 
-        let stale = prepare(&root, None, || Ok(client.clone())).unwrap();
+        let stale = prepare(&root, None, None, || Ok(client.clone())).unwrap();
         fs::remove_file(&observed).unwrap();
         fs::write(game, b"changed").unwrap();
         let error = launch(&stale).unwrap_err();
