@@ -686,6 +686,11 @@ impl Launcher {
                     "Cancelling and cleaning up"
                 } else if checking {
                     "Verifying downloaded files"
+                } else if job.download_bytes.is_some()
+                    && job.download_bytes != Some(total)
+                    && total > 0
+                {
+                    "Installing and checking files"
                 } else {
                     job.label
                 });

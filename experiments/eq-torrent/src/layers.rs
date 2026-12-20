@@ -3,7 +3,7 @@
 use crate::{
     Limits, Selection, Visibility, active, check_sources, check_stage, options, receive, select_for,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use eq_install::{
     Control,
     repair::{
@@ -185,7 +185,7 @@ impl Release {
                 }
             }
             ensure!(wanted.next().is_none(), "Inconsistent file selection");
-            ready.push((input, selection));
+            ready.push((group.layer.id(), input, selection));
         }
 
         // create_stage repeats the plan's destination and disk checks. The
@@ -194,7 +194,7 @@ impl Release {
         let stage = approved.create_stage()?;
         check_stage(stage.path())?;
         let mut offset = 0;
-        for (input, selection) in ready {
+        for (layer, input, selection) in ready {
             let length = selection.total;
             receive(
                 input.metainfo,
@@ -204,7 +204,8 @@ impl Release {
                 limits,
                 control.cancel,
                 &|done, _| (control.progress)(offset + done, total),
-            )?;
+            )
+            .with_context(|| format!("Could not download layer {layer}"))?;
             offset += length;
         }
         // Donor verification reports file counts. Do not mix those with

@@ -201,6 +201,7 @@ pub fn confirm_torrent(
         ));
         ui.label(display_path(&target.display().to_string()));
         ui.label("The tracker, DHT and peers can see your IP address and which torrents you request. The launcher exchanges torrent metadata and does not upload game files.");
+        ui.label("If you cancel during installation, files already added will stay in place.");
         if !plan.unresolved().is_empty() {
             ui.colored_label(
                 GOLD,

@@ -38,7 +38,7 @@ impl Request {
     pub fn label(&self) -> &'static str {
         match self {
             Self::PreviewTorrent(_) => "Checking files and free space",
-            Self::ApplyTorrent(_) => "Downloading, verifying and installing files",
+            Self::ApplyTorrent(_) => "Downloading from peers",
             Self::Scan => "Checking installation",
             Self::Preview(_) => "Checking source files",
             Self::Apply(_) => "Adding files and checking installation",
