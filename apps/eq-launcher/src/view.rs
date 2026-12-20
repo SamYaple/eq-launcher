@@ -146,19 +146,61 @@ pub fn torrent_issues(ui: &mut Ui, preview: &mut crate::torrents::Preview) {
         ui.label(preview.names.join(", "));
         ui.horizontal_wrapped(|ui| {
             ui.label("This download");
-            ui.add(
-                egui::DragValue::new(&mut preview.settings.max_download_mb_per_sec)
-                    .range(0..=u32::MAX / 1_000_000)
-                    .suffix(" MB/s"),
-            );
-            ui.label("0 means unlimited");
-            ui.add(
-                egui::DragValue::new(&mut preview.settings.max_torrent_connections)
-                    .range(1..=eq_install::transfers::MAX_CONNECTIONS)
-                    .suffix(" peers"),
-            );
+            transfer_fields(ui, &mut preview.settings, u32::MAX / 1_000_000);
         });
     }
+}
+
+/// Report a committed edit. Writing settings on every pixel of a drag
+/// would cause needless disk activity and freeze intermediate values.
+pub fn transfer_fields(
+    ui: &mut Ui,
+    limits: &mut eq_install::transfers::Settings,
+    max: u32,
+) -> bool {
+    let speed = ui.label("Download");
+    let rate = ui
+        .add_sized(
+            [91., BUTTON_HEIGHT],
+            egui::DragValue::new(&mut limits.max_download_mb_per_sec)
+                .range(0..=max)
+                .update_while_editing(false)
+                .custom_formatter(|value, _| {
+                    if value == 0. {
+                        "Unlimited".into()
+                    } else {
+                        format!("{value:.0} MB/s")
+                    }
+                })
+                .custom_parser(|s| {
+                    let s = s.trim();
+                    if s.eq_ignore_ascii_case("unlimited") {
+                        Some(0.)
+                    } else {
+                        s.trim_end_matches("MB/s")
+                            .trim()
+                            .parse::<u32>()
+                            .ok()
+                            .map(f64::from)
+                    }
+                }),
+        )
+        .labelled_by(speed.id)
+        .on_hover_text("Download speed in MB/s. Enter 0 for unlimited.");
+    ui.add_space(8.);
+    let label = ui.label("Torrent peers");
+    let peers = ui
+        .add_sized(
+            [56., BUTTON_HEIGHT],
+            egui::DragValue::new(&mut limits.max_torrent_connections)
+                .range(1..=eq_install::transfers::MAX_CONNECTIONS)
+                .update_while_editing(false),
+        )
+        .labelled_by(label.id)
+        .on_hover_text("Maximum simultaneous torrent connections.");
+    [rate, peers]
+        .into_iter()
+        .any(|r| r.drag_stopped() || r.changed() && !r.dragged())
 }
 
 fn replacements(ui: &mut Ui, files: &[eq_install::Entry], backup: u64) {

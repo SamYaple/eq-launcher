@@ -35,7 +35,7 @@ fn opening_setup_and_choosing_a_parent_never_starts_a_download() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let ctx = egui::Context::default();
     let mut wizard = Wizard::default();
-    assert_eq!(wizard.source, Source::Archive);
+    assert!(wizard.local_isos.is_none());
     assert!(wizard.preview().is_err());
     frame(&ctx, &mut wizard, None);
     frame(&ctx, &mut wizard, Some(Enter));
@@ -162,14 +162,23 @@ fn moving_focus_and_approving_rechecks_the_destination_before_download() -> Resu
 }
 
 #[test]
-#[ignore = "Requires EQ_TITANIUM_ZIP and enough space for a disposable full installation"]
+#[ignore = "Requires EQ_TITANIUM_ISOS and enough space for a disposable full installation"]
 fn offline_media_through_the_desktop_worker() -> Result<()> {
-    let zip = PathBuf::from(std::env::var_os("EQ_TITANIUM_ZIP").expect("missing local ZIP"));
+    let images = std::env::var_os("EQ_TITANIUM_ISOS").expect("missing ISO paths");
+    let mut isos: Vec<_> = std::env::split_paths(&images).collect();
+    assert_eq!(isos.len(), 5);
+    isos.reverse();
+    let lengths = || {
+        isos.iter()
+            .map(|p| fs::metadata(p).map(|m| m.len()))
+            .collect::<std::io::Result<Vec<_>>>()
+    };
+    let before = lengths()?;
     let temp = tempfile::tempdir()?;
     let ctx = egui::Context::default();
     let mut wizard = Wizard {
         parent: Some(temp.path().canonicalize()?),
-        source: Source::Zip(zip.clone()),
+        local_isos: Some(isos.clone()),
         ..Default::default()
     };
     wizard.plan = Some(wizard.preview()?);
@@ -188,7 +197,7 @@ fn offline_media_through_the_desktop_worker() -> Result<()> {
     let root = wizard.installed.expect("missing installation");
     let catalog = crate::Catalog::installed(&root)?.expect("installed file list");
     assert_eq!(catalog.selection()?.files.len(), titanium::FILE_COUNT);
-    assert_eq!(fs::metadata(zip)?.len(), titanium::ZIP_SIZE);
+    assert_eq!(lengths()?, before);
     assert_eq!(fs::read_dir(temp.path())?.count(), 1);
     Ok(())
 }

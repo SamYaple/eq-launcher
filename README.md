@@ -19,9 +19,9 @@ cargo run --locked --release -p eq-launcher
 ## Install Titanium from scratch
 
 1. Select **New install** under **Install Titanium**. Choose **Internet Archive** for the
-   [five-disc Titanium ZIP](https://archive.org/details/EverQuestTitanium),
-   **Local ZIP** for the same download, or **Five local ISOs** to select
-   all matching images in any order. Only use media you are authorized to
+   [five-disc Titanium download](https://archive.org/details/EverQuestTitanium)
+   or **Local ISOs** to select all five matching images in any order.
+   If you already have the ZIP, extract the ISOs first. Only use media you are authorized to
    install. The checksums identify one specific Archive copy. They do not
    establish publisher authenticity.
 2. Choose an existing parent folder and a new folder name. Even an empty
@@ -51,10 +51,10 @@ Restarting setup starts a fresh transfer.
 
 ### Transfer limits
 
-Under **Internet Archive**, enter a download limit in decimal megabytes per
-second. Zero means unlimited and is the default. Choose **Save limits** to
-remember the values for this user on this computer. Unsaved edits apply to
-the current download. The limit paces the application’s data reads. Short
+In **New Titanium installation**, edit the download and torrent peer fields
+directly. Enter a speed in decimal megabytes per second or zero for unlimited,
+the default. The launcher saves completed edits for this user on this computer.
+The limit paces the application’s data reads. Short
 bursts, protocol overhead and traffic from other apps can still affect
 the speed measured at your router. Local media extraction is unaffected.
 
@@ -323,8 +323,9 @@ with installed files. Never treat an unknown size as zero.
 
 Keep private inventories, media, secrets and captures outside the repository.
 The standard tests use synthetic media and do not download the game.
-For the optional desktop integration test set `EQ_TITANIUM_ZIP` to a trusted
-local ZIP and run `cargo test --locked --release -p eq-launcher offline_media_through_the_desktop_worker -- --ignored`.
+For the optional desktop integration test set `EQ_TITANIUM_ISOS` to all five
+ISO paths using the platform PATH separator and run
+`cargo test --locked --release -p eq-launcher offline_media_through_the_desktop_worker -- --ignored`.
 It creates a disposable install in the system temporary directory.
 Use synthetic fixtures for tests. See the [manifest schema](manifests/README.md)
 for file ownership, allowed identifiers and profile compatibility.

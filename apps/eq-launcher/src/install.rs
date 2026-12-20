@@ -93,12 +93,11 @@ pub struct Wizard {
     patch: crate::server_files::Panel,
     parent: Option<PathBuf>,
     name: String,
-    source: Source,
+    local_isos: Option<Vec<PathBuf>>,
     plan: Option<Plan>,
     message: Option<String>,
     worker: Option<Worker>,
     installed: Option<PathBuf>,
-    edit_limits: bool,
     limits: Settings,
     saved: Option<Settings>,
     settings_error: Option<String>,
@@ -114,13 +113,12 @@ impl Default for Wizard {
         Self {
             p99: false,
             patch: Default::default(),
-            edit_limits: false,
             limits: saved.unwrap_or_default(),
             saved,
             settings_error,
             parent: None,
             name: "EverQuest Titanium".into(),
-            source: Source::Archive,
+            local_isos: None,
             plan: None,
             message: None,
             worker: None,
@@ -141,12 +139,14 @@ impl Wizard {
         );
         eq_install::manifest::validate_path(&self.name)?;
         ensure!(
-            self.saved.is_some() || !matches!(self.source, Source::Archive),
+            self.saved.is_some() || self.local_isos.is_some(),
             "Unable to read the saved download limit. Resolve the settings error before downloading."
         );
         let plan = titanium::preview_with_settings(
             &parent.join(&self.name),
-            self.source.clone(),
+            self.local_isos
+                .clone()
+                .map_or(Source::Archive, Source::Isos),
             self.limits,
         )?;
         if self.p99 {
@@ -162,73 +162,32 @@ impl Wizard {
     }
 
     fn limits_ui(&mut self, ui: &mut Ui) {
+        let mut commit = false;
         field(ui, "Transfer limits", |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(if self.edit_limits { "Done" } else { "Edit" })
-                    .clicked()
-                {
-                    self.edit_limits = !self.edit_limits;
-                }
-                if !self.edit_limits {
-                    let speed = match self.limits.max_download_mb_per_sec {
-                        0 => "Unlimited".to_owned(),
-                        n => format!("{n} MB/s"),
-                    };
-                    ui.colored_label(MUTED, speed);
-                }
+                commit = transfer_fields(ui, &mut self.limits, transfers::MAX_MB_PER_SEC);
             });
         });
-        if self.edit_limits {
-            field(ui, "Download speed", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut self.limits.max_download_mb_per_sec)
-                            .range(0..=transfers::MAX_MB_PER_SEC)
-                            .suffix(" MB/s"),
-                    )
-                    .on_hover_text("Click to enter a speed in megabytes per second.");
-                    ui.colored_label(MUTED, "0 means unlimited");
-                });
-            });
-            field(ui, "Torrent peers", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut self.limits.max_torrent_connections)
-                            .range(1..=transfers::MAX_CONNECTIONS),
-                    );
-                    ui.colored_label(MUTED, "Maximum simultaneous peer connections");
-                });
-            });
+        if let Some(error) = &self.settings_error {
             field(ui, "Preferences", |ui| {
-                let dirty = self.saved != Some(self.limits);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(dirty, egui::Button::new("Save limits"))
-                        .clicked()
-                    {
-                        match eq_install::transfer_settings_path()
-                            .and_then(|p| transfers::save(&p, self.limits))
-                        {
-                            Ok(()) => {
-                                self.saved = Some(self.limits);
-                                self.settings_error = None;
-                            }
-                            Err(e) => {
-                                self.settings_error = Some(format!("Could not save limits. {e:#}"))
-                            }
-                        }
-                    }
-                    if self.saved == Some(self.limits) {
-                        ui.colored_label(MUTED, "Applies to future downloads");
-                    } else if self.saved.is_some() {
-                        ui.colored_label(MUTED, "Unsaved changes apply once");
-                    }
-                });
+                ui.colored_label(GOLD, error);
+                commit |= ui.button("Save displayed limits").clicked();
             });
         }
-        if let Some(error) = &self.settings_error {
-            field(ui, "Preferences", |ui| ui.colored_label(GOLD, error));
+        if commit && self.saved != Some(self.limits) {
+            self.save_limits(eq_install::transfer_settings_path());
+        }
+    }
+
+    fn save_limits(&mut self, path: Result<PathBuf>) {
+        match path.and_then(|p| transfers::save(&p, self.limits)) {
+            Ok(()) => {
+                self.saved = Some(self.limits);
+                self.settings_error = None;
+            }
+            Err(e) => {
+                self.settings_error = Some(format!("Could not save limits. {e:#}"));
+            }
         }
     }
 
@@ -236,49 +195,25 @@ impl Wizard {
         form_card(ui, |ui| {
             field(ui, "Media", |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if choice(
-                        ui,
-                        matches!(self.source, Source::Archive),
-                        "Internet Archive",
-                    )
-                    .clicked()
-                    {
-                        self.source = Source::Archive;
+                    if choice(ui, self.local_isos.is_none(), "Internet Archive").clicked() {
+                        self.local_isos = None;
                         self.message = None;
                     }
-                    if choice(ui, matches!(self.source, Source::Zip(_)), "Local ZIP").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Titanium ZIP", &["zip"])
-                            .pick_file()
-                    {
-                        self.source = Source::Zip(path);
-                        self.message = None;
-                    }
-                    if choice(
-                        ui,
-                        matches!(self.source, Source::Isos(_)),
-                        "Five local ISOs",
-                    )
-                    .clicked()
+                    if choice(ui, self.local_isos.is_some(), "Local ISOs").clicked()
                         && let Some(paths) = rfd::FileDialog::new()
                             .add_filter("Titanium discs", &["iso"])
                             .pick_files()
                     {
-                        self.source = Source::Isos(paths);
+                        self.local_isos = Some(paths);
                         self.message = None;
                     }
                 });
-                match &self.source {
-                    Source::Archive => {
+                match &self.local_isos {
+                    None => {
                         ui.colored_label(MUTED, "3.38 GiB download after confirmation")
                             .on_hover_text(titanium::URL);
                     }
-                    Source::Zip(path) => {
-                        let path = path.display().to_string();
-                        ui.add(egui::Label::new(&path).truncate())
-                            .on_hover_text(path);
-                    }
-                    Source::Isos(paths) => {
+                    Some(paths) => {
                         ui.collapsing(format!("Selected disc images ({})", paths.len()), |ui| {
                             for path in paths {
                                 ui.label(path.display().to_string());
@@ -287,9 +222,7 @@ impl Wizard {
                     }
                 }
             });
-            if matches!(self.source, Source::Archive) {
-                self.limits_ui(ui);
-            }
+            self.limits_ui(ui);
             field(ui, "", |ui| {
                 ui.colored_label(
                     MUTED,
@@ -322,7 +255,7 @@ impl Wizard {
             ui.separator();
             field(ui, "Server files", |ui| {
                 ui.collapsing("Profiles and requirements", |ui| {
-                    ui.label("Titanium needs all five discs or the complete ZIP. Files & packs shows the customization options available for a folder.");
+                    ui.label("Titanium needs the five local ISOs or an Internet Archive download. Customize the installation in Files & packs.");
                     ui.label("Project 1999 needs Titanium and a reviewed P99 package, including dsetup.dll and spells_us.txt.");
                     ui.label("Titanium Client runs on Windows or Linux with Wine. MA Client requires an x64 Windows or Linux build. Offline viewing needs no server package.");
                     ui.colored_label(MUTED, "Quarm requires TAKP media. Setup is unavailable.");
@@ -357,7 +290,11 @@ impl Wizard {
                 field(ui, "", |ui| self.patch.draw(ui));
             }
         });
-        let needed = if matches!(&self.source, Source::Isos(paths) if paths.len() != 5) {
+        let needed = if self
+            .local_isos
+            .as_ref()
+            .is_some_and(|paths| paths.len() != 5)
+        {
             Some("Select five local ISOs to continue.")
         } else if self.parent.is_none() {
             Some("Choose a parent folder to continue.")
@@ -390,17 +327,15 @@ impl Wizard {
             ui.set_width(458.);
             ui.heading("Install EverQuest Titanium?");
             egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-155.).clamp(100.,305.)).show(ui,|ui|{
-                match plan.source() {
-                    Source::Archive=>{
-                        ui.label("Download 3.38 GiB from Internet Archive over HTTPS.");
-                        ui.label("Setup removes temporary media when it finishes.");
-                        match plan.settings().max_download_mb_per_sec {
-                            0=>ui.strong("Unlimited download speed"),
-                            limit=>ui.strong(format!("Download limit  {limit} MB/s")),
-                        };
-                    }
-                    Source::Zip(p)=>{ui.label(format!("Read local ZIP  {}",p.display()));}
-                    Source::Isos(_)=>{ui.label("Read five local disc images.");}
+                if matches!(plan.source(), Source::Archive) {
+                    ui.label("Download 3.38 GiB from Internet Archive over HTTPS.");
+                    ui.label("Setup removes temporary media when it finishes.");
+                    match plan.settings().max_download_mb_per_sec {
+                        0=>ui.strong("Unlimited download speed"),
+                        limit=>ui.strong(format!("Download limit  {limit} MB/s")),
+                    };
+                } else {
+                    ui.label("Read five local disc images.");
                 }
                 ui.strong("New folder");
                 ui.label(plan.destination().display().to_string());

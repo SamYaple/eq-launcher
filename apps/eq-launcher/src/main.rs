@@ -1064,7 +1064,7 @@ impl Launcher {
             ui,
             Icon::Disc,
             "Install Titanium",
-            "Use Internet Archive, a ZIP or five local ISOs.",
+            "Use Internet Archive or five local ISOs.",
             "New install",
             false,
         ) {
