@@ -279,18 +279,19 @@ impl Catalog {
             let mut toggles = Vec::new();
             field(ui, label, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     for (index, item) in options {
                         let mut enabled = self.extras.contains(&item.id);
+                        let name = if self.name == DEMO_NAME {
+                            item.label.trim_end_matches(" (demo)")
+                        } else {
+                            &item.label
+                        };
+                        // Let the wrapping row allocate a whole checkbox, including
+                        // its label. A nested UI can inherit only a few spare pixels.
                         if ui
-                            .push_id(&item.id, |ui| {
-                                let name = if self.name == DEMO_NAME {
-                                    item.label.trim_end_matches(" (demo)")
-                                } else {
-                                    &item.label
-                                };
-                                ui.checkbox(&mut enabled, name).on_hover_text(&item.id)
-                            })
-                            .inner
+                            .checkbox(&mut enabled, name)
+                            .on_hover_text(&item.id)
                             .changed()
                         {
                             toggles.push((index, enabled));

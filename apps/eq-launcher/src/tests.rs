@@ -611,6 +611,44 @@ fn installer_blocks_unaffordable_or_unknown_transfers_before_start() -> Result<(
 }
 
 #[test]
+fn a_full_map_row_wraps_options_as_complete_checkboxes() -> Result<()> {
+    let mut catalog = Catalog::demo()?;
+    catalog.name = "Synthetic layer layout".into();
+    catalog.options = [
+        "Brewall's",
+        "Classic Stock Maps",
+        "Good's",
+        "Kunark Stock Maps",
+        "Luclin Stock Maps",
+        "Velious Stock Maps",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, label)| manifest::Choice {
+        id: format!("map-{n}"),
+        label: label.into(),
+        kind: Kind::Map,
+        graphics: false,
+    })
+    .collect();
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    for w in [550., 585., 612.] {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(w);
+            let response = ui.vertical(|ui| catalog.controls(ui).unwrap()).response;
+            assert!(
+                response.rect.height() < 160.,
+                "Vertically split checkbox at {w}"
+            );
+            assert!(response.rect.width() <= w + 1., "Clipped pack row at {w}");
+        });
+        output.textures_delta.clear();
+    }
+    Ok(())
+}
+
+#[test]
 fn map_conflicts_are_named_and_identical_content_is_shared() -> Result<()> {
     let mut app = Launcher::new()?;
     let mut doc: serde_json::Value = serde_json::from_slice(&app.catalog.bytes)?;
