@@ -159,7 +159,6 @@ impl Wizard {
     }
 
     fn limits_ui(&mut self, ui: &mut Ui) {
-        ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.strong("Download limit");
             let rate = &mut self.limits.max_download_mb_per_sec;
@@ -201,20 +200,18 @@ impl Wizard {
                 ui.colored_label(MUTED, "Unsaved changes apply to this download only");
             }
         });
-        if let Some(error) = &self.settings_error {
-            ui.colored_label(GOLD, error);
-        }
     }
 
     fn settings(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            ui.strong("1   /   Choose installation media");
+            ui.strong("Installation media");
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .selectable_label(matches!(self.source, Source::Archive), "Internet Archive")
                     .clicked()
                 {
                     self.source = Source::Archive;
+                    self.message = None;
                 }
                 if ui
                     .selectable_label(matches!(self.source, Source::Zip(_)), "Local ZIP…")
@@ -224,6 +221,7 @@ impl Wizard {
                         .pick_file()
                 {
                     self.source = Source::Zip(path);
+                    self.message = None;
                 }
                 if ui
                     .selectable_label(matches!(self.source, Source::Isos(_)), "Five local ISOs…")
@@ -233,40 +231,79 @@ impl Wizard {
                         .pick_files()
                 {
                     self.source = Source::Isos(paths);
+                    self.message = None;
                 }
             });
             match &self.source {
                 Source::Archive => {
-                    ui.label("EverQuest Titanium CDs  ·  3.38 GiB download");
-                    ui.colored_label(MUTED,"Downloads the five-disc ZIP from archive.org after confirmation. Temporary media are removed when setup finishes.").on_hover_text(titanium::URL);
-                    self.limits_ui(ui);
-                }
-                Source::Zip(path) => {
-                    ui.label(path.display().to_string());
-                }
-                Source::Isos(paths) => {
-                    for path in paths {
-                        ui.label(path.display().to_string());
+                    ui.label("3.38 GiB from archive.org  ·  Download starts after confirmation.")
+                        .on_hover_text(titanium::URL);
+                    let speed = match self.limits.max_download_mb_per_sec {
+                        0 => "Unlimited".to_owned(),
+                        n => format!("{n} MB/s"),
+                    };
+                    egui::CollapsingHeader::new(format!("Transfer limits  ·  {speed}"))
+                        .id_salt("titanium transfer limits")
+                        .show(ui, |ui| self.limits_ui(ui));
+                    if let Some(error) = &self.settings_error {
+                        ui.colored_label(GOLD, error);
                     }
                 }
+                Source::Zip(path) => {
+                    let path = path.display().to_string();
+                    ui.add(egui::Label::new(&path).truncate())
+                        .on_hover_text(path);
+                }
+                Source::Isos(paths) => {
+                    if paths.len() != 5 {
+                        ui.colored_label(GOLD, "Select all five disc images together.");
+                    }
+                    ui.collapsing(format!("Selected disc images ({})", paths.len()), |ui| {
+                        for path in paths {
+                            ui.label(path.display().to_string());
+                        }
+                    });
+                }
             }
-            ui.label("Use media you are authorized to install. Only the matching five-disc set is supported.");
+            ui.colored_label(
+                MUTED,
+                "Use a matching five-disc set you’re authorized to install.",
+            );
         });
-        ui.add_space(8.);
         card(ui, |ui| {
-            ui.strong("2   /   Choose a new installation folder");
-            folder(ui, "Parent folder", &mut self.parent);
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Destination");
+                ui.colored_label(
+                    MUTED,
+                    "Setup creates a new folder and stops if it already exists.",
+                );
+            });
+            if folder(ui, "Parent folder", &mut self.parent) {
+                self.message = None;
+            }
             ui.horizontal(|ui| {
-                ui.label("New folder name");
-                ui.text_edit_singleline(&mut self.name);
+                ui.add_sized(
+                    [107., 30.],
+                    egui::Label::new(egui::RichText::new("Folder name").strong())
+                        .halign(egui::Align::Min),
+                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.name)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Enter a new folder name"),
+                    )
+                    .changed()
+                {
+                    self.message = None;
+                }
             });
             if let Some(parent) = &self.parent {
-                ui.colored_label(MUTED, parent.join(&self.name).display().to_string());
+                let path = parent.join(&self.name).display().to_string();
+                ui.add(egui::Label::new(egui::RichText::new(&path).color(MUTED)).truncate())
+                    .on_hover_text(path);
             }
-            ui.label("Setup will stop if this folder already exists.");
-        });
-        ui.add_space(8.);
-        card(ui, |ui| {
+            ui.separator();
             if ui
                 .checkbox(&mut self.p99, "Include Project 1999 server files")
                 .changed()
@@ -275,11 +312,11 @@ impl Wizard {
                 self.message = None;
             }
             if self.p99 {
-                ui.label("Check project1999.com for the current ZIP. Reuse a matching copy in the working directory or download it for review.");
+                ui.colored_label(MUTED, "Check project1999.com and reuse a matching ZIP in the working directory, or download it for review.");
                 if ui
                     .add_enabled(
                         self.parent.is_some() && !self.patch.busy(),
-                        egui::Button::new("Check P99 files and fetch if needed"),
+                        egui::Button::new("Check P99 files and download if needed"),
                     )
                     .clicked()
                     && let Some(parent) = self.parent.clone()
@@ -293,18 +330,30 @@ impl Wizard {
                 self.patch.draw(ui);
             }
         });
-        ui.add_space(8.);
-        if primary(
-            ui,
-            "Review installation…",
-            self.parent.is_some() && (!self.p99 || self.patch.package.is_some()),
-        ) {
-            self.message = None;
-            match self.preview() {
-                Ok(plan) => self.plan = Some(plan),
-                Err(err) => self.message = Some(format!("{err:#}")),
+        let needed = if matches!(&self.source, Source::Isos(paths) if paths.len() != 5) {
+            Some("Select five local ISOs to continue.")
+        } else if self.parent.is_none() {
+            Some("Choose a parent folder to continue.")
+        } else if self.name.is_empty() {
+            Some("Enter a new folder name.")
+        } else if self.p99 && self.patch.package.is_none() {
+            Some("Check the Project 1999 files first.")
+        } else {
+            None
+        };
+        ui.horizontal_wrapped(|ui| {
+            if primary(ui, "Review installation…", needed.is_none()) {
+                self.message = None;
+                match self.preview() {
+                    Ok(plan) => self.plan = Some(plan),
+                    Err(err) => self.message = Some(format!("{err:#}")),
+                }
             }
-        }
+            ui.colored_label(
+                MUTED,
+                needed.unwrap_or("Review disk space before installing."),
+            );
+        });
     }
 
     fn confirmation(&mut self, ctx: &egui::Context) {
@@ -317,6 +366,7 @@ impl Wizard {
                 match plan.source() {
                     Source::Archive=>{
                         ui.label("Download 3.38 GiB from Internet Archive over HTTPS.");
+                        ui.label("Setup removes temporary media when it finishes.");
                         match plan.settings().max_download_mb_per_sec {
                             0=>ui.strong("Unlimited download speed"),
                             limit=>ui.strong(format!("Download limit  {limit} MB/s")),
@@ -413,14 +463,24 @@ impl Wizard {
     }
 
     pub fn draw(&mut self, ui: &mut Ui) -> Action {
-        ui.heading("New Titanium installation");
-        ui.label("Install Titanium into a new folder. Optionally include Project 1999 files, then set up SSO.");
-        ui.add_space(8.);
+        let mut action = Action::Stay;
+        ui.horizontal(|ui| {
+            ui.heading("New Titanium installation");
+            if self.worker.is_none() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(self.plan.is_none(), egui::Button::new("Back"))
+                        .clicked()
+                    {
+                        action = Action::Back;
+                    }
+                });
+            }
+        });
         if self.worker.is_some() {
             self.progress(ui);
             return Action::Stay;
         }
-        let mut action = Action::Stay;
         ui.add_enabled_ui(self.plan.is_none(), |ui| {
             if let Some(path) = &self.installed {
                 card(ui, |ui| {
@@ -441,9 +501,6 @@ impl Wizard {
                 if let Some(msg) = &self.message {
                     ui.colored_label(GOLD, msg);
                 }
-            }
-            if ui.button("Back to installation health").clicked() {
-                action = Action::Back;
             }
         });
         self.confirmation(ui.ctx());
