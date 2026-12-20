@@ -55,8 +55,7 @@ struct Scope {
     sources: HashMap<String, HashMap<String, Archive>>,
 }
 
-fn scope(bundle: &Bundle, selection: &Selection) -> Result<Scope> {
-    let inventory = bundle.inventory()?;
+fn scope(inventory: &crate::Catalog, selection: &Selection) -> Result<Scope> {
     let options: HashMap<_, _> = inventory
         .options
         .iter()
@@ -79,6 +78,23 @@ fn scope(bundle: &Bundle, selection: &Selection) -> Result<Scope> {
         selected.revision == selection.revision && selected.generation == selection.generation,
         "Pack list changed. Select the packs again."
     );
+    // Reject injected members too, even alongside a legitimate selected pack.
+    let signed_paths: HashMap<_, _> = selected
+        .files
+        .iter()
+        .filter(|f| pack_folder(&f.path).is_some())
+        .map(|f| (f.path.as_str(), f))
+        .collect();
+    for file in selection
+        .files
+        .iter()
+        .filter(|f| pack_folder(&f.path).is_some())
+    {
+        ensure!(
+            signed_paths.get(file.path.as_str()) == Some(&file),
+            "Unrecognized pack entry. Select the packs again."
+        );
+    }
     let requested: HashMap<_, _> = selection
         .files
         .iter()
@@ -182,7 +198,7 @@ pub fn preview(
     control: &Control<'_>,
 ) -> Result<Preview> {
     bundle.recheck(control)?;
-    let scope = scope(&bundle, selection)?;
+    let scope = scope(&bundle.inventory()?, selection)?;
     let plan = torrent::preview(
         root,
         staging,
@@ -307,5 +323,104 @@ impl Preview {
         let verified = torrent::staged(&self.plan, stage.path(), control)?;
         self.bundle.recheck(control)?;
         repair::apply(&verified, control)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    // Synthetic launcher data only. Never fetch the declared URLs.
+    fn fixture(extra_archive: bool) -> Result<crate::Catalog> {
+        let mut doc: Value =
+            serde_json::from_slice(include_bytes!("../../../manifests/demo.json"))?;
+        let skin = doc["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["id"] == "skin-rustle")
+            .unwrap();
+        let mut archives = vec![json!({
+            "url":"https://www.eqinterface.com/example.zip", "size":123, "sha256":"a".repeat(64),
+            "strip_prefix":"Example", "destination":"uifiles/demo-rustle"
+        })];
+        if extra_archive {
+            let mut second = archives[0].clone();
+            second["url"] = "https://www.eqinterface.com/other.zip".into();
+            archives.push(second);
+        }
+        skin["publisher"] = json!({"page":"https://www.eqinterface.com/downloads/fileinfo.php?id=1234","archives":archives});
+        crate::Catalog::load(serde_json::to_vec(&doc)?, crate::torrents::NAME.into())
+    }
+
+    #[test]
+    fn only_selected_named_packs_enter_https_review() -> Result<()> {
+        let mut catalog = fixture(false)?;
+        catalog.extras = ["luclin", "maps"].into_iter().map(String::from).collect();
+        assert!(scope(&catalog, &catalog.selection()?).is_err());
+        catalog
+            .extras
+            .extend(["skin-rustle", "skin-duxaui"].into_iter().map(String::from));
+        let scoped = scope(&catalog, &catalog.selection()?)?;
+        assert_eq!(scoped.selected.files.len(), 2);
+        assert_eq!(scoped.available.len(), 1);
+        assert_eq!(scoped.available[0].path, "uifiles/demo-rustle/demo.xml");
+        assert_eq!(scoped.sources.len(), 1);
+        assert!(scoped.sources["skin-rustle"].contains_key("uifiles/demo-rustle"));
+        assert!(pack_folder("uifiles/default/example.xml").is_none());
+        assert!(pack_folder("maps/demo.txt").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_changed_entries_and_injected_archive_members() -> Result<()> {
+        let mut catalog = fixture(false)?;
+        catalog.extras.insert("skin-rustle".into());
+        let selected = catalog.selection()?;
+        let index = selected
+            .files
+            .iter()
+            .position(|e| e.component == "skin-rustle")
+            .unwrap();
+        for change in [
+            "hash",
+            "size",
+            "path",
+            "kind",
+            "component",
+            "extra",
+            "duplicate",
+            "revision",
+        ] {
+            let mut bad = selected.clone();
+            let mut file = bad.files[index].clone();
+            match change {
+                "hash" => bad.files[index].sha256 = "e".repeat(64),
+                "size" => bad.files[index].size += 1,
+                "path" => bad.files[index].path = "uifiles/demo-rustle-4k/demo.xml".into(),
+                "kind" => bad.files[index].kind = eq_install::Kind::Required,
+                "component" => bad.files[index].component = "skin-duxaui".into(),
+                "extra" => {
+                    file.path = "uifiles/demo-rustle/unapproved.xml".into();
+                    bad.files.push(file);
+                }
+                "duplicate" => bad.files.push(file),
+                "revision" => bad.revision.push('x'),
+                _ => unreachable!(),
+            }
+            assert!(scope(&catalog, &bad).is_err(), "{change}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_component_zip_assignment_grants_no_download() -> Result<()> {
+        let mut catalog = fixture(true)?;
+        catalog.extras.insert("skin-rustle".into());
+        let scoped = scope(&catalog, &catalog.selection()?)?;
+        assert_eq!(scoped.selected.files.len(), 1);
+        assert!(scoped.sources.is_empty() && scoped.available.is_empty());
+        Ok(())
     }
 }
