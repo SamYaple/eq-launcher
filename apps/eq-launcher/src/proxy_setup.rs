@@ -16,7 +16,9 @@ use std::{
     time::Duration,
 };
 
-const FOLDER: &str = "P99 Login Proxy";
+mod maintenance;
+use maintenance::Maintenance;
+use proxy_install::{FOLDER, VERSION};
 
 fn outside_game(parent: &Path, game_root: &Path) -> Result<()> {
     let game = game_root
@@ -63,7 +65,7 @@ impl Review {
             "Download and install"
         };
         confirmation(ctx, action, |ui| {
-            ui.heading("Install P99 Login Proxy v2.0.1?");
+            ui.heading(format!("Install P99 Login Proxy v{VERSION}?"));
             ui.label("Setup verifies SHA-256 before installing. It won't start the proxy.");
             egui::ScrollArea::vertical()
                 .max_height(235.)
@@ -157,7 +159,7 @@ impl Job {
     }
 
     pub(super) fn draw(&self, ui: &mut Ui) {
-        ui.label("Checking and installing P99 Login Proxy…");
+        ui.label("Verifying and installing P99 Login Proxy…");
         let fraction = self.percent.load(Ordering::Relaxed) as f32 / 100.;
         ui.add(egui::ProgressBar::new(fraction).show_percentage());
         if self.cancel.load(Ordering::Relaxed) {
@@ -182,11 +184,14 @@ pub struct Setup {
     review: Option<Review>,
     job: Option<Job>,
     error: Option<String>,
+    maintenance: Option<Maintenance>,
 }
 
 impl Setup {
     pub fn busy(&self) -> bool {
-        self.review.is_some() || self.job.is_some()
+        self.review.is_some()
+            || self.job.is_some()
+            || self.maintenance.as_ref().is_some_and(Maintenance::busy)
     }
 
     fn preview(
@@ -218,7 +223,7 @@ impl Setup {
     fn choices(&mut self, ui: &mut Ui, game_root: &Path) {
         field(ui, "Version", |ui| {
             ui.label(
-                egui::RichText::new("Install P99 Login Proxy · v2.0.1")
+                egui::RichText::new(format!("Install P99 Login Proxy · v{VERSION}"))
                     .size(18.)
                     .strong(),
             )
@@ -236,7 +241,7 @@ impl Setup {
                 };
                 if choice(ui, self.local.is_some(), label).clicked()
                     && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("P99 Login Proxy v2.0.1", &[ext])
+                        .add_filter(format!("P99 Login Proxy v{VERSION}"), &[ext])
                         .pick_file()
                 {
                     self.local = Some(path);
@@ -276,6 +281,16 @@ impl Setup {
     }
 
     pub fn draw(&mut self, ui: &mut Ui, game_root: &Path) -> Option<PathBuf> {
+        if self.busy() && ui.ctx().input(|i| i.viewport().close_requested()) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if let Some(m) = &mut self.maintenance {
+                m.cancel();
+            }
+            if let Some(job) = &self.job {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
         if let Some(job) = &self.job {
             let Some(result) = job.poll() else {
                 card(ui, |ui| job.draw(ui));
@@ -288,6 +303,26 @@ impl Setup {
             }
         }
         form_card(ui, |ui| {
+            ui.add_enabled_ui(!self.busy(), |ui| {
+                field(ui, "Proxy", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if choice(ui, self.maintenance.is_none(), "Install a copy").clicked() {
+                            self.maintenance = None;
+                            self.error = None;
+                        }
+                        if choice(ui, self.maintenance.is_some(), "Update or roll back").clicked()
+                            && self.maintenance.is_none()
+                        {
+                            self.maintenance = Some(Maintenance::default());
+                            self.error = None;
+                        }
+                    });
+                });
+            });
+            if let Some(m) = &mut self.maintenance {
+                m.draw(ui, game_root);
+                return;
+            }
             ui.add_enabled_ui(self.review.is_none(), |ui| self.choices(ui, game_root));
             if let Some(error) = &self.error {
                 field(ui, "", |ui| ui.colored_label(GOLD, error));

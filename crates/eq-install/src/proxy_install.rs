@@ -1,10 +1,14 @@
-//! Verified, first-time installation of the pinned proxy release. The approved
+//! Verified installation and maintenance of the pinned proxy release. A new
 //! destination must remain absent. No command is executed by this module.
 #[cfg(test)]
 use crate::github::permitted;
+mod maintenance;
 use crate::titanium::fetch::Pace;
 use crate::{Control, fingerprint, manifest::validate_path, space, transfers::Settings};
 use anyhow::{Context, Result, ensure};
+pub use maintenance::{
+    Change, FOLDER, Operation, VERSION, apply_change, managed_directory, preview_change,
+};
 #[cfg(test)]
 use reqwest::Url;
 use same_file::Handle;
@@ -137,6 +141,10 @@ impl Plan {
 }
 
 fn check_local(path: &Path, package: &Asset) -> Result<()> {
+    check_local_size(path, package.name, package.size)
+}
+
+fn check_local_size(path: &Path, name: &str, size: u64) -> Result<()> {
     space::existing_directory(path.parent().context("Missing package directory")?)?;
     let meta = fs::symlink_metadata(path)?;
     #[cfg(windows)]
@@ -148,9 +156,8 @@ fn check_local(path: &Path, package: &Asset) -> Result<()> {
         );
     }
     ensure!(
-        meta.is_file() && meta.len() == package.size,
-        "Expected a regular file matching {}",
-        package.name
+        meta.is_file() && meta.len() == size,
+        "Expected a regular file matching {name}"
     );
     Ok(())
 }
@@ -158,27 +165,7 @@ fn check_local(path: &Path, package: &Asset) -> Result<()> {
 /// Only a missing directory permits a fresh automatic install. Leave partial
 /// installs, other versions and any existing user settings untouched.
 pub fn existing(destination: &Path, control: &Control<'_>) -> Result<Option<PathBuf>> {
-    verified_copy(destination, &release()?.executable, control)
-}
-
-fn verified_copy(
-    destination: &Path,
-    asset: &Asset,
-    control: &Control<'_>,
-) -> Result<Option<PathBuf>> {
-    match fs::symlink_metadata(destination) {
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
-        Ok(_) => {}
-    }
-    let exe = destination.join(asset.name);
-    check_local(&exe, asset)?;
-    let observed = fingerprint(&exe, control)?;
-    ensure!(
-        observed.size == asset.size && observed.sha256 == asset.sha256,
-        "The installed proxy does not match the pinned release"
-    );
-    Ok(Some(exe))
+    maintenance::known(destination, &maintenance::approved(&release()?), control)
 }
 
 /// Check the location, local package size and space without writing or downloading.

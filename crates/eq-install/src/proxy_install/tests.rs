@@ -53,9 +53,10 @@ fn fixture(dir: &Path, bytes: &[u8], zipped: bool) -> Result<Plan> {
 #[test]
 fn reuse_only_an_intact_pinned_executable() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let plan = fixture(&dir.path().canonicalize()?, DATA, false)?;
+    let mut plan = fixture(&dir.path().canonicalize()?, DATA, false)?;
+    plan.release.executable.name = executable_name();
     let root = plan.destination();
-    let check = || verified_copy(root, &plan.release.executable, &control());
+    let check = || maintenance::known(root, &maintenance::approved(&plan.release), &control());
     assert_eq!(check()?, None);
     let exe = install(&plan, 0, &control())?;
     let settings = root.join("proxyconfig.ini");
