@@ -44,6 +44,8 @@ pub struct Panel {
     task: Option<Task>,
     pub package: Option<Package>,
     message: Option<String>,
+    failed: bool,
+    copied: bool,
 }
 
 pub fn installed(root: &Path) -> Option<u32> {
@@ -100,6 +102,8 @@ impl Panel {
     }
     fn start(&mut self, action: impl FnOnce(&Control<'_>) -> Result<ResultPage> + Send + 'static) {
         self.message = None;
+        self.failed = false;
+        self.copied = false;
         self.reviewed = None;
         self.package = None;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -145,7 +149,10 @@ impl Panel {
                             );
                             return true;
                         }
-                        Err(e) => self.message = Some(format!("{e:#}")),
+                        Err(e) => {
+                            self.failed = true;
+                            self.message = Some(format!("{e:#}"));
+                        }
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -171,12 +178,36 @@ impl Panel {
         }
         if let Some(msg) = &self.message {
             ui.colored_label(GOLD, msg);
-            if !msg.starts_with("The installed")
-                && !msg.starts_with("P99 files updated")
+            if self.failed
                 && self.package.is_none()
                 && let Ok(cwd) = std::env::current_dir()
             {
-                ui.colored_label(MUTED, format!("Working directory   {}", cwd.display()));
+                let path = cwd.display().to_string();
+                ui.horizontal_wrapped(|ui| {
+                    // Only link to the fixed official home page. Do not use a URL from an error or listing.
+                    ui.hyperlink_to(
+                        "Open Project 1999 in browser",
+                        "https://www.project1999.com/",
+                    );
+                    if ui
+                        .button(if self.copied {
+                            "Folder path copied"
+                        } else {
+                            "Copy folder path"
+                        })
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(path.clone());
+                        self.copied = true;
+                    }
+                });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("ZIP folder    {path}")).color(MUTED),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(path);
             }
         }
         if let Some(pkg) = &self.package {
@@ -193,6 +224,58 @@ pub struct Updates {
     confirm: bool,
     checking_site: bool,
     pub changed: bool,
+}
+
+#[test]
+fn browser_fallback_requires_click_and_uses_only_the_fixed_homepage() {
+    use egui::{Event, Modifiers, OutputCommand, PointerButton};
+    let ctx = egui::Context::default();
+    let mut panel = Panel {
+        message: Some("HTTP 403 from https://untrusted.invalid/".into()),
+        failed: true,
+        ..Default::default()
+    };
+    let mut frame = |events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                panel.draw(ui);
+            },
+        );
+        output.textures_delta.clear();
+        output
+    };
+    let first = frame(vec![]);
+    assert!(first.platform_output.commands.is_empty());
+    let mut click = |label: &str| {
+        let pos = first
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("fallback action");
+        let mut events = vec![Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }));
+        frame(events).platform_output.commands
+    };
+    assert!(
+        matches!(click("Open Project 1999 in browser").as_slice(),[OutputCommand::OpenUrl(url)] if url.url=="https://www.project1999.com/")
+    );
+    assert!(
+        matches!(click("Copy folder path").as_slice(),[OutputCommand::CopyText(path)] if path==&std::env::current_dir().unwrap().display().to_string())
+    );
 }
 
 impl Updates {

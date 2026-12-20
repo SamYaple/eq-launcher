@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod brand;
 mod install;
 mod job;
 mod proxy_setup;
@@ -23,15 +24,15 @@ use view::*;
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([800., 785.])
-            .with_min_inner_size([610., 525.]),
+            .with_inner_size([680., 510.])
+            .with_min_inner_size([585., 450.]),
         ..Default::default()
     };
     eframe::run_native(
         "EQ Launcher",
         opts,
         Box::new(|cc| {
-            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            theme(&cc.egui_ctx);
             Ok(Box::new(Launcher::new()?))
         }),
     )
@@ -49,6 +50,12 @@ struct Catalog {
 }
 
 impl Catalog {
+    fn demo() -> Result<Self> {
+        Self::load(
+            include_bytes!("../../../manifests/demo.json").to_vec(),
+            "Demo · synthetic files".into(),
+        )
+    }
     fn load(bytes: Vec<u8>, name: String) -> Result<Self> {
         let profiles = manifest::profiles(&bytes)?;
         let profile = profiles.first().context("No profiles available")?.clone();
@@ -142,7 +149,7 @@ impl Catalog {
     fn controls(&mut self, ui: &mut Ui) -> Result<bool> {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| -> Result<()> {
-            ui.strong("Inventory");
+            field_name(ui, "Inventory");
             ui.colored_label(MUTED, &self.name);
             if ui.button("Open JSON…").clicked()
                 && let Some(path) = rfd::FileDialog::new()
@@ -155,8 +162,14 @@ impl Catalog {
             Ok(())
         })
         .inner?;
+        if self.name == "Demo · synthetic files" {
+            ui.colored_label(
+                GOLD,
+                "For a real scan, open Titanium.inventory.json from your installed game.",
+            );
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Profile");
+            field_name(ui, "Profile");
             let mut profile = self.profile.clone();
             egui::ComboBox::from_id_salt("profile")
                 .selected_text(&profile)
@@ -201,9 +214,10 @@ impl Catalog {
             if options.peek().is_none() {
                 continue;
             }
+            ui.spacing_mut().interact_size.y = 22.;
             let mut toggles = Vec::new();
             ui.horizontal_wrapped(|ui| {
-                ui.strong(label);
+                field_name(ui, label);
                 if kind.is_none() {
                     ui.colored_label(
                         MUTED,
@@ -246,7 +260,45 @@ impl Catalog {
     }
 }
 
+fn entry(
+    ui: &mut Ui,
+    icon: brand::Icon,
+    title: &str,
+    detail: &str,
+    action: &str,
+    featured: bool,
+) -> bool {
+    let mut clicked = false;
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.set_min_height(62.);
+            brand::icon(ui, icon);
+            ui.add_space(6.);
+            let info_width = ui.available_width() - 150.;
+            ui.allocate_ui_with_layout(
+                egui::vec2(info_width, 60.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_min_width(info_width);
+                    ui.add_space(3.);
+                    ui.label(RichText::new(title).size(20.).strong());
+                    ui.add(egui::Label::new(RichText::new(detail).color(MUTED)).truncate())
+                        .on_hover_text(detail);
+                },
+            );
+            let mut button = egui::Button::new(action);
+            if featured {
+                button = egui::Button::new(RichText::new(action).strong().color(INK)).fill(GOLD);
+            }
+            clicked = ui.add_sized([142., 38.], button).clicked();
+        });
+    });
+    clicked
+}
+
 struct Launcher {
+    files: bool,
+    reveal_results: bool,
     session: session::Session,
     install: Option<install::Wizard>,
     catalog: Catalog,
@@ -262,12 +314,11 @@ struct Launcher {
 impl Launcher {
     fn new() -> Result<Self> {
         Ok(Self {
+            files: false,
+            reveal_results: false,
             session: session::Session::default(),
             install: None,
-            catalog: Catalog::load(
-                include_bytes!("../../../manifests/demo.json").to_vec(),
-                "Demo · synthetic files".into(),
-            )?,
+            catalog: Catalog::demo()?,
             target: None,
             donor: None,
             job: None,
@@ -279,6 +330,7 @@ impl Launcher {
     }
 
     fn start(&mut self, request: Request) {
+        self.files = true;
         self.confirming = false;
         self.output = None;
         self.review = None;
@@ -386,11 +438,10 @@ impl Launcher {
             changed |= folder(ui, "Source folder", &mut self.donor);
             ui.label(
                 RichText::new(
-                    "The source is optional for a scan. Choose a second EQ folder for repair.",
+                    "For repairs, choose a second EQ folder as the source. Scans are read-only.",
                 )
                 .color(MUTED),
             );
-            ui.add_space(4.);
             ui.separator();
             match self.catalog.controls(ui) {
                 Ok(c) => changed |= c,
@@ -407,7 +458,6 @@ impl Launcher {
                 self.error = None;
             }
         });
-        ui.add_space(8.);
         let original =
             self.catalog.single_graphics && self.catalog.options.iter().any(|item| item.graphics);
         if original {
@@ -460,10 +510,7 @@ impl Launcher {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         } else {
             match &self.output {
-                None => {
-                    ui.strong("Before you verify");
-                    ui.label("Use a trusted inventory for this installation. The demo checks sample files only. Verification and previews are read-only.");
-                }
+                None => {}
                 Some(Outcome::Scanned(result, added)) => {
                     ui.strong(format!("Scan results   /   {}", result.revision));
                     if let Some(review) = &mut self.review {
@@ -508,84 +555,174 @@ impl Launcher {
         }
     }
 
-    fn draw(&mut self, ui: &mut Ui) {
-        self.poll();
-        ui.spacing_mut().item_spacing = egui::vec2(10., 8.);
-        ui.spacing_mut().button_padding = egui::vec2(13., 6.);
-        ui.visuals_mut().override_text_color = Some(egui::Color32::from_rgb(224, 231, 240));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(INK).inner_margin(26)).show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("EVERQUEST    /    LAUNCHER").color(GOLD).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("DEVELOPMENT PREVIEW").color(MUTED).small());
-                    });
-                });
-                if self.session.visible {
-                    self.session.draw(ui);
-                    if self.session.take_inventory_change() && let Some(root)=&self.target {
-                        match Catalog::open(root.join(eq_install::titanium::INVENTORY)){
-                            Ok(catalog)=>{self.catalog=catalog;self.review=None;self.output=None;self.error=None;}
-                            Err(e)=>self.error=Some(format!("Could not reload the updated inventory. {e:#}")),
-                        }
+    fn home(&mut self, ui: &mut Ui) {
+        use brand::Icon;
+        let selected = self.target.is_some();
+        let path = self.target.as_ref().map(|p| p.display().to_string());
+        if entry(
+            ui,
+            Icon::Play,
+            "Play EverQuest",
+            path.as_deref()
+                .unwrap_or("Choose your EQ folder to set up Play and SSO."),
+            if selected {
+                "Play & SSO…"
+            } else {
+                "Choose folder…"
+            },
+            true,
+        ) {
+            if !selected {
+                self.target = rfd::FileDialog::new()
+                    .set_title("Installation")
+                    .pick_folder();
+            }
+            if let Some(target) = &self.target {
+                self.session.show(target);
+            }
+        }
+        ui.add_space(6.);
+        if entry(
+            ui,
+            Icon::Disc,
+            "Install Titanium",
+            "Use Internet Archive, a ZIP or five local ISOs.",
+            "New install…",
+            false,
+        ) {
+            self.install = Some(install::Wizard::default());
+        }
+        ui.add_space(6.);
+        if entry(
+            ui,
+            Icon::Check,
+            "Files & packs",
+            "Check files, review repairs and select packs.",
+            "Manage files",
+            false,
+        ) {
+            self.files = true;
+        }
+        if selected
+            && ui.button("Change game folder…").clicked()
+            && let Some(target) = rfd::FileDialog::new()
+                .set_title("Installation")
+                .pick_folder()
+        {
+            self.target = Some(target);
+            self.donor = None;
+            self.output = None;
+            self.review = None;
+            self.error = None;
+            self.catalog = Catalog::demo().expect("embedded demo validated at startup");
+        }
+    }
+
+    fn page(&mut self, ui: &mut Ui) {
+        if self.session.visible {
+            self.session.draw(ui);
+            if self.session.take_inventory_change()
+                && let Some(root) = &self.target
+            {
+                self.output = None;
+                self.review = None;
+                match Catalog::open(root.join(eq_install::titanium::INVENTORY)) {
+                    Ok(catalog) => {
+                        self.catalog = catalog;
+                        self.error = None;
                     }
-                    return;
+                    Err(e) => {
+                        self.files = true;
+                        self.error = Some(format!("Could not reload the updated inventory. {e:#}"));
+                    }
                 }
-                if let Some(wizard) = &mut self.install {
-                    match wizard.draw(ui) {
-                        install::Action::Back => self.install = None,
-                        install::Action::Play(path) => {
-                            self.install=None;
-                            self.target=Some(path.clone());
-                            self.donor=None;
-                            self.output=None;
-                            self.review=None;
-                            self.error=None;
-                            match Catalog::open(path.join(eq_install::titanium::INVENTORY)){
-                                Ok(catalog)=>{self.catalog=catalog;self.session.show(&path);}
-                                Err(e)=>self.error=Some(format!("Could not load the installed inventory. {e:#}")),
+            }
+            return;
+        }
+        if let Some(wizard) = &mut self.install {
+            let action = wizard.draw(ui);
+            match action {
+                install::Action::Back => self.install = None,
+                install::Action::Play(ref path) | install::Action::Verify(ref path) => {
+                    self.install = None;
+                    self.target = Some(path.clone());
+                    self.donor = None;
+                    self.output = None;
+                    self.review = None;
+                    self.error = None;
+                    self.files = matches!(action, install::Action::Verify(_));
+                    match Catalog::open(path.join(eq_install::titanium::INVENTORY)) {
+                        Ok(catalog) => {
+                            self.catalog = catalog;
+                            if self.files {
+                                self.start(Request::Scan);
+                            } else {
+                                self.session.show(path);
                             }
                         }
-                        install::Action::Verify(path) => {
-                            self.install = None;
-                            self.output = None;
-                            self.review = None;
-                            self.donor = None;
-                            self.target = Some(path.clone());
-                            match Catalog::open(path.join(eq_install::titanium::INVENTORY)) {
-                                Ok(catalog) => {
-                                    self.catalog = catalog;
-                                    self.start(Request::Scan);
-                                }
-                                Err(err) => self.error = Some(format!("Could not load the installed inventory. {err:#}")),
-                            }
+                        Err(e) => {
+                            self.files = true;
+                            self.error =
+                                Some(format!("Could not load the installed inventory. {e:#}"));
                         }
-                        install::Action::Stay => (),
                     }
-                    return;
                 }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Your installation").size(28.).strong());
-                    if primary(ui,"Play & SSO…", self.target.is_some() && self.job.is_none() && !self.confirming) && let Some(path)=&self.target {
-                        self.session.show(path); self.output=None;self.review=None;
-                    }
-                    if ui.add_enabled(self.job.is_none() && !self.confirming, egui::Button::new("New Titanium install…")).clicked() {
-                        self.install = Some(install::Wizard::default());
-                        self.output = None;
-                        self.review = None;
-                    }
-                });
-                if self.install.is_some() || self.session.visible {
-                    ui.ctx().request_repaint();
-                    return;
+                install::Action::Stay => (),
+            }
+            return;
+        }
+        if !self.files {
+            self.home(ui);
+            return;
+        }
+        let idle = self.job.is_none() && !self.confirming;
+        ui.horizontal(|ui| {
+            ui.heading("Files & packs");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(idle, egui::Button::new("Back to launcher"))
+                    .clicked()
+                {
+                    self.files = false;
+                    self.output = None;
+                    self.review = None;
+                    self.error = None;
                 }
-                ui.label(RichText::new("Select an EQ folder to play or check its files. Choose New Titanium install to start from scratch.").color(MUTED));
-                ui.add_space(6.);
-                ui.add_enabled_ui(self.job.is_none() && !self.confirming, |ui| self.settings(ui));
-                ui.add_space(6.);
-                ui.add_enabled_ui(!self.confirming, |ui| card(ui, |ui| self.results(ui)));
             });
         });
+        ui.add_enabled_ui(idle, |ui| self.settings(ui));
+        if self.job.is_some() || self.output.is_some() || self.error.is_some() {
+            if std::mem::take(&mut self.reveal_results) {
+                ui.scroll_to_cursor(Some(egui::Align::Min));
+            }
+            ui.add_enabled_ui(!self.confirming, |ui| card(ui, |ui| self.results(ui)));
+        }
+    }
+
+    fn draw(&mut self, ui: &mut Ui) {
+        let was_running = self.job.is_some();
+        self.poll();
+        if was_running && self.job.is_none() {
+            self.reveal_results = true;
+        }
+        let page = (self.session.visible, self.install.is_some(), self.files);
+        let home = page == (false, false, false);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(INK))
+            .show(ui, |ui| {
+                brand::banner(ui, home);
+                egui::ScrollArea::vertical().id_salt(page).show(ui, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(18, if home { 14 } else { 6 }))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            self.page(ui);
+                        });
+                });
+            });
+        if page != (self.session.visible, self.install.is_some(), self.files) {
+            ui.ctx().request_repaint();
+        }
         if self.confirming {
             let answer = if let Some(plan) = self.ready_graphics() {
                 confirm_graphics(ui.ctx(), plan, self.donor.as_deref())

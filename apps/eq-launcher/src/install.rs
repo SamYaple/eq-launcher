@@ -282,11 +282,7 @@ impl Wizard {
                 self.message = None;
             }
             ui.horizontal(|ui| {
-                ui.add_sized(
-                    [107., 30.],
-                    egui::Label::new(egui::RichText::new("Folder name").strong())
-                        .halign(egui::Align::Min),
-                );
+                crate::view::field_name(ui, "Folder name");
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut self.name)
@@ -362,7 +358,7 @@ impl Wizard {
         let dialog=egui::Modal::new(egui::Id::new("titanium confirm")).show(ctx,|ui|{
             ui.set_width(458.);
             ui.heading("Install EverQuest Titanium?");
-            egui::ScrollArea::vertical().max_height(305.).show(ui,|ui|{
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-155.).clamp(100.,305.)).show(ui,|ui|{
                 match plan.source() {
                     Source::Archive=>{
                         ui.label("Download 3.38 GiB from Internet Archive over HTTPS.");
@@ -469,7 +465,7 @@ impl Wizard {
             if self.worker.is_none() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(self.plan.is_none(), egui::Button::new("Back"))
+                        .add_enabled(self.plan.is_none(), egui::Button::new("Back to launcher"))
                         .clicked()
                     {
                         action = Action::Back;
@@ -492,7 +488,7 @@ impl Wizard {
                     if primary(ui, "Continue to Play & SSO", true) {
                         action = Action::Play(path.clone());
                     }
-                    if ui.button("Open in installation health").clicked() {
+                    if ui.button("Verify installed files").clicked() {
                         action = Action::Verify(path.clone());
                     }
                 });

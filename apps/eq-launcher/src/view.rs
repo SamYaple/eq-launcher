@@ -11,6 +11,50 @@ pub const MUTED: Color32 = Color32::from_rgb(168, 185, 203);
 pub const PANEL: Color32 = Color32::from_rgb(26, 36, 49);
 pub const INK: Color32 = Color32::from_rgb(15, 23, 34);
 
+pub fn theme(ctx: &egui::Context) {
+    use egui::{FontId, Stroke, TextStyle, vec2};
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.all_styles_mut(|s| {
+        for (kind, size) in [
+            (TextStyle::Body, 14.),
+            (TextStyle::Button, 14.),
+            (TextStyle::Heading, 22.),
+            (TextStyle::Small, 12.),
+        ] {
+            s.text_styles.insert(kind, FontId::proportional(size));
+        }
+        s.spacing.item_spacing = vec2(8., 6.);
+        s.spacing.button_padding = vec2(11., 5.);
+        s.spacing.interact_size.y = 28.;
+        s.spacing.window_margin = egui::Margin::same(16);
+        let v = &mut s.visuals;
+        let rgb = Color32::from_rgb;
+        v.window_fill = PANEL;
+        v.panel_fill = INK;
+        v.extreme_bg_color = INK;
+        v.hyperlink_color = MINT;
+        v.weak_text_color = Some(MUTED);
+        v.selection.bg_fill = rgb(25, 94, 101);
+        v.selection.stroke = Stroke::new(1.5, MINT);
+        v.window_stroke = Stroke::new(1., rgb(68, 88, 109));
+        let w = &mut v.widgets;
+        w.noninteractive.fg_stroke.color = rgb(229, 235, 242);
+        w.noninteractive.bg_stroke = Stroke::new(1., rgb(50, 68, 86));
+        for (widget, bg, edge) in [
+            (&mut w.inactive, rgb(37, 53, 71), rgb(65, 86, 107)),
+            (&mut w.hovered, rgb(49, 73, 92), rgb(119, 160, 180)),
+            (&mut w.active, rgb(36, 86, 93), MINT),
+            (&mut w.open, rgb(33, 72, 82), MINT),
+        ] {
+            widget.bg_fill = bg;
+            widget.weak_bg_fill = bg;
+            widget.bg_stroke = Stroke::new(1., edge);
+            widget.fg_stroke.color = rgb(239, 244, 249);
+            widget.corner_radius = 5.into();
+        }
+    });
+}
+
 fn capacity(bytes: u64) -> String {
     if bytes >= 1 << 30 {
         format!("{:.2} GiB", bytes as f64 / (1_u64 << 30) as f64)
@@ -172,7 +216,9 @@ pub fn confirmation(
     let opening = ctx.memory(|mem| mem.top_modal_layer().is_none());
     let modal = egui::Modal::new(id).show(ctx, |ui| {
         ui.set_width(430.);
-        details(ui);
+        egui::ScrollArea::vertical()
+            .max_height((ctx.content_rect().height() - 108.).max(100.))
+            .show(ui, details);
         ui.separator();
         ui.horizontal(|ui| {
             let cancel = ui.button("Cancel");
@@ -208,8 +254,9 @@ fn unc_volume_keeps_its_network_prefix() {
 pub fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(PANEL)
-        .corner_radius(10)
-        .inner_margin(18)
+        .stroke((1., Color32::from_rgb(44, 61, 79)))
+        .corner_radius(9)
+        .inner_margin(14)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             contents(ui);
@@ -227,26 +274,38 @@ pub fn primary(ui: &mut Ui, label: &str, enabled: bool) -> bool {
     .clicked()
 }
 
+pub fn field_name(ui: &mut Ui, label: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(107., ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(107.);
+            ui.strong(label);
+        },
+    );
+}
+
 pub fn folder(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [107., 30.],
-            egui::Label::new(RichText::new(label).strong()).halign(egui::Align::Min),
-        );
-        let space = (ui.available_width() - 106.).max(80.);
+        field_name(ui, label);
+        let space = (ui.available_width() - 98.).max(80.);
         let text = path.as_ref().map_or_else(
             || "Choose a folder".to_string(),
             |p| p.display().to_string(),
         );
-        ui.add_sized(
-            [space, 30.],
-            egui::Label::new(RichText::new(&text).color(MUTED))
-                .truncate()
-                .halign(egui::Align::Min),
-        )
-        .on_hover_text(&text);
-        if ui.button("Browse…").clicked()
+        ui.allocate_ui_with_layout(
+            egui::vec2(space, 30.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(space);
+                ui.add(egui::Label::new(RichText::new(&text).color(MUTED)).truncate())
+                    .on_hover_text(&text);
+            },
+        );
+        if ui
+            .add_sized([90., 30.], egui::Button::new("Browse…"))
+            .clicked()
             && let Some(p) = rfd::FileDialog::new().set_title(label).pick_folder()
         {
             *path = Some(p);

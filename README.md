@@ -18,7 +18,7 @@ cargo run --locked --release -p eq-launcher
 
 ## Install Titanium from scratch
 
-1. Select **New Titanium install…**. Choose **Internet Archive** for the
+1. Select **New install…** under **Install Titanium**. Choose **Internet Archive** for the
    [five-disc Titanium ZIP](https://archive.org/details/EverQuestTitanium),
    **Local ZIP…** for the same download, or **Five local ISOs…** to select
    all matching images in any order. Only use media you are authorized to
@@ -34,8 +34,9 @@ cargo run --locked --release -p eq-launcher
 5. Setup verifies and stages the full game group, including the original
    executable, then checks every file before moving the folder into place.
    No images are mounted and no programs from the media are executed.
-   Choose **Continue to Play & SSO** or **Open in installation health**. For later
-   checks open `Titanium.inventory.json` from the installation. It records
+   Choose **Continue to Play & SSO** or **Verify installed files**. For later
+   checks use **Manage files** and **Open JSON…** to open
+   `Titanium.inventory.json` from the installation. It records
    the installed bytes locally and is unsigned. Protect it from changes.
 
 The Archive download is 3,632,472,747 bytes. Allow around 10.32 GiB free
@@ -71,8 +72,10 @@ Choose a destination, then check P99 files. The launcher checks the
 [official homepage](https://www.project1999.com/) for a version link. It
 looks in its working directory for a matching `P99FilesV<number>.zip`
 and otherwise requests that version from the official site. If the site
-requires a browser, save the official ZIP in the working directory shown
-by the launcher and retry. If version discovery fails, the launcher can
+requires a browser, select **Open Project 1999 in browser**. Complete the
+site's check there. Use **Copy folder path** to save the official ZIP in
+the displayed working directory with its original name, then retry the
+check. If version discovery fails, the launcher can
 offer the highest local version with a warning. Never use a ZIP you don't
 trust. Version 62 has a built-in SHA-256 pin. For later releases the hash
 identifies the reviewed bytes and cannot establish publisher authenticity.
@@ -92,7 +95,8 @@ recovery from `.eq-launcher-p99-v*-backup-*`. Do not delete backups.
 
 ## Play and optional SSO
 
-Select your installation and open **Play & SSO…**. The original Windows
+Under **Play EverQuest**, use **Choose folder…** to open an installation.
+If a folder is already selected, use **Play & SSO…**. The original Windows
 client starts with `eqgame.exe patchme`. Linux requires system Wine.
 For an existing Rust client, choose its executable. Project 1999 is the
 default mode. A current build opens its interactive login screen using
@@ -124,7 +128,7 @@ The built-in inventory uses synthetic files. It cannot establish
 whether a real EQ installation is complete. Follow the
 [demo instructions](manifests/README.md) to create two disposable folders.
 
-1. Choose the installation folder. To start from scratch, pick an existing
+1. Open **Manage files** and choose the installation folder. For a demo, pick an existing
    empty directory. Select a profile and optional components.
 2. Choose **Verify files** for a read-only check. Add Luclin in the demo to
    see a missing zone and its shared dependency. Choose any combination of

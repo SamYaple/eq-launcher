@@ -2,6 +2,56 @@ use super::*;
 use eq_install::State;
 use std::fs;
 
+#[test]
+fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let frame = |app: &mut Launcher, size: egui::Vec2| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+        output.textures_delta.clear();
+        output
+    };
+    let visible = |out: &egui::FullOutput, label: &str| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let rect = text.visual_bounding_rect();
+                    assert!(
+                        s.clip_rect.contains_rect(rect),
+                        "{label} clipped at {rect:?}"
+                    );
+                    Some(rect.center().x)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"))
+    };
+    let mut app = Launcher::new()?;
+    let default = egui::vec2(680., 510.);
+    for size in [default, egui::vec2(585., 450.)] {
+        let out = frame(&mut app, size);
+        let play = visible(&out, "Choose folder…");
+        for label in ["New install…", "Manage files"] {
+            assert!((visible(&out, label) - play).abs() < 2.);
+        }
+    }
+    app.files = true;
+    let out = frame(&mut app, default);
+    visible(&out, "Back to launcher");
+    visible(&out, "Verify files");
+    visible(&out, "Preview repair");
+    app.files = false;
+    app.install = Some(install::Wizard::default());
+    let out = frame(&mut app, default);
+    visible(&out, "Review installation…");
+    Ok(())
+}
+
 fn render(app: &mut Launcher) {
     let ctx = egui::Context::default();
     let input = egui::RawInput {
