@@ -535,6 +535,10 @@ mod tests {
 
     #[test]
     fn current_production_pins_match_package_identity() -> Result<()> {
+        if !supported() {
+            assert!(release().is_err());
+            return Ok(());
+        }
         let current = release()?;
         let pins = approved(&current);
         assert!(RELEASE.ends_with(&format!("/v{VERSION}")));

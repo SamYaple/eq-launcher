@@ -41,6 +41,7 @@ pub fn start_managed(exe: &Path, background: bool, control: &Control<'_>) -> Res
         .lock()
         .map_err(|_| anyhow::anyhow!("Check the existing proxy window."))?;
     ensure!(!control.cancel.load(Ordering::Relaxed), "Cancelled");
+    proxy_install::require_supported()?;
     if detected()? {
         return Ok(None);
     }

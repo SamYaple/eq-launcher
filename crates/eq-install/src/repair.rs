@@ -156,7 +156,7 @@ fn parse_mount_id(info: &str) -> Result<u64> {
     id.trim().parse().context("invalid Linux mount ID")
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn check_mounts_with(
     target: &Root,
     entry: &Entry,
@@ -195,7 +195,15 @@ pub(crate) fn check_mounts(target: &Root, entry: &Entry) -> Result<()> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub(crate) fn check_mounts(target: &Root, entry: &Entry) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    check_mounts_with(target, entry, |handle| {
+        Ok(handle.as_file().metadata()?.dev())
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn check_mounts(_: &Root, _: &Entry) -> Result<()> {
     Ok(())
 }

@@ -500,7 +500,7 @@ fn publish(plan: &Plan, payload: &Path, control: &Control<'_>) -> Result<()> {
 }
 
 fn publish_new(payload: &Path, destination: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     rustix::fs::renameat_with(
         rustix::fs::CWD,
         payload,
@@ -512,8 +512,8 @@ fn publish_new(payload: &Path, destination: &Path) -> Result<()> {
     // TempPath requests a same-volume Windows move without REPLACE_EXISTING.
     // The enclosing TempDir owns the directory tree on failure.
     tempfile::TempPath::try_from_path(payload)?.persist_noclobber(destination)?;
-    #[cfg(not(any(windows, target_os = "linux")))]
-    anyhow::bail!("Scratch installation is supported on Windows and Linux");
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    anyhow::bail!("Scratch installation requires Windows, Linux or macOS");
     Ok(())
 }
 

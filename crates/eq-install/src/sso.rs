@@ -442,6 +442,7 @@ fn foreground_command(approved: &Executable) -> Result<Command> {
 /// Explicit manual handoff only. Warn before approval that the proxy can
 /// launch its configured EQ game, even when this is intended only for setup.
 pub fn open_settings(approved: &Executable) -> Result<Child> {
+    crate::proxy_install::require_supported()?;
     foreground_command(approved)?
         .spawn()
         .context("Cannot open P99 Login Proxy.")
@@ -468,6 +469,7 @@ fn background_command(exe: &Path, target: &Path, expected: &Settings) -> Result<
 /// to the proxy, even on error. Otherwise wait for user-confirmed readiness.
 /// An existing instance can show its window and exit the second process.
 pub fn start_background(exe: &Path, target: &Path, expected: &Settings) -> Result<Child> {
+    crate::proxy_install::require_supported()?;
     let _guard = START
         .lock()
         .map_err(|_| anyhow::anyhow!("Check the existing proxy window."))?;

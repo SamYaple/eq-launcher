@@ -55,7 +55,7 @@ impl Cabinet {
             ensure!(meta.file_attributes() & 0x400 == 0, "Redirected disc file");
             options.share_mode(1); // FILE_SHARE_READ
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use rustix::fs::OFlags;
             use std::os::unix::fs::OpenOptionsExt;

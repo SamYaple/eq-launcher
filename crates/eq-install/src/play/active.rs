@@ -19,7 +19,7 @@ fn classify(name: &OsStr) -> Option<Client> {
         Some(Client::Original)
     } else if client_name(name) {
         Some(Client::Native)
-    } else if cfg!(target_os = "linux")
+    } else if cfg!(any(target_os = "linux", target_os = "macos"))
         && matches!(
             name,
             "wine" | "wine64" | "wine-preloader" | "wine64-preloader"
@@ -32,9 +32,9 @@ fn classify(name: &OsStr) -> Option<Client> {
 }
 
 fn candidate(name: &OsStr) -> bool {
-    // Linux's comm field may truncate release names after the first 15 bytes.
+    // Unix process names may truncate longer release filenames.
     classify(name).is_some()
-        || (cfg!(target_os = "linux")
+        || (cfg!(any(target_os = "linux", target_os = "macos"))
             && name.to_str().is_some_and(|name| {
                 let name = name.to_ascii_lowercase();
                 name.starts_with("eq-client-") || name.starts_with("ma-client-")

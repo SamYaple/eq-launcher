@@ -16,7 +16,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod tests;
 
 const REPO: &str = "https://github.com/eq-p99-tools/eq-client/releases";
@@ -121,6 +121,7 @@ impl Preference for LastCheck {
 /// Call immediately before a desktop check. Only launch-time checks are
 /// suppressed. Record attempts, including failed requests, to avoid loops.
 pub fn begin_check(launch: bool) -> Result<bool> {
+    ma_store::host_target()?;
     begin_check_at(&root()?, launch, now()?)
 }
 

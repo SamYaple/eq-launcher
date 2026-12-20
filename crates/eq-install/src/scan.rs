@@ -45,20 +45,51 @@ fn metadata(path: &Path) -> Option<Metadata> {
     last
 }
 
-fn key(path: &str) -> String {
-    if cfg!(windows) {
+// macOS supports both case-sensitive and case-insensitive volumes. Check
+// an actual directory entry, never create a probe or follow an alias.
+#[cfg(target_os = "macos")]
+fn ignores_case(root: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let mut other = name.to_ascii_lowercase();
+        if other == name {
+            other.make_ascii_uppercase();
+        }
+        if other == name {
+            continue;
+        }
+        let Some(original) = metadata(&entry.path()) else {
+            continue;
+        };
+        if !original.is_dir() && original.nlink() != 1 {
+            continue;
+        }
+        return metadata(&root.join(other))
+            .is_some_and(|alt| (alt.dev(), alt.ino()) == (original.dev(), original.ino()));
+    }
+    false
+}
+
+fn key(path: &str, ignore_case: bool) -> String {
+    if ignore_case {
         path.to_ascii_lowercase()
     } else {
         path.to_owned()
     }
 }
 
-fn checked_key(path: &str) -> Result<String> {
+fn checked_key(path: &str, ignore_case: bool) -> Result<String> {
     ensure!(
         !path.contains(['\\', ':', '\0']) && path.split('/').all(|p| !matches!(p, "" | "." | "..")),
         "invalid selection path"
     );
-    Ok(key(path))
+    Ok(key(path, ignore_case))
 }
 
 fn classify(
@@ -154,16 +185,22 @@ fn inspect_tree(
         "inaccessible or linked installation directory"
     );
 
+    #[cfg(target_os = "macos")]
+    let ignore_case = ignores_case(&root);
+    #[cfg(not(target_os = "macos"))]
+    let ignore_case = cfg!(windows);
     let mut pending = BTreeMap::new();
     for entry in &selected.files {
         ensure!(
-            pending.insert(checked_key(&entry.path)?, entry).is_none(),
+            pending
+                .insert(checked_key(&entry.path, ignore_case)?, entry)
+                .is_none(),
             "duplicate selection path"
         );
     }
     let mut excluded = BTreeSet::new();
     for path in &selected.excluded {
-        let name = checked_key(path)?;
+        let name = checked_key(path, ignore_case)?;
         ensure!(!pending.contains_key(&name), "ambiguous selection");
         excluded.insert(name);
     }
@@ -183,7 +220,7 @@ fn inspect_tree(
             .and_then(|_| fs::read_dir(&dir).ok());
         let Some(children) = children else {
             ensure!(!prefix.is_empty(), "cannot list installation directory");
-            blocked.insert(key(&prefix));
+            blocked.insert(key(&prefix, ignore_case));
             findings.push(Finding {
                 path: prefix,
                 actual: None,
@@ -200,7 +237,7 @@ fn inspect_tree(
             } else {
                 format!("{prefix}/{}", filename.to_string_lossy())
             };
-            let name = key(&path);
+            let name = key(&path, ignore_case);
             let disk_path = child.path();
             let meta = metadata(&disk_path);
             let expected = pending.remove(&name);
@@ -294,6 +331,27 @@ mod tests {
                 progress: &|_, _| {},
             },
         )
+    }
+
+    #[test]
+    fn mixed_case_installation_uses_the_volume_spelling_rules() -> Result<()> {
+        let tmp = tempdir()?;
+        let root = tmp.path();
+        fs::write(root.join("EQGAME.EXE"), b"abc")?;
+        let result = scan(root, &["eqgame.exe"])?;
+        let selected = result
+            .findings
+            .iter()
+            .find(|f| f.path == "eqgame.exe")
+            .unwrap();
+        let expected =
+            if cfg!(any(windows, target_os = "macos")) && root.join("eqgame.exe").exists() {
+                State::Verified
+            } else {
+                State::Missing
+            };
+        assert_eq!(selected.state, expected);
+        Ok(())
     }
 
     #[test]

@@ -258,9 +258,27 @@ fn system_wine() -> Result<PathBuf> {
         .context("Install Wine in /usr/bin or /usr/local/bin to launch eqgame.exe")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn system_wine() -> Result<PathBuf> {
-    anyhow::bail!("The original client requires Windows or Linux with Wine")
+    // A Finder launch need not inherit Homebrew's PATH. Resolve only fixed
+    // Wine locations, then use the same executable snapshot as on Linux.
+    [
+        "/Applications/Wine Stable.app/Contents/Resources/wine/bin/wine",
+        "/Applications/Wine Stable.app/Contents/Resources/wine/bin/wine64",
+        "/opt/homebrew/bin/wine",
+        "/usr/local/bin/wine",
+        "/opt/homebrew/bin/wine64",
+        "/usr/local/bin/wine64",
+    ]
+    .into_iter()
+    .filter_map(|candidate| fs::canonicalize(candidate).ok())
+    .find(|path| path.is_file())
+    .context("Install Wine with 32-bit Windows app support in Applications or via Homebrew to launch eqgame.exe.")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn system_wine() -> Result<PathBuf> {
+    anyhow::bail!("Titanium requires Windows, Linux with Wine or macOS with Wine")
 }
 
 fn prepare(
@@ -595,7 +613,7 @@ fn main() {
         } else {
             fs::write(&game, b"fixture").unwrap();
         }
-        // The recorder substitutes for Wine on Linux. No real Wine or game
+        // The recorder substitutes for Wine on Unix. No real Wine or game
         // process is needed, even on a host where Wine is installed.
         let original = prepare(&root, None, None, || Ok(client.clone())).unwrap();
         assert!(launch(&original).unwrap().wait().unwrap().success());

@@ -50,10 +50,13 @@ fn independent_command(exe: &Path) -> std::process::Command {
 
 /// Per-user settings shared by the desktop and command-line tools.
 pub fn config_dir() -> Result<std::path::PathBuf> {
+    #[cfg(not(target_os = "macos"))]
     use std::path::PathBuf;
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let base = std::env::home_dir().map(|p| p.join("Library/Application Support"));
+    #[cfg(not(any(windows, target_os = "macos")))]
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -62,6 +65,25 @@ pub fn config_dir() -> Result<std::path::PathBuf> {
         .filter(|p| p.is_absolute())
         .ok_or_else(|| anyhow::anyhow!("No user settings directory"))?
         .join("eq-launcher"))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_uses_application_support_without_foreign_releases() -> Result<()> {
+    let base = config_dir()?;
+    assert!(base.is_absolute() && base.ends_with("Library/Application Support/eq-launcher"));
+    assert!(!proxy_install::supported());
+    assert!(ma_store::host_target().is_err());
+    assert!(!ma_update::configured() && !ma_update::signed_updates_available());
+    let folder = tempfile::tempdir()?;
+    let control = Control {
+        cancel: &AtomicBool::new(false),
+        progress: &|_, _| {},
+    };
+    assert!(proxy_install::managed(folder.path(), 0, &control).is_err());
+    assert!(proxy_install::existing(folder.path(), &control).is_err());
+    assert!(std::fs::read_dir(folder.path())?.next().is_none());
+    Ok(())
 }
 
 pub fn transfer_settings_path() -> Result<std::path::PathBuf> {

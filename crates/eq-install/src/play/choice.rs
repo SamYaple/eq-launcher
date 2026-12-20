@@ -58,6 +58,8 @@ pub(super) fn client_name(name: &str) -> bool {
     let version = version
         .strip_suffix("-x86_64-pc-windows-msvc")
         .or_else(|| version.strip_suffix("-x86_64-unknown-linux-gnu"))
+        .or_else(|| version.strip_suffix("-aarch64-apple-darwin"))
+        .or_else(|| version.strip_suffix("-x86_64-apple-darwin"))
         .unwrap_or(version);
     semver::Version::parse(version).is_ok()
 }

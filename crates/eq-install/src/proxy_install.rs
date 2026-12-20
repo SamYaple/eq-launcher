@@ -51,11 +51,24 @@ pub fn executable_name() -> &'static str {
     }
 }
 
-fn release() -> Result<Release> {
+/// Only these targets have an approved portable proxy release.
+pub const fn supported() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        any(windows, target_os = "linux")
+    ))
+}
+
+pub(crate) fn require_supported() -> Result<()> {
     ensure!(
-        cfg!(target_arch = "x86_64"),
-        "The proxy requires x86-64 Windows or Linux"
+        supported(),
+        "P99 Login Proxy requires x86-64 Windows or Linux"
     );
+    Ok(())
+}
+
+fn release() -> Result<Release> {
+    require_supported()?;
     if cfg!(windows) {
         Ok(Release {
             package: Asset {
@@ -168,6 +181,7 @@ fn check_local_size(path: &Path, name: &str, size: u64) -> Result<()> {
 /// Missing files return None. Unknown binaries require online qualification
 /// via managed(). This function never downloads, installs or alters settings.
 pub fn existing(destination: &Path, control: &Control<'_>) -> Result<Option<PathBuf>> {
+    require_supported()?;
     active(control)?;
     space::existing_directory(destination)?;
     match fs::symlink_metadata(destination.join(executable_name())) {
@@ -354,7 +368,7 @@ fn unpack(
 }
 
 fn publish(payload: &Path, destination: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     rustix::fs::renameat_with(
         rustix::fs::CWD,
         payload,
@@ -364,8 +378,8 @@ fn publish(payload: &Path, destination: &Path) -> Result<()> {
     )?;
     #[cfg(windows)]
     tempfile::TempPath::try_from_path(payload)?.persist_noclobber(destination)?;
-    #[cfg(not(any(windows, target_os = "linux")))]
-    anyhow::bail!("Proxy installation requires Windows or Linux");
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    anyhow::bail!("Cannot publish a new installation on this platform");
     Ok(())
 }
 

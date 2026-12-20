@@ -459,6 +459,7 @@ pub fn managed(
     max_download_mb_per_sec: u32,
     control: &Control<'_>,
 ) -> Result<PathBuf> {
+    require_supported()?;
     let dest = Destination::open(destination, control)?;
     if dest.previous.is_some()
         && let Ok(Some(exe)) = existing(destination, control)
@@ -504,5 +505,5 @@ pub fn managed(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod tests;

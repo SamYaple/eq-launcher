@@ -93,8 +93,12 @@ pub(super) fn budget(plan: &Plan) -> Result<Vec<VolumeBudget>> {
 }
 
 fn sync_dir(path: &Path) -> Result<()> {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     File::open(path)?.sync_all()?;
+    // std::fs::File::sync_all uses Apple's F_FULLFSYNC even on directories.
+    // Keep full sync for file data, but use fsync for directory entries.
+    #[cfg(target_os = "macos")]
+    rustix::fs::fsync(File::open(path)?)?;
     #[cfg(not(unix))]
     let _ = path;
     Ok(())

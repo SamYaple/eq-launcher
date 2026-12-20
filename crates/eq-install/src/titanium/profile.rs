@@ -56,13 +56,18 @@ fn required(bytes: &[u8]) -> Result<(Profile, Vec<Entry>)> {
 /// Validate the selected Play mode immediately before handoff. A missing
 /// inventory is an unmanaged local installation, with no compatibility claim.
 pub fn check_launch(root: &Path, mode: Option<NativeMode>, proxy: bool) -> Result<()> {
-    if mode.is_some() {
-        crate::ma_store::host_target()?;
-    } else {
+    if proxy || matches!(mode, Some(NativeMode::Proxy(_))) {
+        crate::proxy_install::require_supported()?;
+    }
+    if mode.is_none() {
         ensure!(
-            cfg!(any(windows, target_os = "linux")),
-            "Titanium requires Windows or Linux with Wine"
+            cfg!(any(windows, target_os = "linux", target_os = "macos")),
+            "Titanium requires Windows, Linux with Wine or macOS with Wine"
         );
+    } else if !cfg!(target_os = "macos") {
+        // macOS can use a manually selected native binary. There is no
+        // managed macOS release, so its updater remains unavailable.
+        crate::ma_store::host_target()?;
     }
     ensure!(
         !(proxy && matches!(mode, Some(NativeMode::Offline))),
@@ -127,7 +132,10 @@ mod tests {
         fs::write(root.join("DSETUP.DLL"), b"abc")?;
         assert!(check_launch(root, Some(NativeMode::P99), false).is_err());
         fs::write(root.join("spells_us.txt"), b"abc")?;
-        check_launch(root, None, true)?;
+        assert_eq!(
+            check_launch(root, None, true).is_ok(),
+            crate::proxy_install::supported()
+        );
         check_launch(root, Some(NativeMode::P99), false)?;
         assert!(check_launch(root, Some(NativeMode::Offline), true).is_err());
         Ok(())

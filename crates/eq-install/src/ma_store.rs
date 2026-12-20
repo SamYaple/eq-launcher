@@ -25,7 +25,7 @@ pub fn host_target() -> Result<&'static str> {
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Ok("x86_64-unknown-linux-gnu")
     } else {
-        anyhow::bail!("MA Client requires x86-64 Windows or Linux")
+        anyhow::bail!("Managed MA Client downloads require x86-64 Windows or Linux")
     }
 }
 
