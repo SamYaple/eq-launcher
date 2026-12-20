@@ -1,4 +1,4 @@
-//! The pinned manifest defines visible options. Catalog membership determines
+//! The authenticated manifest defines visible options. Catalog membership determines
 //! which public swarms are needed, independently of the UI component names.
 use crate::Catalog;
 use anyhow::{Context, Result, ensure};
@@ -9,20 +9,30 @@ use eq_install::{
         torrent::{self, remote::Source},
     },
     transfers::{self, Settings},
+    trust::data,
 };
 use eq_torrent::layers::{self, Release};
-use std::{net::SocketAddr, path::Path};
+use std::{net::SocketAddr, path::Path, sync::Arc};
 
 pub const NAME: &str = "Zones & packs";
 
-#[derive(Clone, Copy, Debug)]
-pub struct Bundle {
-    manifest: &'static [u8],
-    pin: &'static str,
-    files: &'static [(&'static str, &'static [u8])],
+#[derive(Clone, Debug)]
+pub enum Bundle {
+    #[allow(dead_code, reason = "Only configured private builds embed a bundle")]
+    Builtin {
+        manifest: &'static [u8],
+        pin: &'static str,
+        files: &'static [(&'static str, &'static [u8])],
+    },
+    Signed(Arc<data::Release>),
 }
 
-pub const BUNDLE: Option<Bundle> = include!(concat!(env!("OUT_DIR"), "/bundle.rs"));
+pub const BUNDLE: Option<Bundle> = {
+    // build.rs emits None or Some(Bundle { ... }) for the embedded pins.
+    #[allow(unused_imports)]
+    use self::Bundle::Builtin as Bundle;
+    include!(concat!(env!("OUT_DIR"), "/bundle.rs"))
+};
 
 // A private test build can reach its seed even when the router cannot
 // reflect connections back to the seed's external address. Never accept
@@ -50,22 +60,49 @@ pub struct Preview {
 impl Bundle {
     #[cfg(test)]
     pub(crate) fn test_only() -> Self {
-        Self {
+        Self::Builtin {
             manifest: include_bytes!("../../../manifests/demo.json"),
             pin: "",
             files: &[],
         }
     }
 
+    pub fn signed(release: data::Release) -> Self {
+        Self::Signed(Arc::new(release))
+    }
+
+    pub fn revision_label(&self) -> Option<String> {
+        let Self::Signed(release) = self else {
+            return None;
+        };
+        let status = if release.is_cached() {
+            "Cached"
+        } else {
+            "Verified"
+        };
+        Some(format!(
+            "{status} v{} · {}",
+            release.version(),
+            release.revision()
+        ))
+    }
+
+    pub fn warning(&self) -> Option<&str> {
+        match self {
+            Self::Builtin { .. } => None,
+            Self::Signed(release) => release.warning(),
+        }
+    }
+
     pub fn seed(
-        self,
+        &self,
         root: &Path,
         settings: Settings,
         control: &Control<'_>,
         ready: impl Fn(usize),
     ) -> Result<()> {
         let release = self.release(control)?;
-        let source = Source::Bundled(self.files);
+        let source = self.source();
         release.seed_public(
             root,
             settings,
@@ -75,17 +112,45 @@ impl Bundle {
         )
     }
 
-    pub fn inventory(self) -> Result<Catalog> {
-        Catalog::load(self.manifest.to_vec(), NAME.into())
+    pub fn inventory(&self) -> Result<Catalog> {
+        let manifest = match self {
+            Self::Builtin { manifest, .. } => *manifest,
+            Self::Signed(release) => release.manifest(),
+        };
+        Catalog::load(manifest.to_vec(), NAME.into())
     }
 
-    fn release(self, control: &Control<'_>) -> Result<Release> {
-        let data = Source::Bundled(self.files).catalog(self.pin, Settings::default(), control)?;
-        Release::authenticate(&data, self.pin)
+    fn source(&self) -> Source {
+        match self {
+            Self::Builtin { files, .. } => Source::Bundled(files),
+            Self::Signed(release) => release.source().clone(),
+        }
+    }
+
+    // Always recheck the exact release associated with a preview. A newer
+    // cache entry requires a new review, never silent substitution.
+    pub fn recheck(&self, control: &Control<'_>) -> Result<()> {
+        if let Self::Signed(release) = self {
+            release.recheck(control)?;
+        }
+        Ok(())
+    }
+
+    fn release(&self, control: &Control<'_>) -> Result<Release> {
+        self.recheck(control)?;
+        match self {
+            Self::Builtin { pin, .. } => {
+                let data = self.source().catalog(pin, Settings::default(), control)?;
+                Release::authenticate(&data, pin)
+            }
+            Self::Signed(release) => {
+                Release::authenticate(release.catalog(), release.catalog_sha256())
+            }
+        }
     }
 
     pub fn preview(
-        self,
+        &self,
         root: &Path,
         staging: &Path,
         selected: &Selection,
@@ -122,7 +187,7 @@ impl Bundle {
             names,
             settings,
             peer: lan_peer(option_env!("EQ_REPAIR_LAN_PEER"))?,
-            bundle: self,
+            bundle: self.clone(),
         })
     }
 }
@@ -137,19 +202,22 @@ impl Preview {
             progress: &|_, _| {},
         };
         let release = self.bundle.release(&quiet)?;
-        let data = Source::Bundled(self.bundle.files).selected(
+        let data = self.bundle.source().selected(
             release.catalog(),
             self.plan.additions(),
             settings,
             &quiet,
         )?;
         ensure!(data.len() == self.layers, "Layer selection changed");
+        self.bundle.recheck(&quiet)?;
         let verified = release.prepare_public(&self.plan, settings, control, |layer| {
             Ok(layers::Source {
                 metainfo: data.get(layer.id()).context("Missing torrent")?,
                 peers,
             })
         })?;
+        // A long transfer can outlive its signed authorization.
+        self.bundle.recheck(&quiet)?;
         repair::apply(verified.plan(), control)
     }
 }
@@ -177,17 +245,40 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_catalog_stops_seeding_before_discovery() -> Result<()> {
+        let bundle = Bundle::Builtin {
+            manifest: include_bytes!("../../../manifests/demo.json"),
+            pin: "caa32be37f297407c5a8efba3696c397bef7819404398f8854d72d9273ccc903",
+            files: &[("catalog.json", b"tampered")],
+        };
+        assert!(bundle.revision_label().is_none() && bundle.warning().is_none());
+        let dir = tempfile::tempdir()?;
+        let control = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        };
+        let error = bundle
+            .seed(dir.path(), Settings::default(), &control, |_| {
+                panic!("Invalid metadata cannot start a swarm")
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("SHA-256 mismatch"));
+        assert!(dir.path().read_dir()?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn preview_needs_confirmation_and_never_opens_peers() -> Result<()> {
         // No .torrent file is present, even though the selection has a match.
         const INDEX:&[u8]=br#"{"schema":1,"layers":[{"id":"base","version":"1","torrent":"base.torrent","sha256":"1111111111111111111111111111111111111111111111111111111111111111","infohash":"2222222222222222222222222222222222222222","files":[{"path":"classic.dat","component":"titanium","kind":"required","size":11,"sha256":"518e652f2e96cb49796457ebc8cfdc9e4f1fff2790162684c6d53465498dc1cd"}]}]}"#;
-        let bundle = Bundle {
+        let bundle = Bundle::Builtin {
             manifest: include_bytes!("../../../manifests/demo.json"),
             pin: "caa32be37f297407c5a8efba3696c397bef7819404398f8854d72d9273ccc903",
             files: &[("catalog.json", INDEX)],
         };
         let dir = tempfile::tempdir()?;
         let mut app = crate::Launcher::new()?;
-        app.enable_torrents(Some(bundle))?;
+        app.enable_torrents(Some(bundle.clone()))?;
         app.set_inventory(dir.path());
         app.target = Some(dir.path().to_owned());
         app.start(crate::Request::PreviewTorrent(bundle));
@@ -203,6 +294,12 @@ mod tests {
         assert_eq!(preview.names, ["base"]);
         assert_eq!(preview.plan.additions().len(), 1);
         assert_eq!(preview.plan.unresolved().len(), 1);
+        let control = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        };
+        let error = preview.apply(&control).unwrap_err();
+        assert!(error.to_string().contains("Missing bundled metadata"));
         app.answer_confirmation(true);
         assert!(app.job.is_none());
         app.request_confirmation();

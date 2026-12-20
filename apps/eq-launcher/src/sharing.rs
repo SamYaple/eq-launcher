@@ -117,6 +117,14 @@ impl Sharing {
         self.pending = self.enabled;
     }
 
+    /// Replace the authenticated release without changing this folder's
+    /// consent or any draft in the seeding dialog. Wait for the previous
+    /// worker to finish before starting the new one.
+    pub fn set_bundle(&mut self, bundle: Bundle) {
+        self.bundle = bundle;
+        self.refresh();
+    }
+
     fn answer(&mut self, save: bool) {
         let Some(choice) = self.draft.take() else {
             return;
@@ -187,7 +195,7 @@ impl Sharing {
         if !busy && self.pending && self.enabled && self.worker.is_none() {
             self.pending = false;
             self.error = None;
-            match Worker::start(self.file.clone(), self.root.clone(), self.bundle) {
+            match Worker::start(self.file.clone(), self.root.clone(), self.bundle.clone()) {
                 Ok(worker) => {
                     self.status = "Checking files before sharing".into();
                     self.worker = Some(worker);
@@ -258,6 +266,36 @@ mod tests {
         let mut app = Launcher::startup(Ok(path.to_owned()))?;
         app.enable_torrents(Some(Bundle::test_only()))?;
         Ok(app)
+    }
+
+    #[test]
+    fn swapping_release_stops_the_old_worker_without_changing_consent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("preferences/installation.json");
+        let root = dir.path().join("EverQuest");
+        fs::create_dir(&root)?;
+        let mut sharing = Sharing::open(&file, &root, Bundle::test_only(), true);
+        sharing.set_bundle(Bundle::test_only());
+        assert_eq!(sharing.draft, Some(true));
+        assert!(!sharing.pending && !sharing.enabled && !sharing.file.exists());
+        sharing.answer(true);
+        sharing.edit();
+        sharing.draft = Some(false);
+        let stop = Arc::new(AtomicBool::new(false));
+        sharing.worker = Some(Worker {
+            stop: stop.clone(),
+            layers: Arc::new(AtomicUsize::new(1)),
+            task: thread::spawn(|| Ok(())),
+        });
+        sharing.set_bundle(Bundle::test_only());
+        assert!(stop.load(Ordering::Acquire) && sharing.pending);
+        assert_eq!(sharing.draft, Some(false));
+        assert_eq!(seeding::load(&sharing.file, &root)?, Some(true));
+        sharing.answer(true);
+        sharing.set_bundle(Bundle::test_only());
+        assert!(!sharing.enabled && !sharing.pending);
+        assert_eq!(seeding::load(&sharing.file, &root)?, Some(false));
+        Ok(())
     }
 
     #[test]
