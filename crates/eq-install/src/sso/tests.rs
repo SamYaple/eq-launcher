@@ -263,3 +263,32 @@ fn route_matches_reviewed_endpoint_and_v201_bind_defaults() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn game_endpoint_uses_only_an_unambiguous_loopback_eqhost() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.target.join("eqhost.txt");
+    assert!(game_endpoint(&f.target).is_err());
+    for (host, expected) in [
+        ("LOCALHOST:6998", "127.0.0.1:6998"),
+        ("127.0.0.2:7060", "127.0.0.2:7060"),
+    ] {
+        fs::write(&path, format!("[LoginServer]\r\nHost={host}\r\n"))?;
+        assert_eq!(game_endpoint(&f.target)?, expected.parse::<SocketAddrV4>()?);
+    }
+    assert!(!f.exe.with_file_name("proxyconfig.ini").exists());
+    for host in [
+        "127.0.0.1:0",
+        "localhost:65536",
+        "localhost:+6998",
+        "localhost:06998",
+        "0.0.0.0:6998",
+        "example.invalid:6998",
+        "192.0.2.1:6998",
+        "localhost:6998\nHost=localhost:6998",
+    ] {
+        fs::write(&path, format!("[LoginServer]\nHost={host}"))?;
+        assert!(game_endpoint(&f.target).is_err(), "{host}");
+    }
+    Ok(())
+}

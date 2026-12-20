@@ -6,7 +6,7 @@ use eframe::egui::{self, Ui};
 use eq_install::{
     Control,
     ma_store::Asset,
-    ma_update::{self, Plan, UpdateMode},
+    ma_update::{self, Plan},
 };
 use std::{
     path::PathBuf,
@@ -21,7 +21,6 @@ use std::{
 struct Local {
     current: Result<Option<(Asset, PathBuf)>>,
     previous: Option<Asset>,
-    mode: Option<UpdateMode>,
 }
 
 impl Local {
@@ -35,18 +34,85 @@ impl Local {
         Ok(Self {
             current,
             previous: ma_update::previous()?,
-            // An unreadable preference must never prevent local use.
-            mode: ma_update::update_mode().ok(),
         })
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Trigger {
+    Startup,
+    Switch,
+    Launch,
+}
+
+pub(super) enum Action {
+    Stay,
+    Close,
+    Select(PathBuf, bool),
+    Managed(PathBuf, Trigger, Option<String>),
+    Error(String),
+}
+
+struct Offer {
+    plan: Plan,
+    installed: (Asset, PathBuf),
+}
+
 enum Outcome {
     Local(Local),
-    Checked(Box<Plan>),
+    Update(Box<Offer>),
     Selected(PathBuf),
+    Existing(PathBuf, Option<String>),
     Skip,
-    Notice(String),
+}
+
+// Verify the local executable before touching the check timestamp. A failed
+// release check must never authorize an unverified client or a new install.
+fn check(
+    trigger: Trigger,
+    installed: Option<(Asset, PathBuf)>,
+    control: &Control<'_>,
+    request: impl FnOnce() -> Result<Option<Plan>>,
+) -> Result<Outcome> {
+    if installed.is_none() {
+        match trigger {
+            Trigger::Startup => return Ok(Outcome::Skip),
+            Trigger::Launch => anyhow::bail!("Select MA Client to install it first."),
+            Trigger::Switch => (),
+        }
+    }
+    ensure!(
+        !control.cancel.load(Ordering::Relaxed),
+        "Operation cancelled."
+    );
+    let result = request();
+    ensure!(
+        !control.cancel.load(Ordering::Relaxed),
+        "Operation cancelled."
+    );
+    let Some(installed) = installed else {
+        let plan = result?.ok_or_else(|| anyhow::anyhow!("MA Client check was skipped."))?;
+        ensure!(
+            plan.is_first_install(),
+            "Installed MA Client changed. Select it again."
+        );
+        return ma_update::install(&plan, control).map(Outcome::Selected);
+    };
+    match result {
+        Ok(Some(plan)) if plan.can_auto_update() => {
+            Ok(Outcome::Update(Box::new(Offer { plan, installed })))
+        }
+        Ok(None) => Ok(Outcome::Existing(installed.1, None)),
+        Ok(Some(plan)) if plan.is_current() => Ok(Outcome::Existing(installed.1, None)),
+        Ok(Some(_)) => anyhow::bail!("MA Client changed. Select it again."),
+        Err(error) => Ok(Outcome::Existing(
+            installed.1,
+            Some(format!(
+                "Using installed MA Client {}. Update check failed. {error:#}",
+                installed.0.release
+            )),
+        )),
+    }
 }
 
 struct Job {
@@ -130,120 +196,140 @@ impl Drop for Job {
     }
 }
 
-/// A startup check is disposable. Only the idle Play screen can
-/// promote a completed check to an install. Never switch the user's client.
-pub(super) struct Auto {
-    job: Job,
-    pub(super) installing: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Answer {
+    Cancel,
+    Keep,
+    Update,
 }
 
-impl Auto {
-    pub(super) fn start() -> Option<Self> {
-        if !ma_update::signed_updates_available() {
-            return None;
+fn prompt(
+    ctx: &egui::Context,
+    trigger: Trigger,
+    current: &str,
+    release: &str,
+    size: u64,
+    notes: &str,
+) -> Option<Answer> {
+    let launch = trigger == Trigger::Launch;
+    let id = egui::Id::new("ma-update");
+    let opening = ctx.memory(|mem| mem.top_modal_layer().is_none_or(|layer| layer.id != id));
+    let modal = egui::Modal::new(id).show(ctx, |ui| {
+        ui.set_width(440.);
+        ui.heading(format!("Update MA Client to {release}?"));
+        ui.label(format!(
+            "Installed {current}  ·  Download {:.1} MiB",
+            size as f64 / 1048576.
+        ));
+        if !notes.is_empty() {
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 200.).max(60.))
+                .show(ui, |ui| {
+                    ui.label(notes);
+                });
         }
-        let job = Job::start("Checking for MA Client updates…", |control| {
-            let mode = ma_update::update_mode()?;
-            if mode == UpdateMode::Manual || ma_update::current(control)?.is_none() {
-                return Ok(Outcome::Skip);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            let cancel = ui.button("Cancel");
+            if opening {
+                cancel.request_focus();
             }
-            let plan = ma_update::check(control)?;
-            if !plan.can_auto_update() || ma_update::update_mode()? != mode {
-                return Ok(Outcome::Skip);
+            let keep = ui.button(if launch {
+                "Launch installed version"
+            } else {
+                "Keep installed version"
+            });
+            let update = ui.button(if launch {
+                "Update and launch"
+            } else {
+                "Update"
+            });
+            if cancel.clicked() {
+                Some(Answer::Cancel)
+            } else if keep.clicked() && !keep.double_clicked() && !keep.triple_clicked() {
+                Some(Answer::Keep)
+            } else if update.clicked() && !update.double_clicked() && !update.triple_clicked() {
+                Some(Answer::Update)
+            } else {
+                None
             }
-            Ok(match mode {
-                UpdateMode::Manual => Outcome::Skip,
-                UpdateMode::Notify => Outcome::Notice(plan.release().to_owned()),
-                UpdateMode::Automatic => Outcome::Checked(Box::new(plan)),
-            })
         })
-        .ok()?;
-        Some(Self {
-            job,
-            installing: false,
-        })
+        .inner
+    });
+    if modal.should_close()
+        || ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested())
+    {
+        Some(Answer::Cancel)
+    } else if modal.is_top_modal && !modal.any_popup_open {
+        modal.inner
+    } else {
+        None
     }
-
-    /// Consume the worker when complete or when Play becomes busy.
-    pub(super) fn finished(
-        &mut self,
-        ctx: &egui::Context,
-        idle: bool,
-        selected: Option<&mut Option<PathBuf>>,
-        message: &mut Option<String>,
-    ) -> bool {
-        if !self.installing && !idle {
-            return true;
-        }
-        let Some(result) = self.job.poll(ctx) else {
-            return false;
-        };
-        if let Ok(Outcome::Notice(version)) = &result {
-            let text = format!(
-                "MA Client {version} is available. Open MA Client and check for updates to review it."
-            );
-            match message {
-                Some(current) => current.push_str(&format!("\n{text}")),
-                None => *message = Some(text),
-            }
-        }
-        if let Ok(Outcome::Selected(path)) = &result
-            && let Some(current) = selected
-        {
-            *current = Some(path.clone());
-        }
-        if let Ok(Outcome::Checked(plan)) = result
-            && !plan.is_current()
-            && plan.can_auto_update()
-            && let Ok(job) = Job::start("Updating MA Client…", move |control| {
-                ma_update::install_automatic(&plan, control).map(Outcome::Selected)
-            })
-        {
-            self.installing = true;
-            self.job = job;
-            return false;
-        }
-        true
-    }
-
-    pub(super) fn draw(&self, ui: &mut Ui) {
-        if self.installing {
-            self.job.draw(ui);
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Review {
-    Install,
-    Rollback,
 }
 
 #[derive(Default)]
 pub(super) struct Dialog {
+    // None is the advanced local selection and recovery dialog.
+    trigger: Option<Trigger>,
     local: Option<Local>,
-    plan: Option<Box<Plan>>,
-    review: Option<Review>,
+    offer: Option<Box<Offer>>,
+    rollback: bool,
     job: Option<Job>,
     error: Option<String>,
-}
-
-pub(super) enum Action {
-    Stay,
-    Close,
-    Select(PathBuf, bool),
 }
 
 impl Dialog {
     pub(super) fn open() -> Self {
         let mut dialog = Self::default();
-        dialog.start(Job::start("Verifying installed MA Client…", |control| {
+        dialog.begin(Job::start("Verifying installed MA Client…", |control| {
             Local::read(control).map(Outcome::Local)
         }));
         dialog
     }
 
-    fn start(&mut self, result: Result<Job>) {
+    pub(super) fn start(trigger: Trigger) -> Self {
+        let mut dialog = Self {
+            trigger: Some(trigger),
+            ..Self::default()
+        };
+        let title = if trigger == Trigger::Switch {
+            "Setting up MA Client…"
+        } else {
+            "Checking MA Client…"
+        };
+        dialog.begin(Job::start(title, move |control| {
+            let installed = ma_update::current(control)?;
+            check(trigger, installed, control, || {
+                if !ma_update::begin_check(trigger == Trigger::Launch)? {
+                    return Ok(None);
+                }
+                ma_update::check(control).map(Some)
+            })
+        }));
+        dialog
+    }
+
+    // Checking in the background never takes focus, installs or changes
+    // selection. Only a signed upgrade needs a foreground decision.
+    pub(super) fn startup_pending(&mut self, ctx: &egui::Context) -> bool {
+        let Some(job) = &self.job else { return false };
+        let Some(result) = job.poll(ctx) else {
+            return true;
+        };
+        if !job.cancel.load(Ordering::Relaxed)
+            && let Ok(Outcome::Update(offer)) = result
+        {
+            self.offer = Some(offer);
+        }
+        self.job = None;
+        false
+    }
+
+    pub(super) fn has_offer(&self) -> bool {
+        self.offer.is_some()
+    }
+
+    fn begin(&mut self, result: Result<Job>) {
         self.error = None;
         match result {
             Ok(job) => self.job = Some(job),
@@ -251,70 +337,61 @@ impl Dialog {
         }
     }
 
-    fn answer(&mut self, approved: bool) {
-        let Some(review) = self.review.take() else {
-            return;
+    fn review(&mut self, ctx: &egui::Context, trigger: Trigger) -> Action {
+        let Some(offer) = &self.offer else {
+            return Action::Close;
         };
-        if !approved {
-            return;
-        }
-        match review {
-            Review::Install => {
-                if let Some(plan) = self.plan.take()
-                    && !plan.is_current()
-                {
-                    self.start(Job::start("Installing MA Client…", move |control| {
-                        ma_update::install(&plan, control).map(Outcome::Selected)
-                    }));
-                }
-            }
-            Review::Rollback => {
-                self.plan = None;
-                let Some(expected) = self.local.as_ref().and_then(|l| l.previous.clone()) else {
-                    return;
-                };
-                self.start(Job::start(
-                    "Restoring previous MA Client…",
-                    move |control| {
-                        ensure!(
-                            ma_update::previous()?.as_ref() == Some(&expected),
-                            "The previous release changed. Reopen MA Client to review it again."
-                        );
-                        ma_update::rollback(control).map(Outcome::Selected)
-                    },
-                ));
+        let plan = &offer.plan;
+        let Some(answer) = prompt(
+            ctx,
+            trigger,
+            &offer.installed.0.release,
+            plan.release(),
+            plan.size(),
+            plan.notes(),
+        ) else {
+            return Action::Stay;
+        };
+        let offer = self.offer.take().unwrap();
+        match answer {
+            Answer::Cancel => Action::Close,
+            Answer::Keep => Action::Managed(offer.installed.1, trigger, None),
+            Answer::Update => {
+                self.begin(Job::start("Updating MA Client…", move |control| {
+                    ma_update::install(&offer.plan, control).map(Outcome::Selected)
+                }));
+                ctx.request_repaint();
+                Action::Stay
             }
         }
     }
 
-    fn confirm(&mut self, ctx: &egui::Context, review: Review) {
-        let choice = match review {
-            Review::Install => confirmation(ctx, "Install MA Client", |ui| {
-                let Some(plan) = &self.plan else { return };
-                ui.heading(format!("Install MA Client {}?", plan.release()));
-                ui.label(format!(
-                    "Download and verify {:.1} MiB from GitHub.",
-                    plan.size() as f64 / 1048576.
-                ));
-                if !plan.notes().is_empty() {
-                    ui.label(plan.notes());
-                }
-                ui.colored_label(
-                    MUTED,
-                    "Installation selects this client. Only Launch EQ starts the game.",
-                );
-            }),
-            Review::Rollback => confirmation(ctx, "Restore previous version", |ui| {
-                ui.heading("Roll back MA Client?");
-                if let Some(previous) = self.local.as_ref().and_then(|l| l.previous.as_ref()) {
-                    ui.label(format!(
-                        "Verify and select version {}. Automatic updates will be turned off.",
-                        previous.release
-                    ));
-                }
-            }),
+    fn answer(&mut self, approved: bool) {
+        if !std::mem::take(&mut self.rollback) || !approved {
+            return;
+        }
+        let Some(expected) = self.local.as_ref().and_then(|l| l.previous.clone()) else {
+            return;
         };
-        if let Some(yes) = choice {
+        self.begin(Job::start(
+            "Restoring previous MA Client…",
+            move |control| {
+                ensure!(
+                    ma_update::previous()?.as_ref() == Some(&expected),
+                    "The previous release changed. Reopen MA Client to review it again."
+                );
+                ma_update::rollback(control).map(Outcome::Selected)
+            },
+        ));
+    }
+
+    fn confirm(&mut self, ctx: &egui::Context) {
+        if let Some(yes) = confirmation(ctx, "Restore previous version", |ui| {
+            ui.heading("Roll back MA Client?");
+            if let Some(previous) = self.local.as_ref().and_then(|l| l.previous.as_ref()) {
+                ui.label(format!("Verify and select version {}.", previous.release));
+            }
+        }) {
             self.answer(yes);
             ctx.request_repaint();
         }
@@ -325,7 +402,6 @@ impl Dialog {
             return Action::Close;
         }
         ui.heading("MA Client");
-        let configured = ma_update::configured();
         if let Some(local) = &self.local
             && !matches!(local.current, Ok(None))
         {
@@ -351,71 +427,12 @@ impl Dialog {
                         .button(format!("Roll back to {}", previous.release))
                         .clicked()
                 {
-                    self.review = Some(Review::Rollback);
+                    self.rollback = true;
                 }
             });
             if let Some(path) = selected {
                 return Action::Select(path, true);
             }
-        }
-        if let Some(local) = &mut self.local
-            && matches!(local.current, Ok(Some(_)))
-        {
-            if let Some(mut mode) = local.mode {
-                let signed = ma_update::signed_updates_available();
-                if signed || mode != UpdateMode::Manual {
-                    ui.label("Signed updates on startup");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.radio_value(&mut mode, UpdateMode::Manual, "Manual checks only");
-                        ui.add_enabled_ui(signed, |ui| {
-                            ui.radio_value(&mut mode, UpdateMode::Notify, "Notify only");
-                            ui.radio_value(
-                                &mut mode,
-                                UpdateMode::Automatic,
-                                "Install automatically",
-                            );
-                        });
-                    });
-                    if Some(mode) != local.mode {
-                        match ma_update::set_update_mode(mode) {
-                            Ok(()) => {
-                                local.mode = Some(mode);
-                                self.error = None;
-                            }
-                            Err(error) => self.error = Some(format!("{error:#}")),
-                        }
-                    }
-                }
-            } else {
-                ui.colored_label(GOLD, "Could not read automatic update preferences.");
-            }
-            ui.separator();
-        }
-        if configured {
-            let check = if self
-                .local
-                .as_ref()
-                .is_some_and(|local| matches!(local.current, Ok(Some(_))))
-            {
-                "Check for updates"
-            } else {
-                "Check available download"
-            };
-            if ui.button(check).clicked() {
-                self.plan = None;
-                self.start(Job::start("Checking MA Client releases…", |control| {
-                    Ok(Outcome::Checked(Box::new(ma_update::check(control)?)))
-                }));
-            }
-            if let Some(plan) = &self.plan {
-                if plan.is_current() {
-                    ui.colored_label(MINT, format!("Version {} is current.", plan.release()));
-                } else if primary(ui, &format!("Review version {}", plan.release()), true) {
-                    self.review = Some(Review::Install);
-                }
-            }
-        } else {
-            ui.colored_label(MUTED, "Managed downloads are unavailable in this build.");
         }
         if let Some(error) = &self.error {
             ui.colored_label(GOLD, error);
@@ -430,38 +447,60 @@ impl Dialog {
         }
         ui.colored_label(
             MUTED,
-            "Choose only a client you trust. Local files stay outside automatic updates.",
+            "Choose only a client you trust. Local files stay outside managed updates.",
         );
         Action::Stay
     }
 
+    fn finish(&mut self, result: Result<Outcome>) -> Action {
+        match result {
+            Ok(Outcome::Local(local)) => self.local = Some(local),
+            Ok(Outcome::Update(offer)) => self.offer = Some(offer),
+            Ok(Outcome::Selected(path)) => {
+                return match self.trigger {
+                    Some(trigger) => Action::Managed(path, trigger, None),
+                    None => Action::Select(path, true),
+                };
+            }
+            Ok(Outcome::Existing(path, note)) => {
+                return match self.trigger {
+                    Some(trigger @ (Trigger::Switch | Trigger::Launch)) => {
+                        Action::Managed(path, trigger, note)
+                    }
+                    _ => Action::Close,
+                };
+            }
+            Ok(Outcome::Skip) => return Action::Close,
+            Err(error) if self.trigger.is_some() => return Action::Error(format!("{error:#}")),
+            Err(error) => self.error = Some(format!("{error:#}")),
+        }
+        Action::Stay
+    }
+
     pub(super) fn draw(&mut self, ctx: &egui::Context) -> Action {
-        if let Some(review) = self.review {
-            self.confirm(ctx, review);
+        if self.rollback {
+            self.confirm(ctx);
             return Action::Stay;
         }
-        if let Some(job) = &self.job
-            && let Some(result) = job.poll(ctx)
-        {
-            let cancelled = job.cancel.load(Ordering::Relaxed);
-            self.job = None;
-            match result {
-                Ok(Outcome::Local(local)) => self.local = Some(local),
-                Ok(Outcome::Checked(plan)) => self.plan = Some(plan),
-                Ok(Outcome::Selected(path)) => return Action::Select(path, true),
-                Ok(Outcome::Skip | Outcome::Notice(_)) => (),
-                Err(_) if cancelled => self.error = Some("Operation cancelled.".into()),
-                Err(error) => self.error = Some(format!("{error:#}")),
+        if let Some(trigger) = self.trigger {
+            if let Some(error) = self.error.take() {
+                return Action::Error(error);
+            }
+            if self.offer.is_some() {
+                return self.review(ctx, trigger);
+            }
+            if self.job.is_none() {
+                return Action::Close;
             }
         }
+        let dismiss =
+            ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested());
         let modal = egui::Modal::new(egui::Id::new("ma-client")).show(ctx, |ui| {
             ui.set_width(440.);
             if let Some(job) = &self.job {
                 job.draw(ui);
                 return Action::Stay;
             }
-            // The preceding progress view can be only a few lines tall.
-            // Recompute the available viewport before shrinking to content.
             let available = (ctx.content_rect().height() - 80.).max(120.);
             egui::ScrollArea::vertical()
                 .min_scrolled_height(available)
@@ -469,14 +508,24 @@ impl Dialog {
                 .show(ui, |ui| self.choices(ui))
                 .inner
         });
-        if self.job.is_some() || self.review.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-        if modal.should_close() {
-            if let Some(job) = &self.job {
+        // Handle dismissal before a simultaneous successful launch check.
+        let close = modal.should_close() || dismiss;
+        if let Some(job) = &self.job {
+            if close {
                 job.cancel.store(true, Ordering::Relaxed);
-                return Action::Stay;
             }
+            let Some(result) = job.poll(ctx) else {
+                return Action::Stay;
+            };
+            let cancelled = job.cancel.load(Ordering::Relaxed);
+            self.job = None;
+            ctx.request_repaint();
+            if cancelled {
+                return Action::Close;
+            }
+            return self.finish(result);
+        }
+        if close {
             return Action::Close;
         }
         modal.inner
@@ -502,7 +551,6 @@ mod tests {
             local: Some(Local {
                 current: Ok(Some((asset("1.0.1"), "synthetic-client.exe".into()))),
                 previous: Some(asset("1.0.0")),
-                mode: Some(UpdateMode::Manual),
             }),
             ..Default::default()
         }
@@ -550,6 +598,15 @@ mod tests {
         events
     }
 
+    fn accept_risk(s: &mut Session, ctx: &egui::Context) {
+        for _ in 0..3 {
+            frame(s, ctx, vec![]);
+        }
+        let out = frame(s, ctx, vec![]);
+        assert!(s.native.is_none() && !s.active() && s.proxy_child.is_none());
+        frame(s, ctx, click(&out, "I accept the risk"));
+    }
+
     #[test]
     fn short_progress_view_does_not_clip_the_client_actions() {
         let mut s = Session {
@@ -589,7 +646,6 @@ mod tests {
         let mut s = Session {
             ma_dialog: Some(local_dialog()),
             offline: true,
-            ready: true,
             ..Default::default()
         };
         assert!(s.launch_game().is_err());
@@ -598,9 +654,10 @@ mod tests {
         frame(&mut s, &ctx, vec![]);
         let output = frame(&mut s, &ctx, vec![]);
         frame(&mut s, &ctx, click(&output, "Use installed version"));
+        accept_risk(&mut s, &ctx);
         assert!(s.ma_dialog.is_none());
         assert_eq!(s.native, Some("synthetic-client.exe".into()));
-        assert!(!s.offline && !s.ready && !s.active() && s.proxy_child.is_none());
+        assert!(!s.offline && !s.active() && s.proxy_child.is_none());
     }
 
     #[test]
@@ -638,7 +695,6 @@ mod tests {
                     local: Some(Local {
                         current,
                         previous: Some(previous.clone()),
-                        mode: Some(UpdateMode::Manual),
                     }),
                     ..Default::default()
                 }),
@@ -653,7 +709,7 @@ mod tests {
             )));
             frame(&mut s, &ctx, click(&output, "Roll back to 1.0.0"));
             let dialog = s.ma_dialog.as_mut().unwrap();
-            assert!(matches!(dialog.review, Some(Review::Rollback)));
+            assert!(dialog.rollback);
             dialog.answer(false);
             assert!(dialog.job.is_none() && s.native.is_none());
             assert!(ma_store::current(root, &control).is_err());
@@ -665,9 +721,9 @@ mod tests {
     #[test]
     fn declining_rollback_keeps_the_verified_copy_and_starts_no_work() {
         let mut dialog = local_dialog();
-        dialog.review = Some(Review::Rollback);
+        dialog.rollback = true;
         dialog.answer(false);
-        assert!(dialog.job.is_none() && dialog.review.is_none());
+        assert!(dialog.job.is_none() && !dialog.rollback);
         assert_eq!(
             dialog.local.unwrap().current.unwrap().unwrap().0.release,
             "1.0.1"
@@ -701,51 +757,277 @@ mod tests {
     }
 
     #[test]
-    fn notification_keeps_installed_selection_and_never_starts_work() -> Result<()> {
-        let mut s = Session {
-            managed_client: true,
-            native: Some("installed.exe".into()),
-            message: Some("Earlier notice".into()),
-            automatic: Some(Auto {
-                job: Job::start("test", |_| Ok(Outcome::Notice("1.2.3".into())))?,
-                installing: false,
-            }),
+    fn missing_client_only_checks_on_switch_and_cancellation_precedes_check() {
+        let cancel = AtomicBool::new(false);
+        let control = Control {
+            cancel: &cancel,
+            progress: &|_, _| {},
+        };
+        let skip = || panic!("unexpected release check");
+        assert!(matches!(
+            check(Trigger::Startup, None, &control, skip),
+            Ok(Outcome::Skip)
+        ));
+        assert!(check(Trigger::Launch, None, &control, skip).is_err());
+        let mut requested = false;
+        assert!(
+            check(Trigger::Switch, None, &control, || {
+                requested = true;
+                anyhow::bail!("offline")
+            })
+            .is_err()
+        );
+        assert!(requested);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(check(Trigger::Switch, None, &control, skip).is_err());
+    }
+
+    #[test]
+    fn offline_or_recent_check_preserves_verified_copy_and_launch_intent() {
+        let control = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        };
+        let exe = PathBuf::from("synthetic-client.exe");
+        for trigger in [Trigger::Startup, Trigger::Switch, Trigger::Launch] {
+            for offline in [false, true] {
+                let result = check(
+                    trigger,
+                    Some((asset("1.0.0"), exe.clone())),
+                    &control,
+                    || {
+                        ensure!(!offline, "offline");
+                        Ok(None)
+                    },
+                );
+                let mut dialog = Dialog {
+                    trigger: Some(trigger),
+                    ..Default::default()
+                };
+                match dialog.finish(result) {
+                    Action::Close => assert_eq!(trigger, Trigger::Startup),
+                    Action::Managed(path, why, note) => {
+                        assert_ne!(trigger, Trigger::Startup);
+                        assert_eq!(why, trigger);
+                        assert_eq!(path, exe);
+                        assert_eq!(note.is_some(), offline);
+                    }
+                    _ => panic!("unexpected action"),
+                }
+                assert!(!dialog.has_offer() && dialog.job.is_none());
+            }
+        }
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[ignore = "Downloads the signed Windows MA Client to a temporary profile. Never runs it."]
+    fn live_ma_client_switch_and_startup() -> Result<()> {
+        use eq_install::{config_dir, transfer_settings_path, transfers};
+        use std::{env, fs, process::Command, thread, time::Instant};
+
+        // Set LOCALAPPDATA on the child only, before any settings are read.
+        const CHILD: &str = "EQ_MA_DIALOG_TEST_ROOT";
+        let Some(dir) = env::var_os(CHILD) else {
+            let temp = tempfile::tempdir()?;
+            let status = Command::new(env::current_exe()?)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "session::ma_client::tests::live_ma_client_switch_and_startup",
+                    "--nocapture",
+                ])
+                .env(CHILD, temp.path())
+                .env("LOCALAPPDATA", temp.path())
+                .status()?;
+            ensure!(status.success());
+            ensure!(
+                temp.path()
+                    .join("eq-launcher/ma-client/stable.json")
+                    .is_file()
+            );
+            return Ok(());
+        };
+        let dir = PathBuf::from(dir);
+        ensure!(dir.is_absolute() && config_dir()? == dir.join("eq-launcher"));
+        ensure!(
+            fs::read_dir(&dir)?.next().is_none(),
+            "Expected an empty test profile"
+        );
+        transfers::save(
+            &transfer_settings_path()?,
+            transfers::Settings {
+                max_download_mb_per_sec: 60,
+                ..Default::default()
+            },
+        )?;
+        let store = config_dir()?.join("ma-client");
+        let control = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        };
+        ensure!(ma_update::current(&control)?.is_none());
+        let mut session = Session::default();
+        let ctx = egui::Context::default();
+        crate::view::theme(&ctx);
+        frame(&mut session, &ctx, vec![]);
+        let out = frame(&mut session, &ctx, vec![]);
+        frame(&mut session, &ctx, click(&out, "MA Client"));
+        ensure!(session.ma_dialog.is_none() && !store.exists());
+        accept_risk(&mut session, &ctx);
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while let Some(dialog) = &session.ma_dialog {
+            ensure!(
+                !dialog.has_offer() && dialog.job.is_some(),
+                "Unexpected first-install prompt"
+            );
+            ensure!(Instant::now() < deadline, "MA Client download timed out");
+            thread::sleep(Duration::from_millis(50));
+            frame(&mut session, &ctx, vec![]);
+        }
+        ensure!(
+            session.managed_client && !session.active() && session.proxy_child.is_none(),
+            "MA Client setup failed: {:?}",
+            session.message
+        );
+        let installed = ma_update::current(&control)?.expect("verified first installation");
+        ensure!(session.native.as_ref() == Some(&installed.1));
+        ensure!(
+            store.join("stable.json").is_file(),
+            "Expected the live signed index"
+        );
+        let stamp = store.join("last-check.json");
+        let first = fs::read(&stamp)?;
+        thread::sleep(Duration::from_millis(1050));
+        // Reopen Play with Titanium selected. Startup checks installed MA
+        // releases independently of whichever client the player uses.
+        let mut startup = Session {
+            visible: true,
             ..Default::default()
         };
-        let ctx = egui::Context::default();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while s.automatic.is_some() {
-            frame(&mut s, &ctx, vec![]);
-            assert!(std::time::Instant::now() < deadline);
-            assert!(!s.installing_client() && !s.active());
+        startup.start_auto_update();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while startup.automatic.is_some() {
+            ensure!(Instant::now() < deadline, "Startup check timed out");
+            thread::sleep(Duration::from_millis(50));
+            frame(&mut startup, &ctx, vec![]);
+            ensure!(startup.ma_dialog.is_none() && startup.selection.is_none());
+            ensure!(startup.native.is_none() && !startup.active());
         }
-        assert_eq!(s.native, Some("installed.exe".into()));
-        let message = s.message.unwrap();
-        assert!(message.contains("Earlier notice") && message.contains("1.2.3"));
+        ensure!(startup.message.is_none() && fs::read(stamp)? != first);
+        ensure!(
+            !ma_update::begin_check(true)?,
+            "Expected recent launch check suppression"
+        );
+        ensure!(ma_update::previous()?.is_none());
+        ensure!(ma_update::current(&control)?.as_ref() == Some(&installed));
+        eprintln!(
+            "Verified MA Client {} ({} bytes), silent startup and launch throttling.",
+            installed.0.release, installed.0.size
+        );
         Ok(())
     }
 
     #[test]
-    fn busy_session_discards_pending_check_and_blocks_launch_during_install() -> Result<()> {
-        let job = Job::start("test", |_| Ok(Outcome::Skip))?;
-        let cancelled = job.cancel.clone();
-        let mut s = Session {
-            automatic: Some(Auto {
-                job,
-                installing: false,
+    fn startup_waits_quietly_and_discards_a_failed_check() {
+        let ctx = egui::Context::default();
+        let (tx, result) = mpsc::channel();
+        let mut dialog = Dialog {
+            trigger: Some(Trigger::Startup),
+            job: Some(Job {
+                title: "Checking",
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress: Arc::new(Mutex::new((0, 0))),
+                result,
             }),
-            handoff: true,
             ..Default::default()
         };
-        frame(&mut s, &egui::Context::default(), vec![]);
-        assert!(s.automatic.is_none() && cancelled.load(Ordering::Relaxed));
-        s.handoff = false;
-        s.automatic = Some(Auto {
-            job: Job::start("test", |_| Ok(Outcome::Skip))?,
-            installing: true,
-        });
-        assert!(s.launch_game().unwrap_err().to_string().contains("Finish"));
-        assert!(!s.active());
-        Ok(())
+        assert!(dialog.startup_pending(&ctx));
+        assert!(!dialog.has_offer());
+        tx.send(Err(anyhow::anyhow!("offline"))).unwrap();
+        assert!(!dialog.startup_pending(&ctx));
+        assert!(!dialog.has_offer() && dialog.error.is_none() && dialog.job.is_none());
+        assert!(matches!(dialog.draw(&ctx), Action::Close));
+    }
+
+    #[test]
+    fn cancellation_wins_over_a_completed_launch_check() {
+        let (tx, result) = mpsc::channel();
+        tx.send(Ok(Outcome::Existing("installed.exe".into(), None)))
+            .unwrap();
+        let mut dialog = Dialog {
+            trigger: Some(Trigger::Launch),
+            job: Some(Job {
+                title: "Checking",
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress: Arc::new(Mutex::new((0, 0))),
+                result,
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut action = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                events: vec![key(egui::Key::Escape)],
+                ..Default::default()
+            },
+            |ui| {
+                if action.is_none() {
+                    action = Some(dialog.draw(ui.ctx()));
+                }
+            },
+        );
+        out.textures_delta.clear();
+        assert!(matches!(action, Some(Action::Close)));
+    }
+
+    #[test]
+    fn launch_offer_distinguishes_cancellation_keep_and_explicit_update() {
+        for (label, expected) in [
+            ("Escape", Answer::Cancel),
+            ("Enter", Answer::Cancel),
+            ("Launch installed version", Answer::Keep),
+            ("Update and launch", Answer::Update),
+        ] {
+            let ctx = egui::Context::default();
+            crate::view::theme(&ctx);
+            let mut answer = None;
+            let mut show = |events| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        answer = answer.or_else(|| {
+                            prompt(ui.ctx(), Trigger::Launch, "1.0.0", "1.0.1", 4096, "notes")
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+                out
+            };
+            for _ in 0..3 {
+                show(vec![]);
+            }
+            let output = show(vec![]);
+            show(match label {
+                "Escape" => vec![key(egui::Key::Escape)],
+                "Enter" => vec![key(egui::Key::Enter)],
+                _ => click(&output, label),
+            });
+            assert_eq!(answer, Some(expected), "{label}");
+        }
     }
 }

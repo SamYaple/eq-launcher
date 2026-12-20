@@ -1,5 +1,6 @@
 use super::*;
 use egui::Key::{self, Enter, Escape, Tab};
+use eq_install::transfers::{self, Settings};
 use std::{fs, time::Instant};
 
 fn frame(ctx: &egui::Context, wizard: &mut Wizard, key: Option<Key>) {
@@ -74,19 +75,27 @@ fn download_limit_is_frozen_at_review_and_unreadable_preferences_block_network()
     let temp = tempfile::tempdir()?;
     let mut wizard = Wizard {
         parent: Some(temp.path().canonicalize()?),
-        saved: None,
+        limits: Editor::load(Err(anyhow::anyhow!("Unavailable preferences"))),
         p99: false,
         ..Default::default()
     };
     assert!(wizard.preview().is_err());
-    wizard.saved = Some(Settings::default());
-    wizard.limits.max_download_mb_per_sec = 60;
+    let file = temp.path().join("limits.json");
+    transfers::save(
+        &file,
+        Settings {
+            max_download_mb_per_sec: 60,
+            ..Settings::default()
+        },
+    )?;
+    wizard.limits = Editor::load(Ok(file.clone()));
+    fs::remove_file(file)?;
     let plan = match wizard.preview() {
         Ok(plan) => plan,
         Err(e) if e.to_string().contains("Insufficient disk space") => return Ok(()),
         Err(e) => return Err(e),
     };
-    wizard.limits.max_download_mb_per_sec = 0;
+    wizard.limits.values.max_download_mb_per_sec = 0;
     assert_eq!(plan.settings().bytes_per_second(), Some(60_000_000));
     assert_eq!(fs::read_dir(temp.path())?.count(), 0);
     Ok(())
@@ -274,7 +283,16 @@ fn media_through_desktop_worker(include_patch: bool) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("Signed release has no P99 package"))?;
         wizard.set_release(Some(release));
     }
-    wizard.limits.max_download_mb_per_sec = 60;
+    let file = temp.path().join("limits.json");
+    transfers::save(
+        &file,
+        Settings {
+            max_download_mb_per_sec: 60,
+            ..Settings::default()
+        },
+    )?;
+    wizard.limits = Editor::load(Ok(file.clone()));
+    fs::remove_file(file)?;
     wizard.start_review()?;
 
     assert!(wizard.message.is_none(), "{:?}", wizard.message);
@@ -360,6 +378,55 @@ fn click(app: &mut crate::Launcher, ctx: &egui::Context, name: &str) {
 }
 
 #[test]
+fn compact_limits_open_on_play_and_files_and_share_setup_settings() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let mut app = crate::Launcher::new()?;
+    app.select_game(temp.path(), crate::SelectionSource::Resume)?;
+    click(&mut app, &ctx, "More");
+    click(&mut app, &ctx, "Transfer limits");
+    let menu = render_compact(&mut app, &ctx, vec![]);
+    button(&menu, "Download");
+    button(&menu, "Torrent peers");
+
+    // Keep all edits under the synthetic preference directory.
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    app.files = true;
+    let closed = render_compact(&mut app, &ctx, vec![]);
+    let back = button(&closed, "Back to Play");
+    let limits = button(&closed, "Transfer limits");
+    assert!(limits.x > back.x && (limits.y - back.y).abs() < 3.);
+    assert!(app.file_limits.is_none());
+    click(&mut app, &ctx, "Transfer limits");
+    let path = temp.path().join("transfers.json");
+    app.file_limits = Some(Editor::load(Ok(path.clone())));
+    let open = render_compact(&mut app, &ctx, vec![]);
+    button(&open, "Download");
+    button(&open, "Torrent peers");
+    click(&mut app, &ctx, "Unlimited");
+    render_compact(&mut app, &ctx, vec![egui::Event::Text("36".into())]);
+    render_compact(
+        &mut app,
+        &ctx,
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key: Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .into(),
+    );
+    let reopened = Wizard::with_preferences(Ok(path));
+    assert_eq!(reopened.limits.values.max_download_mb_per_sec, 36);
+    assert!(app.job.is_none());
+    Ok(())
+}
+
+#[test]
 fn compact_media_and_inline_limits_persist_without_starting_installation() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let prefs = temp.path().join("transfers.json");
@@ -382,7 +449,7 @@ fn compact_media_and_inline_limits_persist_without_starting_installation() -> Re
     }
     let wizard = app.install.as_ref().unwrap();
     assert!(matches!(wizard.media, Media::Archive));
-    assert_eq!(wizard.limits, Settings::default());
+    assert_eq!(wizard.limits.values, Settings::default());
     assert!(!prefs.exists());
     for (label, value) in [("Unlimited", "60"), ("50", "35")] {
         click(&mut app, &ctx, label);
@@ -402,9 +469,9 @@ fn compact_media_and_inline_limits_persist_without_starting_installation() -> Re
         );
     }
     let reopened = Wizard::with_preferences(Ok(prefs.clone()));
-    assert_eq!(reopened.limits.max_download_mb_per_sec, 60);
-    assert_eq!(reopened.limits.max_torrent_connections, 35);
-    assert_eq!(transfers::load(&prefs)?, reopened.limits);
+    assert_eq!(reopened.limits.values.max_download_mb_per_sec, 60);
+    assert_eq!(reopened.limits.values.max_torrent_connections, 35);
+    assert_eq!(transfers::load(&prefs)?, reopened.limits.values);
     assert!(!reopened.p99 && reopened.release.is_none());
     app.install
         .as_mut()

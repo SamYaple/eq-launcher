@@ -11,6 +11,8 @@ mod session;
 mod sharing;
 mod signed_inventory;
 mod torrents;
+mod transfer_limits;
+mod versions;
 mod view;
 
 #[cfg(test)]
@@ -425,6 +427,8 @@ struct Launcher {
     preferences: Option<PathBuf>,
     notice: Option<String>,
     files: bool,
+    file_limits: Option<transfer_limits::Editor>,
+    versions: Option<versions::Check>,
     reveal_results: bool,
     session: session::Session,
     install: Option<install::Wizard>,
@@ -451,6 +455,8 @@ impl Launcher {
             preferences: None,
             notice: None,
             files: false,
+            file_limits: None,
+            versions: None,
             reveal_results: false,
             session: session::Session::default(),
             install: None,
@@ -509,6 +515,7 @@ impl Launcher {
     }
 
     fn start_checked(&mut self, request: Request) {
+        self.versions = None;
         self.unfinished.clear();
         self.files = true;
         self.confirming = false;
@@ -547,6 +554,14 @@ impl Launcher {
                 } else {
                     None
                 };
+                if self.preferences.is_some()
+                    && matches!(&request, Request::Scan | Request::PreviewTorrent(_))
+                {
+                    self.versions = Some(versions::Check::start(
+                        target.clone(),
+                        self.session.manual_client(&target),
+                    ));
+                }
                 self.job = Some(Job::start(
                     request,
                     target,
@@ -616,27 +631,42 @@ impl Launcher {
     }
 
     fn request_confirmation(&mut self) {
-        self.confirming = self.ready_packs().is_some()
-            || self.ready_graphics().is_some()
-            || self.ready_torrent().is_some();
+        self.confirming = self.ready_graphics().is_some();
     }
 
     fn answer_confirmation(&mut self, approved: bool) {
         if !std::mem::take(&mut self.confirming) || !approved {
             return;
         }
-        if self.ready_torrent().is_some()
-            && let Some(Outcome::Torrent(preview)) = self.output.take()
-        {
-            self.start(Request::ApplyTorrent(preview));
-        } else if self.ready_graphics().is_some()
+        if self.ready_graphics().is_some()
             && let Some(Outcome::Graphics(plan)) = self.output.take()
         {
             self.start(Request::ApplyGraphics(plan));
-        } else if self.ready_packs().is_some()
+        }
+    }
+
+    fn review_download(&mut self, ui: &mut Ui, packs: bool) {
+        let (label, ready) = if packs {
+            ("Download and install", self.ready_packs().is_some())
+        } else {
+            ("Download and repair", self.ready_torrent().is_some())
+        };
+        let Some(approved) = download_actions(ui, label, ready) else {
+            return;
+        };
+        if !approved {
+            self.output = None;
+            self.review = None;
+        } else if packs
+            && self.ready_packs().is_some()
             && let Some(Outcome::Packs(plan)) = self.output.take()
         {
             self.start(Request::ApplyPacks(plan));
+        } else if !packs
+            && self.ready_torrent().is_some()
+            && let Some(Outcome::Torrent(preview)) = self.output.take()
+        {
+            self.start(Request::ApplyTorrent(preview));
         }
     }
 
@@ -663,6 +693,7 @@ impl Launcher {
             Err(TryRecvError::Empty) => return,
         }
         self.job = None;
+        self.reveal_results = true;
     }
 
     fn settings(&mut self, ui: &mut Ui) {
@@ -855,6 +886,9 @@ impl Launcher {
                 None | Some(Outcome::Inventory(_)) => {}
                 Some(Outcome::Scanned(result, added)) => {
                     ui.strong(format!("Scan results   /   {}", result.revision));
+                    if let Some(check) = &mut self.versions {
+                        check.draw(ui);
+                    }
                     if let Some(review) = &mut self.review {
                         review.draw(ui, result, *added);
                     }
@@ -889,14 +923,17 @@ impl Launcher {
                 }
                 Some(Outcome::Torrent(preview)) => {
                     torrent_issues(ui, preview);
-                    if primary(ui, "Review repair", self.ready_torrent().is_some()) {
-                        self.request_confirmation();
+                    if !preview.plan.additions().is_empty() {
+                        self.review_download(ui, false);
+                    }
+                    if let Some(check) = &mut self.versions {
+                        check.draw(ui);
                     }
                 }
                 Some(Outcome::Packs(plan)) => {
                     pack_issues(ui, plan);
-                    if primary(ui, "Review downloads", self.ready_packs().is_some()) {
-                        self.request_confirmation();
+                    if !plan.plan.additions().is_empty() {
+                        self.review_download(ui, true);
                     }
                 }
             }
@@ -1187,7 +1224,15 @@ impl Launcher {
             return;
         }
         let idle = self.job.is_none() && !self.confirming;
-        if back_link(ui, self.session.visible, idle) {
+        let (back, saved) =
+            transfer_limits::files_header(ui, self.session.visible, idle, &mut self.file_limits);
+        if saved && matches!(self.output, Some(Outcome::Packs(_) | Outcome::Torrent(_))) {
+            self.output = None;
+            self.review = None;
+            self.unfinished.clear();
+        }
+        if back {
+            self.file_limits = None;
             self.files = false;
             // Never carry a pending repair plan across a game session.
             if matches!(
@@ -1231,7 +1276,6 @@ impl Launcher {
     }
 
     fn draw(&mut self, ui: &mut Ui) {
-        let was_running = self.job.is_some();
         self.poll();
         let close = ui.ctx().input(|input| input.viewport().close_requested());
         if close
@@ -1256,9 +1300,6 @@ impl Launcher {
         {
             self.closing = false;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        if was_running && self.job.is_none() {
-            self.reveal_results = true;
         }
         let page = (self.session.visible, self.install.is_some(), self.files);
         let home = page == (false, false, false);
@@ -1326,16 +1367,10 @@ impl Launcher {
             ui.ctx().request_repaint();
         }
         if self.confirming {
-            let answer = if let (Some(preview), Some(target)) = (self.ready_torrent(), &self.target)
-            {
-                confirm_torrent(ui.ctx(), preview, target)
-            } else if let Some(plan) = self.ready_graphics() {
+            let answer = if let Some(plan) = self.ready_graphics() {
                 confirm_graphics(ui.ctx(), plan)
             } else {
-                match (self.ready_packs(), &self.target) {
-                    (Some(preview), Some(target)) => confirm_packs(ui.ctx(), preview, target),
-                    _ => Some(false),
-                }
+                Some(false)
             };
             if let Some(approved) = answer {
                 self.answer_confirmation(approved);

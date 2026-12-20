@@ -17,9 +17,13 @@ use std::{
 };
 
 mod instance;
+mod managed;
 #[cfg(test)]
 mod tests;
-pub use instance::{Instance, running};
+pub use instance::{Instance, detected, running};
+pub use managed::start_managed;
+
+static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A fingerprint for detecting changes after approval. Neither a filename nor
 /// a local digest authenticates the publisher or proves release compatibility.
@@ -346,6 +350,13 @@ pub fn check_route(exe: &Path, target: &Path) -> Result<()> {
     let expected = options
         .route()
         .context("Use the proxy directly for non-loopback login routing.")?;
+    ensure!(game_endpoint(target)? == expected, BAD_ROUTE);
+    Ok(())
+}
+
+/// Read the game's local login endpoint for the native client. No proxy
+/// settings are needed. Never resolve hostnames or accept external routes.
+pub fn game_endpoint(target: &Path) -> Result<SocketAddrV4> {
     let path = target.join("eqhost.txt");
     const MAX_SIZE: u64 = 64 * 1024;
     ensure!(
@@ -374,14 +385,21 @@ pub fn check_route(exe: &Path, target: &Path) -> Result<()> {
         BAD_ROUTE
     );
     let line = lines.next().context(BAD_ROUTE)?;
+    ensure!(lines.next().is_none(), BAD_ROUTE);
+    let (key, value) = line.split_once('=').context(BAD_ROUTE)?;
+    ensure!(key.eq_ignore_ascii_case("Host"), BAD_ROUTE);
+    let (host, port) = value.split_once(':').context(BAD_ROUTE)?;
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        Ipv4Addr::LOCALHOST
+    } else {
+        host.parse::<Ipv4Addr>().context(BAD_ROUTE)?
+    };
+    let number = port.parse::<u16>().context(BAD_ROUTE)?;
     ensure!(
-        lines.next().is_none()
-            && (line.eq_ignore_ascii_case(&format!("Host={expected}"))
-                || (*expected.ip() == Ipv4Addr::LOCALHOST
-                    && line.eq_ignore_ascii_case(&format!("Host=localhost:{}", expected.port())))),
+        ip.is_loopback() && number != 0 && port == number.to_string(),
         BAD_ROUTE
     );
-    Ok(())
+    Ok(SocketAddrV4::new(ip, number))
 }
 
 /// Inspect only the primary installation and launch-related options. The
@@ -450,7 +468,6 @@ fn background_command(exe: &Path, target: &Path, expected: &Settings) -> Result<
 /// to the proxy, even on error. Otherwise wait for user-confirmed readiness.
 /// An existing instance can show its window and exit the second process.
 pub fn start_background(exe: &Path, target: &Path, expected: &Settings) -> Result<Child> {
-    static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = START
         .lock()
         .map_err(|_| anyhow::anyhow!("Check the existing proxy window."))?;

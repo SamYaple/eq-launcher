@@ -61,6 +61,18 @@ impl Component {
     }
 }
 
+/// Include required components and dependent maps as well as optional choices.
+pub fn component_labels(json: &[u8]) -> Result<BTreeMap<String, String>> {
+    Ok(Manifest::parse(json)?
+        .components
+        .into_iter()
+        .map(|item| {
+            let label = item.name().to_owned();
+            (item.id, label)
+        })
+        .collect())
+}
+
 pub struct Choice {
     pub id: String,
     pub label: String,

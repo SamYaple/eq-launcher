@@ -40,7 +40,7 @@ pub(super) fn approved(latest: &Release) -> Vec<Pin> {
     pins
 }
 
-fn regular(path: &Path, size: u64) -> Result<()> {
+pub(super) fn regular(path: &Path, size: u64) -> Result<()> {
     check_local_size(path, executable_name(), size)?;
     #[cfg(windows)]
     let links = winapi_util::file::information(&File::open(path)?)?.number_of_links();

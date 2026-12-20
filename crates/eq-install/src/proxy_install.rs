@@ -1,11 +1,13 @@
-//! Verified installation and maintenance of the pinned proxy release. A new
+//! Verified installation and maintenance of the portable proxy. A new
 //! destination must remain absent. No command is executed by this module.
 #[cfg(test)]
 use crate::github::permitted;
+mod latest;
 mod maintenance;
 use crate::titanium::fetch::Pace;
 use crate::{Control, fingerprint, manifest::validate_path, space, transfers::Settings};
 use anyhow::{Context, Result, ensure};
+pub use latest::{check_version, managed};
 pub use maintenance::{
     Change, FOLDER, Operation, VERSION, apply_change, managed_directory, preview_change,
 };
@@ -162,10 +164,24 @@ fn check_local_size(path: &Path, name: &str, size: u64) -> Result<()> {
     Ok(())
 }
 
-/// Only a missing directory permits a fresh automatic install. Leave partial
-/// installs, other versions and any existing user settings untouched.
+/// Offline recognition of the stable proxy filename beside eqgame.exe.
+/// Missing files return None. Unknown binaries require online qualification
+/// via managed(). This function never downloads, installs or alters settings.
 pub fn existing(destination: &Path, control: &Control<'_>) -> Result<Option<PathBuf>> {
-    maintenance::known(destination, &maintenance::approved(&release()?), control)
+    active(control)?;
+    space::existing_directory(destination)?;
+    match fs::symlink_metadata(destination.join(executable_name())) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        entry => {
+            entry?;
+        }
+    }
+    if let Ok(Some(path)) =
+        maintenance::known(destination, &maintenance::approved(&release()?), control)
+    {
+        return Ok(Some(path));
+    }
+    latest::cached(destination, &crate::config_dir()?, control).map(Some)
 }
 
 /// Check the location, local package size and space without writing or downloading.
@@ -267,7 +283,7 @@ fn copy_verified(
     Ok(())
 }
 
-fn windows_member(mut file: File) -> Result<ZipArchive<BufReader<File>>> {
+fn windows_member(mut file: File, expected: &str) -> Result<ZipArchive<BufReader<File>>> {
     // The pinned ZIP is a single-member ZIP32 archive without a comment.
     // Check the raw count because ZipArchive can coalesce identical names.
     file.seek(SeekFrom::End(-22))?;
@@ -280,12 +296,12 @@ fn windows_member(mut file: File) -> Result<ZipArchive<BufReader<File>>> {
     let mut header = [0; 30];
     file.rewind()?;
     file.read_exact(&mut header)?;
-    let mut name = [0; MEMBER.len()];
+    let mut name = vec![0; expected.len()];
     file.read_exact(&mut name)?;
     ensure!(
         &header[..4] == b"PK\x03\x04"
             && u16::from_le_bytes([header[26], header[27]]) as usize == name.len()
-            && name == MEMBER.as_bytes(),
+            && name == expected.as_bytes(),
         "Invalid local proxy ZIP header"
     );
     file.rewind()?;
@@ -308,7 +324,7 @@ fn unpack(
     let offset = usize::try_from(release.package.size)?;
     let payload = &release.executable;
     if release.zipped {
-        let mut archive = windows_member(file)?;
+        let mut archive = windows_member(file, MEMBER)?;
         let member = archive.by_index(0)?;
         ensure!(
             member.name_raw() == MEMBER.as_bytes()

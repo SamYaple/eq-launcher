@@ -259,6 +259,8 @@ pub fn verify<'a>(
 
 pub const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 pub const LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
+pub const MAC_INTEL_TARGET: &str = "x86_64-apple-darwin";
+pub const MAC_ARM_TARGET: &str = "aarch64-apple-darwin";
 pub const MAX_CLIENT_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -393,6 +395,11 @@ fn valid_name(asset: &Asset, release: &str) -> bool {
                 || name.ends_with(".AppImage")
                 || *name == format!("eq-client-v{release}-{LINUX_TARGET}")
         }
+        // The signed index can describe future Mac builds before desktop
+        // installation is supported. No bundle or archive is executable.
+        MAC_INTEL_TARGET | MAC_ARM_TARGET => {
+            *name == format!("eq-client-v{release}-{}", asset.target)
+        }
         _ => false,
     }
 }
@@ -420,8 +427,8 @@ pub fn verify_client(
         "Invalid client release notes"
     );
     ensure!(
-        (1..=2).contains(&assets.len()),
-        "Expected one or two client assets"
+        (1..=4).contains(&assets.len()),
+        "Expected one to four client assets"
     );
     for (i, asset) in assets.iter().enumerate() {
         ensure!(
@@ -639,6 +646,26 @@ mod tests {
             format!("eq-client-v0.1.0-{WINDOWS_TARGET}.exe").into();
         production_shape["assets"][1]["name"] = format!("eq-client-v0.1.0-{LINUX_TARGET}").into();
         signed_client(&pair, &p, &production_shape)?;
+        for target in [MAC_INTEL_TARGET, MAC_ARM_TARGET] {
+            production_shape["assets"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "target":target,
+                    "name":format!("eq-client-v0.1.0-{target}"),
+                    "size":target.len(),
+                    "sha256":sha256(target.as_bytes())
+                }));
+        }
+        let platforms = signed_client(&pair, &p, &production_shape)?;
+        for target in [MAC_INTEL_TARGET, MAC_ARM_TARGET] {
+            assert_eq!(
+                platforms.asset(target).unwrap().sha256(),
+                sha256(target.as_bytes())
+            );
+        }
+        production_shape["assets"][2]["name"] = format!("eq-client-v0.1.0-{MAC_ARM_TARGET}").into();
+        assert!(signed_client(&pair, &p, &production_shape).is_err());
         p.previous = Some(verified.checkpoint());
         signed_client(&pair, &p, &client())?;
         let mut stale = client();

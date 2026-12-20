@@ -106,14 +106,13 @@ impl Launcher {
     pub(super) fn inventory_status(&self, ui: &mut Ui) {
         if self.inventory_error.is_none()
             && let Some(bundle) = &self.bundle
-            && let Some(label) = bundle.revision_label()
+            && let Some(detail) = bundle.warning()
         {
-            let text = format!("{} · {label}", torrents::NAME);
-            if let Some(detail) = bundle.warning() {
-                ui.colored_label(GOLD, text).on_hover_text(detail);
-            } else {
-                ui.weak(text);
-            }
+            let label = bundle.revision_label().unwrap_or_default();
+            crate::view::field(ui, "File list", |ui| {
+                ui.colored_label(GOLD, "Using the last verified copy")
+                    .on_hover_text(format!("{label}\n{detail}"));
+            });
         }
     }
 }

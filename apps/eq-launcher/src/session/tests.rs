@@ -1,12 +1,10 @@
-//! Exercise the actual handoffs with copies of a harmless recorder.
-//! Only the approval modal is pumped between decisions. Poll process exits
-//! explicitly after collecting the children so fast recorders are deterministic.
+//! A harmless recorder simulates the game and a running standalone proxy.
 use super::*;
-use egui::Key::{Enter, Tab};
+use anyhow::Context;
 use std::{fs, process::Command};
 
 #[test]
-fn proxy_toggle_preserves_play_layout_and_never_launches() {
+fn proxy_choice_preserves_play_layout_and_has_no_setup_dialog() {
     let ctx = egui::Context::default();
     theme(&ctx);
     let mut session = Session::default();
@@ -25,6 +23,8 @@ fn proxy_toggle_preserves_play_layout_and_never_launches() {
         };
         for obsolete in [
             "Choose proxy",
+            "Proxy settings",
+            "Advanced proxy setup",
             "Install proxy",
             "Review launch",
             "Offline zone viewer",
@@ -34,13 +34,6 @@ fn proxy_toggle_preserves_play_layout_and_never_launches() {
             "Use this installation’s login settings",
         ] {
             assert!(find(obsolete).is_none());
-        }
-        let settings = find("Proxy settings");
-        assert_eq!(settings.is_some(), checked);
-        if let Some(link) = settings {
-            let checkbox = find("Use P99 Login Proxy").unwrap();
-            assert!(link.left() > checkbox.right());
-            assert!((link.center().y - checkbox.center().y).abs() < 2.);
         }
         [
             "Verify files",
@@ -53,47 +46,39 @@ fn proxy_toggle_preserves_play_layout_and_never_launches() {
     };
     let before = frame(&mut session, false);
     assert_eq!(before, frame(&mut session, true));
-    session.ready = true;
-    assert_eq!(before, frame(&mut session, true));
     assert_eq!(before, frame(&mut session, false));
     assert!(session.game.is_none() && session.proxy_child.is_none());
 }
 
 #[test]
-fn inline_proxy_settings_reopens_controls_without_starting_a_process() {
+fn checkbox_starts_worker_without_opening_any_dialog() {
     let ctx = egui::Context::default();
     theme(&ctx);
-    let mut session = Session {
-        use_sso: true,
-        proxy: Some("fixture.exe".into()),
-        ..Default::default()
-    };
-    let mut draw = |events| {
-        let mut out = ctx.run_ui(
+    // No selected game directory, so the worker cannot install or run anything.
+    let mut session = Session::default();
+    let mut frame = |events| {
+        ctx.run_ui(
             egui::RawInput {
                 events,
                 ..Default::default()
             },
             |ui| {
-                assert_eq!(
-                    session.draw(ui, "Not checked", true, None, None),
-                    Action::Stay
-                );
+                session.draw(ui, "Not checked", true, None, None);
             },
-        );
-        out.textures_delta.clear();
-        out
+        )
     };
-    let pos = draw(vec![])
+    let mut out = frame(vec![]);
+    out.textures_delta.clear();
+    let pos = out
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == "Proxy settings" => {
+            egui::Shape::Text(t) if t.galley.text() == "Use P99 Login Proxy" => {
                 Some(t.visual_bounding_rect().center())
             }
             _ => None,
         })
-        .expect("proxy link");
+        .unwrap();
     let mut events = vec![egui::Event::PointerMoved(pos)];
     events.extend([true, false].map(|pressed| egui::Event::PointerButton {
         pos,
@@ -101,9 +86,81 @@ fn inline_proxy_settings_reopens_controls_without_starting_a_process() {
         pressed,
         modifiers: egui::Modifiers::NONE,
     }));
-    draw(events);
-    assert!(session.proxy_dialog && !session.ready && session.managed.is_none());
-    assert!(session.game.is_none() && session.proxy_child.is_none());
+    frame(events).textures_delta.clear();
+    assert!(session.use_sso && session.managed.is_some());
+    assert!(!session.launch_after_proxy && !session.active());
+    assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+}
+
+#[test]
+fn ma_warning_precedes_download_and_escape_keeps_current_client() {
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let mut s = Session::default();
+    s.select_ma(ClientSelection::Managed);
+    let mut frame = |events| {
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                s.draw(ui, "Not checked", true, None, None);
+            },
+        )
+    };
+    frame(vec![]).textures_delta.clear();
+    let out = frame(vec![]);
+    for text in [
+        "I accept the risk",
+        "Do not assume",
+        "in no way responsible",
+        "characters or accounts",
+    ] {
+        assert!(
+            out.shapes
+                .iter()
+                .any(|v| matches!(&v.shape,egui::Shape::Text(t) if t.galley.text().contains(text))),
+            "Missing {text}"
+        );
+    }
+    frame(vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }])
+    .textures_delta
+    .clear();
+    assert!(s.selection.is_none() && s.ma_dialog.is_none() && s.native.is_none());
+    assert!(!s.active());
+}
+
+#[test]
+fn automatic_update_does_not_switch_or_start_the_game() {
+    let mut s = Session::default();
+    let updated = PathBuf::from("new.exe");
+    s.client_action(ma_client::Action::Managed(
+        updated.clone(),
+        ma_client::Trigger::Startup,
+        None,
+    ));
+    assert!(s.native.is_none() && !s.active());
+    s.client_action(ma_client::Action::Managed(
+        "old.exe".into(),
+        ma_client::Trigger::Switch,
+        None,
+    ));
+    assert!(s.managed_client);
+    s.offline = true;
+    s.client_action(ma_client::Action::Managed(
+        updated.clone(),
+        ma_client::Trigger::Startup,
+        None,
+    ));
+    assert!(s.offline && !s.active());
+    assert_eq!(s.native, Some(updated));
 }
 
 #[test]
@@ -111,9 +168,8 @@ fn resume_shows_play_without_restoring_readiness_or_starting_a_launch() -> Resul
     let root = tempfile::tempdir()?;
     let mut session = Session::default();
     session.resume(root.path());
-    session.ready = true;
     session.resume(root.path());
-    assert!(session.visible && !session.ready);
+    assert!(session.visible);
     assert_eq!(session.root(), root.path());
     let ctx = egui::Context::default();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -124,7 +180,7 @@ fn resume_shows_play_without_restoring_readiness_or_starting_a_launch() -> Resul
         );
     });
     output.textures_delta.clear();
-    assert!(!session.active() && session.review.is_none() && session.proxy_child.is_none());
+    assert!(!session.active() && session.managed.is_none() && session.proxy_child.is_none());
     assert_eq!(fs::read_dir(root.path())?.count(), 0);
     Ok(())
 }
@@ -200,7 +256,6 @@ fn main() {
             root,
             native: None,
             use_sso: true,
-            proxy: Some(proxy.clone()),
             ..Default::default()
         };
         let fixture = Self {
@@ -265,33 +320,6 @@ impl Drop for Standalone {
     }
 }
 
-fn confirm(session: &mut Session, approve: bool) {
-    let ctx = egui::Context::default();
-    let mut keys = vec![None, None];
-    if approve {
-        keys.extend([Some(Tab), None]);
-    }
-    keys.push(Some(Enter));
-    for key in keys {
-        assert!(session.review.is_some());
-        let mut input = egui::RawInput::default();
-        if let Some(key) = key {
-            for pressed in [true, false] {
-                input.events.push(egui::Event::Key {
-                    key,
-                    pressed,
-                    physical_key: None,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                });
-            }
-        }
-        let mut output = ctx.run_ui(input, |_| session.confirm(&ctx));
-        output.textures_delta.clear();
-    }
-    assert!(session.review.is_none());
-}
-
 fn one_call(exe: &Path, cwd: &Path, args: &[&std::ffi::OsStr]) -> Result<()> {
     assert_eq!(
         fs::read_to_string(exe.with_extension("calls"))?,
@@ -302,107 +330,39 @@ fn one_call(exe: &Path, cwd: &Path, args: &[&std::ffi::OsStr]) -> Result<()> {
 
 #[cfg(windows)]
 #[test]
-fn background_then_explicit_readiness_and_direct_launch() -> Result<()> {
+fn titanium_and_proxy_are_independent_without_an_ini() -> Result<()> {
     let mut f = Fixture::new(false)?;
-    f.hold()?;
+    fs::remove_file(&f.config)?;
+    let mut standalone = f.standalone()?;
     let s = &mut f.session;
-    s.ask(s.preview_background());
-    confirm(s, true);
-    assert!(s.proxy_child.is_some() && s.game.is_none() && !s.ready);
-    assert!(s.preview_background().is_err());
-    assert!(s.preview_game().is_err());
-
     let original = s.root.join("eqgame.exe");
-    wait_until_bound(&f.proxy)?;
-    s.confirm_ready()?;
-    assert!(s.game.is_none() && !original.with_extension("calls").exists());
+    s.finish_proxy(Ok(None));
+    assert!(!s.active());
     s.launch_game()?;
-    assert!(s.active() && !s.ready);
-    let pid = s.game.as_ref().unwrap().id();
-    assert!(s.launch_game().is_err());
-    assert_eq!(s.game.as_ref().unwrap().id(), pid);
-    assert!(s.preview_game().is_err() && s.preview_background().is_err());
-
-    fs::write(f.proxy.with_extension("stop"), b"")?;
-    assert!(s.proxy_child.as_mut().unwrap().wait()?.success());
+    assert!(s.active() && s.launch_game().is_err());
     assert!(s.game.as_mut().unwrap().wait()?.success());
     s.poll(&egui::Context::default());
-    assert!(!s.active() && s.proxy_child.is_none());
-    one_call(
-        &f.proxy,
-        f.proxy.parent().unwrap(),
-        &["--background".as_ref()],
-    )?;
+    assert!(!s.active() && !f.config.exists());
+    assert!(standalone.0.try_wait()?.is_none());
+    one_call(&f.proxy, f.proxy.parent().unwrap(), &[])?;
     one_call(&original, &s.root, &["patchme".as_ref()])
 }
 
 #[test]
-fn startup_handoff_blocks_duplicate_play_even_after_proxy_exit() -> Result<()> {
-    let mut f = Fixture::new(true)?;
-    let s = &mut f.session;
-    let original = s.root.join("eqgame.exe");
-    s.native = Some(f.client.clone());
-    assert!(
-        s.preview_background().is_err(),
-        "Auto-start conflicts with the MA Client"
-    );
-    s.native = None;
-    s.ask(s.preview_background());
-    confirm(s, false);
-    assert!(!s.active() && s.proxy_child.is_none());
-    assert!(!f.proxy.with_extension("calls").exists());
-    s.ask(s.preview_background());
-    confirm(s, true);
-    assert!(s.handoff && s.active() && s.game.is_none());
-    assert!(s.proxy_child.as_mut().unwrap().wait()?.success());
-    s.poll(&egui::Context::default());
-    assert!(s.proxy_child.is_none() && s.active());
-    s.ready = true;
-    assert!(s.preview_game().is_err() && s.preview_background().is_err());
-    assert!(!original.with_extension("calls").exists());
-    assert!(!f.client.with_extension("calls").exists());
-    one_call(
-        &f.proxy,
-        f.proxy.parent().unwrap(),
-        &["--background".as_ref()],
-    )
-}
-
-#[test]
-fn changed_proxy_settings_invalidate_background_approval() -> Result<()> {
+fn ma_proxy_mode_never_uses_a_remote_login_host() -> Result<()> {
     let mut f = Fixture::new(false)?;
-    f.session.ask(f.session.preview_background());
-    f.configure(true)?;
-    assert!(f.session.answer(true).is_err());
-    assert!(f.session.review.is_none() && f.session.proxy_child.is_none());
-
-    assert!(!f.proxy.with_extension("calls").exists());
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-fn changed_route_or_settings_prevents_original_game_launch() -> Result<()> {
-    let mut f = Fixture::new(false)?;
-    let _proxy = f.standalone()?;
-    f.session.confirm_ready()?;
-    let (plan, settings) = f.session.preview_game()?;
-    f.configure(true)?;
-    assert!(f.session.start_game(plan, settings).is_err());
-    assert!(f.session.review.is_none() && f.session.game.is_none());
-    f.configure(false)?;
-    f.session.confirm_ready()?;
-    let (plan, settings) = f.session.preview_game()?;
+    f.session.native = Some(f.client.clone());
     fs::write(
         f.session.root.join("eqhost.txt"),
-        "[LoginServer]\nHost=127.0.0.1:6999\n",
+        "[LoginServer]\nHost=203.0.113.5:6998\n",
     )?;
-    assert!(f.session.start_game(plan, settings).is_err());
-    assert!(f.session.review.is_none() && f.session.game.is_none());
-    f.session.ready = true;
-    assert!(f.session.preview_game().is_err());
-    assert!(!f.session.root.join("eqgame.calls").exists());
-    one_call(&f.proxy, f.proxy.parent().unwrap(), &[])?;
+    let error = f
+        .session
+        .preview_game()
+        .err()
+        .context("remote address accepted")?
+        .to_string();
+    assert!(error.contains("Finish setup") && !error.contains("proxyconfig.ini"));
     assert!(!f.client.with_extension("calls").exists());
     Ok(())
 }
@@ -412,8 +372,7 @@ fn rust_client_launch_is_a_separate_non_sso_decision() -> Result<()> {
     let mut f = Fixture::new(false)?;
     let s = &mut f.session;
     s.native = Some(f.client.clone());
-    s.ready = true;
-    let (plan, _) = s.preview_game()?;
+    let plan = s.preview_game()?;
     assert_eq!(
         plan.native_mode(),
         Some(play::NativeMode::Proxy(
@@ -421,8 +380,7 @@ fn rust_client_launch_is_a_separate_non_sso_decision() -> Result<()> {
         ))
     );
     s.use_sso = false;
-    s.ready = false;
-    let (plan, _) = s.preview_game()?;
+    let plan = s.preview_game()?;
     assert_eq!(plan.native_mode(), Some(play::NativeMode::P99));
     assert!(s.game.is_none());
     s.launch_game()?;
@@ -443,26 +401,13 @@ fn reuse_standalone_without_relaunch_or_preference_changes() -> Result<()> {
     let ini = fs::read(&f.config)?;
     let mut standalone = f.standalone()?;
     let s = &mut f.session;
-    s.enable_proxy(|_| panic!("A standalone proxy must never trigger a download"));
-    assert!(s.managed.is_none() && s.proxy.is_none());
-    let path = s
-        .detected
-        .as_ref()
-        .context("missing running proxy")?
-        .path()
-        .to_owned();
-    s.choose_existing(path)?;
-    assert!(s.preview_background().is_err());
     s.native = Some(f.client.clone());
-    s.proxy_dialog = false;
-    assert!(s.launch_game().is_err());
-    s.confirm_ready()?;
+    assert!(sso::detected()?);
     s.launch_game()?;
     assert!(s.launch_game().is_err());
     assert!(s.game.as_mut().unwrap().wait()?.success());
     s.poll(&egui::Context::default());
-    assert!(s.launch_game().is_err());
-    assert!(s.proxy_child.is_none());
+    assert!(s.proxy_child.is_none() && s.managed.is_none());
     one_call(
         &f.client,
         &s.root,
@@ -471,100 +416,5 @@ fn reuse_standalone_without_relaunch_or_preference_changes() -> Result<()> {
     drop(std::mem::take(s));
     assert!(standalone.0.try_wait()?.is_none());
     assert_eq!(fs::read(f.config)?, ini);
-    one_call(&f.proxy, f.proxy.parent().unwrap(), &[])
-}
-
-#[test]
-fn standalone_race_mismatched_copy_and_closed_listener_fail_closed() -> Result<()> {
-    let mut f = Fixture::new(false)?;
-    f.session.ask(f.session.preview_background());
-    let standalone = f.standalone()?;
-    assert!(f.session.answer(true).is_err());
-    assert!(f.session.proxy_child.is_none());
-    let other = f.proxy.with_file_name(if cfg!(windows) {
-        "P99LoginProxy-other.exe"
-    } else {
-        "P99LoginProxy-other.AppImage"
-    });
-    fs::copy(&f.proxy, &other)?;
-    f.session.choose_existing(other)?;
-    assert!(f.session.confirm_ready().is_err() && !f.session.ready);
-    f.session.choose_existing(f.proxy.clone())?;
-    let wrong = std::net::UdpSocket::bind("127.0.0.1:0")?;
-    let actual = std::mem::replace(&mut f.port, wrong.local_addr()?.port());
-    f.configure(false)?;
-    assert!(f.session.confirm_ready().is_err() && !f.session.ready);
-    f.port = actual;
-    f.configure(false)?;
-    f.session.native = Some(f.client.clone());
-    f.session.confirm_ready()?;
-    drop(standalone);
-    assert!(f.session.launch_game().is_err());
-    assert!(!f.client.with_extension("calls").exists());
-    let _held = std::net::UdpSocket::bind(("127.0.0.1", f.port))?;
-    assert!(f.session.preview_background().is_err());
-    one_call(&f.proxy, f.proxy.parent().unwrap(), &[])
-}
-
-#[test]
-fn same_program_restarted_requires_new_confirmation() -> Result<()> {
-    let mut f = Fixture::new(false)?;
-    let first = f.standalone()?;
-    f.session.native = Some(f.client.clone());
-    f.session.confirm_ready()?;
-    drop(first);
-    fs::remove_file(f.proxy.with_extension("stop"))?;
-    fs::remove_file(f.proxy.with_extension("listening"))?;
-    let _second = f.standalone()?;
-    assert!(f.session.launch_game().is_err());
-    assert!(!f.session.ready && !f.client.with_extension("calls").exists());
-    f.session.confirm_ready()?;
-    Ok(())
-}
-
-/// Read the real pinned package as data only. The only process started by
-/// the fixture is its locally compiled recorder in a separate directory.
-#[test]
-#[ignore = "Requires the pinned local EQ_PROXY_PACKAGE for this platform"]
-fn pinned_proxy_cannot_borrow_a_recorders_readiness() -> Result<()> {
-    use eq_install::{Control, proxy_install};
-    let source =
-        PathBuf::from(std::env::var_os("EQ_PROXY_PACKAGE").context("Missing local package")?);
-    let mut f = Fixture::new(false)?;
-    let control = Control {
-        cancel: &false.into(),
-        progress: &|_, _| {},
-    };
-    let dest = f._temp.path().join("Pinned package");
-    let plan = proxy_install::preview(&dest, Some(&source))?;
-    let pinned = proxy_install::install(&plan, 0, &control)?;
-    assert_eq!(pinned.file_name(), f.proxy.file_name());
-    assert_ne!(pinned.parent(), f.proxy.parent());
-    assert!(sso::inspect(&pinned, &f.session.root).is_err());
-    let config = dest.join("proxyconfig.ini");
-    let ini = fs::read(&f.config)?;
-    fs::write(&config, &ini)?;
-    f.session.choose_existing(pinned.clone())?;
-    let settings = f.session.inspect()?;
-    assert_eq!(settings.local_endpoint()?.port(), f.port);
-    sso::check_route(&pinned, &f.session.root)?;
-    assert!(matches!(
-        f.session.preview_background()?,
-        Review::Background(_)
-    ));
-    assert!(f.session.confirm_ready().is_err());
-
-    // Same filename, public settings, EQ directory and UDP endpoint. Only
-    // the recorder's process is actually listening. Never approve a start.
-    let mut recorder = f.standalone()?;
-    assert!(f.session.preview_background().is_err());
-    assert!(f.session.confirm_ready().is_err());
-    assert!(!f.session.ready && f.session.confirmed.is_none());
-    assert!(f.session.proxy_child.is_none() && f.session.game.is_none());
-    f.session.choose_existing(f.proxy.clone())?;
-    f.session.confirm_ready()?;
-    assert!(f.session.ready && recorder.0.try_wait()?.is_none());
-    assert_eq!(fs::read(&config)?, ini);
-    assert_eq!(proxy_install::existing(&dest, &control)?, Some(pinned));
     one_call(&f.proxy, f.proxy.parent().unwrap(), &[])
 }

@@ -4,13 +4,12 @@ use progress::History;
 #[cfg(test)]
 mod tests;
 
-use crate::view::*;
+use crate::{transfer_limits::Editor, view::*};
 use anyhow::{Result, ensure};
 use eframe::egui::{self, Ui};
 use eq_install::{
     Control,
     titanium::{self, Plan, Source},
-    transfers::{self, Settings},
 };
 use std::{
     path::PathBuf,
@@ -171,10 +170,7 @@ pub struct Wizard {
     message: Option<String>,
     worker: Option<Worker>,
     installed: Option<PathBuf>,
-    limits: Settings,
-    preferences: Result<PathBuf>,
-    saved: Option<Settings>,
-    settings_error: Option<String>,
+    limits: Editor,
 }
 
 impl Default for Wizard {
@@ -206,22 +202,11 @@ impl Wizard {
     }
 
     fn with_preferences(preferences: Result<PathBuf>) -> Self {
-        let stored = preferences
-            .as_ref()
-            .map_err(|e| anyhow::anyhow!("{e:#}"))
-            .and_then(|path| transfers::load(path));
-        let (saved, settings_error) = match stored {
-            Ok(settings) => (Some(settings), None),
-            Err(e) => (None, Some(format!("Cannot read transfer limits. {e:#}"))),
-        };
         Self {
             p99: false,
             release: None,
             completed: None,
-            preferences,
-            limits: saved.unwrap_or_default(),
-            saved,
-            settings_error,
+            limits: Editor::load(preferences),
             parent: None,
             name: "EverQuest Titanium".into(),
             media: Media::Archive,
@@ -245,8 +230,8 @@ impl Wizard {
         );
         eq_install::manifest::validate_path(&self.name)?;
         ensure!(
-            self.saved.is_some() || (!self.p99 && !matches!(self.media, Media::Archive)),
-            "Unable to read the saved download limit. Resolve the settings error before downloading."
+            self.limits.ready() || (!self.p99 && !matches!(self.media, Media::Archive)),
+            "Save valid transfer limits before downloading."
         );
         titanium::preview_with_settings(
             &parent.join(&self.name),
@@ -256,7 +241,7 @@ impl Wizard {
                 Media::Cds(Some(path)) => Source::Cds(path.clone()),
                 Media::Cds(None) => anyhow::bail!("Choose the root folder of disc 1."),
             },
-            self.limits,
+            self.limits.values,
         )
     }
 
@@ -271,41 +256,6 @@ impl Wizard {
         }
         self.plan = Some(plan);
         Ok(())
-    }
-
-    fn limits_ui(&mut self, ui: &mut Ui) {
-        let mut commit = false;
-        field(ui, "Transfer limits", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                commit = transfer_fields(ui, &mut self.limits, transfers::MAX_MB_PER_SEC);
-            });
-        });
-        if let Some(error) = &self.settings_error {
-            field(ui, "Preferences", |ui| {
-                ui.colored_label(GOLD, error);
-                commit |= ui.button("Save displayed limits").clicked();
-            });
-        }
-        if commit && self.saved != Some(self.limits) {
-            self.save_limits();
-        }
-    }
-
-    fn save_limits(&mut self) {
-        match self
-            .preferences
-            .as_ref()
-            .map_err(|e| anyhow::anyhow!("{e:#}"))
-            .and_then(|p| transfers::save(p, self.limits))
-        {
-            Ok(()) => {
-                self.saved = Some(self.limits);
-                self.settings_error = None;
-            }
-            Err(e) => {
-                self.settings_error = Some(format!("Could not save limits. {e:#}"));
-            }
-        }
     }
 
     fn settings(&mut self, ui: &mut Ui) {
@@ -356,7 +306,7 @@ impl Wizard {
             {
                 self.message = None;
             }
-            self.limits_ui(ui);
+            self.limits.inline(ui);
             field(ui, "", |ui| {
                 ui.colored_label(
                     MUTED,

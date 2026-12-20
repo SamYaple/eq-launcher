@@ -63,15 +63,16 @@ Restarting setup starts a fresh transfer.
 
 ### Transfer limits
 
-In **New Titanium installation**, edit the download and torrent peer fields
-directly. Enter a speed in decimal megabytes per second or zero for unlimited,
+Use **Transfer limits** in **Files & packs**, in **More** on Play, or
+directly in **New Titanium installation**. Enter a speed in decimal
+megabytes per second or zero for unlimited,
 the default. The launcher saves completed edits for this user on this computer.
 The limit paces the application’s data reads. Short
 bursts, protocol overhead and traffic from other apps can still affect
 the speed measured at your router. Local media extraction is unaffected.
 
-The torrent connection setting defaults to 50 simultaneous peers. Repair
-previews let you adjust both limits for a single download. The torrent
+The torrent connection setting defaults to 50 simultaneous peers. If you
+change the limits, preview pending downloads again. The torrent
 engine supports up to 4,294 MB/s and caps larger saved HTTP limits at that
 value. Saving transfer limits never enables uploads.
 
@@ -142,50 +143,55 @@ Opening the launcher does not start a game scan, the proxy or the game.
 Under **Play EverQuest**, use **Choose folder** to open an installation.
 If a folder is already selected, Play opens directly. **Titanium Client**
 starts with `eqgame.exe patchme`. Linux requires system Wine.
-For **MA Client**, choose an existing executable or, on Windows x64,
-select **Check available download** and review [MA Client v0.1.0](https://github.com/eq-p99-tools/eq-client/releases/tag/v0.1.0).
-The launcher checks the executable size and SHA-256 before selecting it.
-The executable needs the Windows x64 Visual C++ runtime. Managed releases
-live under the per-user launcher directory, separate from the game.
-You can reuse a verified copy offline. Automatic updates remain disabled
-until the signed release channel is available. Project 1999 is the
-default mode. A current build opens its interactive login screen using
-`EQ_PROTOCOL=p99`. Choose **Offline viewer** for `--offline`. Older
-builds may lack these modes. The launcher never supplies login credentials.
+Selecting **MA Client** asks you to accept the third-party client risk
+before switching. You could lose access to your characters or accounts.
+Cancel keeps your current selection. On Windows x64 the launcher downloads
+the client if needed, verifies its size and SHA-256 and keeps it in the
+per-user launcher directory when you switch back to Titanium. The client
+requires the Windows x64 Visual C++ runtime. **More → MA Client options**
+provides local executable selection and recovery.
 
-1. Check **Use P99 Login Proxy** to verify the launcher’s copy. If absent,
-   the launcher checks disk space and installs the pinned
-   [GitHub v2.0.1 release](https://github.com/eq-p99-tools/p99-login-proxy/releases/tag/v2.0.1)
-   under the per-user settings directory. It respects the saved download
-   limit, preserves existing files and never starts the proxy automatically.
-   **More** → **Advanced proxy setup** also accepts a matching local Windows
-   ZIP or Linux AppImage on x86-64 for a separate portable installation.
-2. For first use, open proxy settings, select this installation as primary
-   and configure SSO in the proxy. Opening it may set up WebView2, change
-   login routing or launch its configured game. Keep existing settings and
-   account files with the proxy. The proxy keeps its standalone controls.
-3. Reuse a running proxy or start it in the tray. If the proxy launches
-   the game, leave Play to the proxy. Otherwise confirm that the proxy is
-   ready using **Proxy settings** beside the SSO checkbox. The Titanium Client requires a matching loopback
-   endpoint in `eqhost.txt`. The MA Client receives the local host and port for its
-   P99 preset. The player confirms readiness because the proxy has no
-   external readiness signal. Closing the launcher leaves the game and proxy running.
-4. **Launch EQ** starts the chosen client immediately. Keep both
-   directories trusted and free from concurrent changes. Never patch an
-   active game. The launcher tracks its own child processes only.
+The launcher checks the [signed release channel](tools/MA_CLIENT_RELEASES.md)
+when you select MA Client and at startup for an installed managed client.
+**Launch EQ** checks again if the last check was at least 24 hours ago.
+Updates require approval. You can keep the installed version.
+Project 1999 opens the interactive login screen by default. Choose
+**Offline viewer** to start offline. The launcher never supplies credentials.
+
+**Use P99 Login Proxy** installs the latest
+[official release](https://github.com/eq-p99-tools/p99-login-proxy/releases/latest)
+if absent, beside `eqgame.exe` as `P99LoginProxy.exe` on Windows or
+`P99LoginProxy.AppImage` on Linux x86-64. The launcher checks free space,
+respects transfer limits and verifies downloads. It preserves existing
+files and verifies a changed proxy against the published release before
+starting it. A running proxy is reused. The proxy manages its own setup,
+login routing and updates. First launch opens its window. Later starts
+can run in the tray. No saved proxy configuration is required.
+
+**Launch EQ** starts the selected client and restarts the proxy if
+selected and no longer running. MA Client uses the loopback address from
+`eqhost.txt` for proxy login. If the proxy is configured to start EQ
+itself, let it do so. Closing the launcher leaves both programs running.
+Keep the game folder trusted and close the game before modifying files.
 
 ## Check or repair an existing installation
 
 1. Open **Manage files** or **More → Files & packs** and choose one
    installation folder. On a managed install, **Installation** checks the
    local inventory. Switch to **Zones & packs** for the GitHub inventory.
-2. Choose **Verify files** for a read-only check. Kunark and Velious are
+2. Choose **Verify files** for a read-only check. Both this scan and
+   **Preview repair** show installed MA Client and P99 Login Proxy versions
+   separately from game file differences. Versions are identified by
+   SHA-256. Unrecognized copies and unavailable update information are
+   labeled separately. Game repairs leave these programs and unlisted
+   files alone. Kunark and Velious are
    selected by default. Add Luclin if needed. Combine compatible map packs
    and UI skins. Skin selection controls installation
    only. Conflicting files must be resolved by deselecting a pack.
 3. For new packs, use **Zones & packs**. Choose the packs and select
-   **Install packs**. Review download sizes, file paths and free space,
-   then choose **Review downloads** and confirm **Download and install**. The launcher uses HTTPS for
+   **Install packs**. Review download sizes and free space. Expand **Files
+   to install** to inspect paths. Choose **Download and install** to approve.
+   The launcher uses HTTPS for
    approved publisher ZIPs, verifies the archive and each selected file,
    and preserves existing files. Packs without a verified archive cannot
    be fetched this way.
@@ -195,9 +201,9 @@ builds may lack these modes. The launcher never supplies login credentials.
    data with a different size or SHA-256. This can include intentional
    edits. Review the list before approving. Allowed differences are skipped.
    Setup backs up originals before replacing them.
-5. Choose **Review repair** to check the source, destination, file count,
-   bytes and unresolved issues. **Cancel** or Escape returns to the preview
-   without writing. Choose **Download and repair** to proceed. The app
+5. Expand **Files to install** to inspect paths and replacements.
+   **Cancel** or Escape closes the preview without writing.
+   Choose **Download and repair** to proceed. The app
    checks each staged file and scans the destination again. Repeat the preview
    after interruption. Files already added remain in place.
 

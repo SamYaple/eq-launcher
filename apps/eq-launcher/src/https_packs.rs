@@ -18,7 +18,7 @@ use std::{
 #[derive(Debug)]
 pub struct Preview {
     pub plan: torrent::Plan,
-    pub archives: Vec<Archive>,
+    pub downloads: Vec<(String, u64)>,
     bundle: Bundle,
     batches: Vec<Batch>,
     settings: Settings,
@@ -198,7 +198,8 @@ pub fn preview(
     control: &Control<'_>,
 ) -> Result<Preview> {
     bundle.recheck(control)?;
-    let scope = scope(&bundle.inventory()?, selection)?;
+    let inventory = bundle.inventory()?;
+    let scope = scope(&inventory, selection)?;
     let plan = torrent::preview(
         root,
         staging,
@@ -224,7 +225,17 @@ pub fn preview(
             });
         }
     }
-    let archives = batches.iter().map(|b| b.archive.clone()).collect();
+    let downloads = batches
+        .iter()
+        .map(|b| {
+            let label = inventory
+                .options
+                .iter()
+                .find(|opt| opt.id == b.entries[0].component)
+                .map_or_else(|| b.archive.destination.clone(), |opt| opt.label.clone());
+            (label, b.archive.size)
+        })
+        .collect();
     let base = stage_base(&plan)?;
     let (budgets, space_error) = match plan.space_error() {
         Some(message) => (vec![], Some(message.to_owned())),
@@ -251,7 +262,7 @@ pub fn preview(
     };
     Ok(Preview {
         plan,
-        archives,
+        downloads,
         bundle,
         batches,
         settings,
@@ -264,7 +275,7 @@ pub fn preview(
 
 impl Preview {
     pub fn download_bytes(&self) -> u64 {
-        self.archives.iter().map(|a| a.size).sum()
+        self.batches.iter().map(|b| b.archive.size).sum()
     }
 
     pub fn budgets(&self) -> &[VolumeBudget] {
@@ -289,9 +300,10 @@ impl Preview {
         ensure!(
             self.plan.replacements().is_empty()
                 && self
-                    .archives
+                    .downloads
                     .iter()
-                    .eq(self.batches.iter().map(|b| &b.archive)),
+                    .map(|(_, size)| *size)
+                    .eq(self.batches.iter().map(|b| b.archive.size)),
             "Reviewed pack list changed"
         );
         self.plan.recheck()?;

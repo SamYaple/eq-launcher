@@ -44,7 +44,7 @@ fn lan_peer(value: Option<&str>) -> Result<Option<SocketAddr>> {
 pub struct Preview {
     pub plan: torrent::Plan,
     pub layers: usize,
-    pub names: Vec<String>,
+    pub downloads: Vec<(String, u64)>,
     pub settings: Settings,
     pub peer: Option<SocketAddr>,
     bundle: Bundle,
@@ -117,12 +117,15 @@ impl Bundle {
         }
     }
 
-    pub fn inventory(&self) -> Result<Catalog> {
-        let manifest = match self {
-            Self::Builtin { manifest, .. } => *manifest,
+    fn manifest(&self) -> &[u8] {
+        match self {
+            Self::Builtin { manifest, .. } => manifest,
             Self::Signed(release) => release.manifest(),
-        };
-        Catalog::load(manifest.to_vec(), NAME.into())
+        }
+    }
+
+    pub fn inventory(&self) -> Result<Catalog> {
+        Catalog::load(self.manifest().to_vec(), NAME.into())
     }
 
     fn source(&self) -> Source {
@@ -177,19 +180,27 @@ impl Bundle {
             control,
             crate::review::repair_config(crate::review::config_path(), include_damaged)?.as_deref(),
         )?;
-        let names = catalog
-            .group(plan.additions())?
+        let groups = catalog.group(plan.additions())?;
+        let labels = eq_install::manifest::component_labels(self.manifest())?;
+        let downloads = groups
             .iter()
-            .map(|g| g.layer.id().to_owned())
-            .collect::<Vec<_>>();
+            .map(|group| {
+                let label = group
+                    .files
+                    .first()
+                    .and_then(|file| labels.get(&file.component))
+                    .map_or_else(|| group.layer.id().to_owned(), Clone::clone);
+                (label, group.files.iter().map(|file| file.size).sum())
+            })
+            .collect();
         let mut settings = transfers::load(&eq_install::transfer_settings_path()?)?;
         // A saved HTTP limit can exceed the engine's 32-bit byte rate.
         settings.max_download_mb_per_sec =
             settings.max_download_mb_per_sec.min(u32::MAX / 1_000_000);
         Ok(Preview {
             plan,
-            layers: names.len(),
-            names,
+            layers: groups.len(),
+            downloads,
             settings,
             peer: lan_peer(option_env!("EQ_REPAIR_LAN_PEER"))?,
             bundle: self.clone(),
@@ -296,7 +307,8 @@ mod tests {
         let preview = app
             .ready_torrent()
             .with_context(|| format!("Preview failed {:?}", app.error))?;
-        assert_eq!(preview.names, ["base"]);
+        assert_eq!(preview.downloads.len(), 1);
+        assert_eq!(preview.downloads[0].1, 11);
         assert_eq!(preview.plan.additions().len(), 1);
         assert_eq!(preview.plan.unresolved().len(), 1);
         let control = Control {
@@ -308,7 +320,7 @@ mod tests {
         app.answer_confirmation(true);
         assert!(app.job.is_none());
         app.request_confirmation();
-        assert!(app.confirming);
+        assert!(!app.confirming);
         app.answer_confirmation(false);
         assert!(app.ready_torrent().is_some() && app.job.is_none());
         assert!(dir.path().read_dir()?.next().is_none());
@@ -396,9 +408,9 @@ mod tests {
         let count = preview.plan.additions().len();
         eprintln!(
             "Reviewing {} archives and {count} files",
-            preview.archives.len()
+            preview.downloads.len()
         );
-        assert!(!preview.archives.is_empty() && count > 0);
+        assert!(!preview.downloads.is_empty() && count > 0);
         assert!(
             preview.unresolved().is_empty(),
             "{:?}",
@@ -407,7 +419,7 @@ mod tests {
         assert!(std::fs::read_dir(&root)?.next().is_none() && !stage.exists());
         assert_eq!(preview.apply(&control)?, count);
         let again = check()?;
-        assert!(again.plan.additions().is_empty() && again.archives.is_empty());
+        assert!(again.plan.additions().is_empty() && again.downloads.is_empty());
         assert!(
             again.unresolved().is_empty(),
             "{:?}",

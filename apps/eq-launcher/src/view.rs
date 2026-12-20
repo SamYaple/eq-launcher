@@ -1,6 +1,6 @@
 use eframe::egui::{self, Color32, RichText, Ui};
 use eq_install::{State, repair::graphics};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub const TITANIUM_CLIENT: &str = "Titanium Client";
 pub const MA_CLIENT: &str = "MA Client";
@@ -64,8 +64,12 @@ pub fn theme(ctx: &egui::Context) {
 pub fn capacity(bytes: u64) -> String {
     if bytes >= 1 << 30 {
         format!("{:.2} GiB", bytes as f64 / (1_u64 << 30) as f64)
-    } else {
+    } else if bytes >= 1 << 20 {
         format!("{:.1} MiB", bytes as f64 / (1_u64 << 20) as f64)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.)
+    } else {
+        format!("{bytes} bytes")
     }
 }
 
@@ -111,68 +115,146 @@ pub fn display_path(path: &str) -> String {
     }
 }
 
-pub fn pack_issues(ui: &mut Ui, preview: &crate::https_packs::Preview) {
-    let files = preview.plan.additions();
-    if files.is_empty() && preview.unresolved().is_empty() {
-        ui.colored_label(MINT, "Selected packs are already installed.");
+fn download_summary(
+    ui: &mut Ui,
+    downloads: &[(String, u64)],
+    total: u64,
+    method: &str,
+    plan: &eq_install::repair::torrent::Plan,
+    budgets: &[eq_install::space::VolumeBudget],
+    error: Option<&str>,
+) {
+    ui.strong(format!("Download {} via {method}", capacity(total)));
+    for (name, size) in downloads {
+        ui.label(format!("{name}  ·  {}", capacity(*size)));
     }
-    for reason in preview.unresolved() {
-        ui.colored_label(GOLD, reason);
+    ui.separator();
+    if let Some(message) = error {
+        ui.colored_label(GOLD, message);
     }
-    if files.is_empty() {
-        return;
-    }
-    let bytes = preview.download_bytes();
-    ui.strong(format!(
-        "Download {} over HTTPS · {} missing files",
-        capacity(bytes),
-        files.len()
-    ));
-    for archive in &preview.archives {
+    for volume in budgets {
+        let role = if budgets.len() == 1 {
+            "Disk space"
+        } else if plan.staging_parent().starts_with(&volume.directory) {
+            "Temporary storage"
+        } else {
+            "Installation"
+        };
+        let path = display_path(&volume.directory.display().to_string());
+        let drive = path.get(..2).filter(|s| s.ends_with(':')).unwrap_or("");
         ui.label(format!(
-            "{}  ·  {}",
-            archive.destination,
-            capacity(archive.size)
+            "{role} {drive}  ·  {} needed  ·  {} available",
+            capacity(volume.required),
+            capacity(volume.available)
         ))
-        .on_hover_text(&archive.url);
+        .on_hover_text(path);
     }
-    storage(ui, preview.budgets(), preview.space_error());
+    let modified = plan.replacements();
+    if !modified.is_empty() {
+        ui.colored_label(GOLD, format!(
+            "Back up and replace {} modified files. Originals will be kept in the game folder ({}).",
+            modified.len(), capacity(plan.backup_bytes())));
+    }
     ui.collapsing("Files to install", |ui| {
-        egui::ScrollArea::vertical().max_height(150.).show_rows(
-            ui,
-            18.,
-            files.len(),
-            |ui, rows| {
-                for row in rows {
-                    ui.label(&files[row].path);
+        let replacing: std::collections::HashSet<_> = modified.iter().map(|f| &f.path).collect();
+        let files = plan.additions();
+        egui::ScrollArea::vertical()
+            .id_salt("planned files")
+            .max_height(150.)
+            .show_rows(ui, 20., files.len(), |ui, rows| {
+                for file in &files[rows] {
+                    let text = if replacing.contains(&file.path) {
+                        format!("Replace  ·  {}", file.path)
+                    } else {
+                        file.path.clone()
+                    };
+                    ui.add(egui::Label::new(&text).truncate())
+                        .on_hover_text(text);
                 }
-            },
-        );
+            });
     });
 }
 
-pub fn torrent_issues(ui: &mut Ui, preview: &mut crate::torrents::Preview) {
-    let plan = &preview.plan;
-    file_issues(
-        ui,
-        plan.additions(),
-        plan.replacements(),
-        plan.backup_bytes(),
-        plan.unresolved(),
-    );
-    if !plan.additions().is_empty() {
-        ui.label(format!(
-            "{} torrent layers · {:.1} MB of files",
-            preview.layers,
-            plan.bytes() as f64 / 1e6
-        ));
-        storage(ui, plan.budgets(), plan.space_error());
-        ui.label(preview.names.join(", "));
-        ui.horizontal_wrapped(|ui| {
-            ui.label("This download");
-            transfer_fields(ui, &mut preview.settings, u32::MAX / 1_000_000);
-        });
+fn skipped_files(ui: &mut Ui, skipped: &[String]) {
+    if skipped.is_empty() {
+        return;
     }
+    ui.collapsing(
+        RichText::new(format!("Files that can’t be installed ({})", skipped.len())).color(GOLD),
+        |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("skipped")
+                .max_height(115.)
+                .show_rows(ui, 22., skipped.len(), |ui, range| {
+                    for reason in &skipped[range] {
+                        ui.add(egui::Label::new(reason).truncate())
+                            .on_hover_text(reason);
+                    }
+                });
+        },
+    );
+}
+
+pub fn pack_issues(ui: &mut Ui, preview: &crate::https_packs::Preview) {
+    if !preview.plan.additions().is_empty() {
+        download_summary(
+            ui,
+            &preview.downloads,
+            preview.download_bytes(),
+            "HTTPS",
+            &preview.plan,
+            preview.budgets(),
+            preview.space_error(),
+        );
+    } else if preview.unresolved().is_empty() {
+        ui.colored_label(MINT, "Selected packs are already installed.");
+    }
+    skipped_files(ui, preview.unresolved());
+}
+
+pub fn torrent_issues(ui: &mut Ui, preview: &crate::torrents::Preview) {
+    let plan = &preview.plan;
+    if !plan.additions().is_empty() {
+        download_summary(
+            ui,
+            &preview.downloads,
+            plan.bytes(),
+            "BitTorrent",
+            plan,
+            plan.budgets(),
+            plan.space_error(),
+        );
+        ui.colored_label(
+            MUTED,
+            "Public peers and the tracker can see your IP address and the torrents you request.",
+        );
+        if let Some(peer) = preview.peer {
+            ui.label(format!("This test build also connects to LAN seed {peer}."));
+        }
+    } else if plan.unresolved().is_empty() {
+        ui.colored_label(MINT, "No repairs needed for this selection.");
+    }
+    skipped_files(ui, plan.unresolved());
+}
+
+pub fn download_actions(ui: &mut Ui, action: &str, ready: bool) -> Option<bool> {
+    ui.horizontal(|ui| {
+        let cancel = ui.button("Cancel");
+        let approve = ui.add_enabled(
+            ready,
+            egui::Button::new(RichText::new(action).strong().color(INK))
+                .fill(GOLD)
+                .min_size(egui::vec2(0., BUTTON_HEIGHT)),
+        );
+        if cancel.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            Some(false)
+        } else if approve.clicked() && !approve.double_clicked() && !approve.triple_clicked() {
+            Some(true)
+        } else {
+            None
+        }
+    })
+    .inner
 }
 
 /// Report a committed edit. Writing settings on every pixel of a drag
@@ -225,126 +307,6 @@ pub fn transfer_fields(
     [rate, peers]
         .into_iter()
         .any(|r| r.drag_stopped() || r.changed() && !r.dragged())
-}
-
-fn replacements(ui: &mut Ui, files: &[eq_install::Entry], backup: u64) {
-    if files.is_empty() {
-        return;
-    }
-    ui.colored_label(
-        GOLD,
-        format!("Back up and replace {} modified files", files.len()),
-    );
-    ui.label(format!(
-        "Keep {} of originals in a .eq-launcher-repair- folder inside this installation.",
-        capacity(backup)
-    ));
-    egui::ScrollArea::vertical()
-        .id_salt("replace")
-        .max_height(110.)
-        .show_rows(ui, 22., files.len(), |ui, range| {
-            for file in &files[range] {
-                let text = format!("{}    {} bytes", file.path, file.size);
-                ui.add(egui::Label::new(&text).truncate())
-                    .on_hover_text(text);
-            }
-        });
-}
-
-fn file_issues(
-    ui: &mut Ui,
-    requested: &[eq_install::Entry],
-    modified: &[eq_install::Entry],
-    backup: u64,
-    skipped: &[String],
-) {
-    let replace: std::collections::HashSet<_> = modified.iter().map(|f| &f.path).collect();
-    let missing: Vec<_> = requested
-        .iter()
-        .filter(|f| !replace.contains(&f.path))
-        .collect();
-    ui.strong("Repair preview");
-    if modified.is_empty() {
-        ui.label("No changes yet. Existing files will stay in place.");
-    } else {
-        ui.label("No files have changed. Clear Include damaged files to skip replacements.");
-        replacements(ui, modified, backup);
-    }
-    if missing.is_empty() && skipped.is_empty() && modified.is_empty() {
-        ui.colored_label(MINT, "No repairs needed for this selection.");
-        return;
-    }
-    if !skipped.is_empty() {
-        ui.colored_label(GOLD, format!("Cannot repair ({})", skipped.len()));
-        egui::ScrollArea::vertical()
-            .id_salt("unresolved")
-            .max_height(115.)
-            .show_rows(ui, 22., skipped.len(), |ui, range| {
-                for reason in &skipped[range] {
-                    ui.add(egui::Label::new(reason).truncate())
-                        .on_hover_text(reason);
-                }
-            });
-    }
-    if !missing.is_empty() {
-        ui.colored_label(
-            MINT,
-            format!("Missing files ready to add ({})", missing.len()),
-        );
-        egui::ScrollArea::vertical()
-            .id_salt("missing")
-            .max_height(150.)
-            .show_rows(ui, 22., missing.len(), |ui, range| {
-                for file in &missing[range] {
-                    let line = format!("{}    {} bytes", file.path, file.size);
-                    ui.add(egui::Label::new(&line).truncate())
-                        .on_hover_text(line);
-                }
-            });
-    }
-}
-
-pub fn confirm_torrent(
-    ctx: &egui::Context,
-    preview: &crate::torrents::Preview,
-    target: &Path,
-) -> Option<bool> {
-    confirmation(ctx, "Download and repair", |ui| {
-        let plan = &preview.plan;
-        ui.heading("Download and repair these files?");
-        ui.label(format!(
-            "Add {} missing files. Download {:.1} MB from {} public torrents.",
-            plan.additions().len() - plan.replacements().len(),
-            plan.bytes() as f64 / 1e6,
-            preview.layers
-        ));
-        replacements(ui, plan.replacements(), plan.backup_bytes());
-        ui.label(display_path(&target.display().to_string()));
-        ui.label("The tracker, DHT and peers can see your IP address and which torrents you request. Downloads never upload game files. Seeding is a separate setting under More.");
-        if let Some(peer) = preview.peer {
-            ui.label(format!("This test build also connects to LAN seed {peer}."));
-        }
-        ui.label("If you cancel, completed repairs will stay in place.");
-        if !plan.unresolved().is_empty() {
-            ui.colored_label(
-                GOLD,
-                format!("{} issues will remain unresolved.", plan.unresolved().len()),
-            );
-        }
-    })
-}
-
-pub fn confirm_packs(
-    ctx: &egui::Context,
-    preview: &crate::https_packs::Preview,
-    target: &Path,
-) -> Option<bool> {
-    confirmation(ctx, "Download and install", |ui| {
-        ui.heading("Install selected packs?");
-        ui.label(display_path(&target.display().to_string()));
-        ui.label("Existing files will be preserved. Each archive and selected file is checked before installation.");
-        pack_issues(ui, preview);
-    })
 }
 
 pub fn texture_list(ui: &mut Ui, plan: &graphics::Plan) {

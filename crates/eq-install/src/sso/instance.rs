@@ -22,20 +22,33 @@ fn candidate(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['.', '-', '_']))
 }
 
-/// Only a hint until the user recognizes the program and confirms readiness.
-/// An inaccessible process, multiple candidates or an AppImage's detached
-/// inner binary need a manual handoff. Never guess which one owns the tray.
-pub fn running() -> Result<Option<Instance>> {
+fn process_list() -> Result<System> {
     let mut system = System::new().context("Cannot inspect running applications.")?;
     let basic = ProcessRefreshKind::nothing().without_tasks();
     ensure!(
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, basic) > 0,
         "Cannot check running applications. Use the proxy directly."
     );
-    let mut matches = system
-        .processes()
-        .values()
-        .filter(|p| candidate(p.name()) && p.status() != sysinfo::ProcessStatus::Zombie);
+    Ok(system)
+}
+
+fn proxy_process(p: &sysinfo::Process) -> bool {
+    candidate(p.name()) && p.status() != sysinfo::ProcessStatus::Zombie
+}
+
+/// A duplicate-start hint only. Never trust a process name to attest a
+/// binary, identify the active installation or infer login readiness. A
+/// Linux AppImage can present both a runtime and an inner process.
+pub fn detected() -> Result<bool> {
+    Ok(process_list()?.processes().values().any(proxy_process))
+}
+
+/// Only a hint until the user recognizes the program and confirms readiness.
+/// An inaccessible process, multiple candidates or an AppImage's detached
+/// inner binary need a manual handoff. Never guess which one owns the tray.
+pub fn running() -> Result<Option<Instance>> {
+    let mut system = process_list()?;
+    let mut matches = system.processes().values().filter(|p| proxy_process(p));
     let Some(first) = matches.next() else {
         return Ok(None);
     };
@@ -47,7 +60,9 @@ pub fn running() -> Result<Option<Instance>> {
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
-        basic.with_exe(UpdateKind::Always),
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_exe(UpdateKind::Always),
     );
     let process = system
         .process(pid)
@@ -182,6 +197,25 @@ fn owns(_: &Instance, _: SocketAddrV4) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_portable_proxy_processes_including_short_linux_names() {
+        for name in [
+            "P99LoginProxy",
+            "P99LoginProxy.exe",
+            "p99loginproxy-2.0.1.exe",
+            "P99LoginProxy.A",
+        ] {
+            assert!(candidate(name.as_ref()));
+        }
+        for name in [
+            "eqgame.exe",
+            "P99LoginProxyHelper",
+            "other-P99LoginProxy.exe",
+        ] {
+            assert!(!candidate(name.as_ref()));
+        }
+    }
 
     #[test]
     fn only_the_selected_udp_endpoint_is_relevant() {

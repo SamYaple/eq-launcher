@@ -91,6 +91,11 @@ pub fn local_setting(path: &str) -> bool {
     if path.contains('/') {
         return false;
     }
+    // The portable proxy is verified by its own installer. Keep the exact
+    // program and its private files out of game repair, never whole folders.
+    if path.eq_ignore_ascii_case(crate::proxy_install::executable_name()) {
+        return true;
+    }
     let lower = path.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -101,6 +106,10 @@ pub fn local_setting(path: &str) -> bool {
             | "eqclient.xml"
             | "loginsettings.ini"
             | "eqlsclient.ini"
+            | "proxyconfig.ini"
+            | "local_accounts.csv"
+            | "local_characters.csv"
+            | "proxy.log"
     ) || lower.strip_suffix(".ini").is_some_and(|stem| {
         // Titanium saves <character>_<server> and UI_<character>_<server>.
         let character = stem.strip_prefix("ui_").unwrap_or(stem);
@@ -288,6 +297,24 @@ mod tests {
     }
 
     #[test]
+    fn proxy_exclusions_do_not_hide_nested_or_similarly_named_files() -> Result<()> {
+        let tmp = tempdir()?;
+        fs::create_dir(tmp.path().join("P99 Login Proxy"))?;
+        let paths = [
+            "P99 Login Proxy/proxyconfig.ini",
+            "local_accounts.csv.bak",
+            "P99LoginProxy-copy.exe",
+        ];
+        for name in paths {
+            fs::write(tmp.path().join(name), b"abc")?;
+        }
+        let report = scan(tmp.path(), &paths)?;
+        assert_eq!(report.findings.len(), paths.len());
+        assert!(report.findings.iter().all(|f| f.state == State::Verified));
+        Ok(())
+    }
+
+    #[test]
     fn played_settings_are_excluded_but_staged_settings_and_stock_files_are_verified() -> Result<()>
     {
         let tmp = tempdir()?;
@@ -300,6 +327,11 @@ mod tests {
             "eqlsClient.ini",
             "UI_Player_Blue.ini",
             "Player_Blue.ini",
+            crate::proxy_install::executable_name(),
+            "ProxyConfig.ini",
+            "local_accounts.csv",
+            "local_characters.csv",
+            "proxy.log",
         ];
         for name in settings {
             fs::write(root.join(name), b"edited")?;

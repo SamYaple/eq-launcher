@@ -1,77 +1,101 @@
 # MA Client releases
 
-The launcher and client are independently versioned. The launch contract
-for the first stable channel is an interactive Windows x64 MA Client using
-`--eq-dir` and the P99 profile. Offline mode remains explicit. Do not infer
-Quarm, RoF2 or other server compatibility from a filename. Schema 1 has no
-negotiation for a different launch contract. A breaking CLI, platform or
-profile change requires a launcher change before inclusion in stable.
+The [signed MA Client index](https://github.com/eq-p99-tools/eq-launcher-data/tree/main/ma-client)
+and [game data](DATA_RELEASES.md) use separate signing keys, version
+counters and expiry times. Only the MA Client key can authorize a signed
+client update. The [updater](../crates/eq-install/src/ma_update.rs) derives
+the executable URL from the signed stable release and host target.
 
-## Current build
+## Desktop behavior
 
-The [client updater](../crates/eq-install/src/ma_update.rs) pins Windows x64
-v0.1.0 for explicit installation. It requires the x64 Visual C++ runtime.
-Choose **MA Client**, **Check available download**, then **Review version
-0.1.0**. Confirm the install and use **Launch EQ** separately. On Linux,
-use **Choose a local executable**. Local executables stay outside updates.
+Select **MA Client** in Play and read the risk warning. Choosing **I accept
+the risk** starts the first download and verification. The launcher stores
+the client in your user profile, separate from the EQ folder.
+The first managed release, Windows x64 v0.1.0, requires the x64 Visual C++
+runtime and a separate EQ installation. On Linux, open **More** →
+**MA Client options** to choose a trusted local executable until a signed
+Linux asset is available. Local executables stay outside managed updates.
 
-The client signing key list is empty, so signed startup updates are disabled.
-The [stable data channel](https://github.com/eq-p99-tools/eq-launcher-data/tree/main/stable)
-has separate keys and cannot authorize MA Client binaries.
+Once a managed copy is installed, the launcher checks for updates in the
+background at startup and when you select **MA Client**. **Launch EQ**
+skips the check if the launcher attempted one within the past 24 hours.
+The launcher asks before installing a newer version. Review the release
+notes and choose **Update** or **Keep installed version**. Neither option
+starts the game.
 
-## Assets
+If you already clicked **Launch EQ**, choose **Update and launch** or
+**Launch installed version**. **Cancel** and Escape stop the launch.
+If a release fails to start, open **More** → **MA Client options** and
+choose **Roll back** to restore the previous verified release. The highest
+accepted version still protects against downgrades.
 
-Use the reviewed source commit on main, the matching Cargo version and tag
-`vX.Y.Z` from the client repository. The [launcher draft checks](../.github/RELEASE.md)
-cover launcher binaries only.
-The publisher must validate the reviewed commit, hosted run, provenance,
-and exact bytes before promotion. In the eq-p99-tools/eq-client repository
-the raw asset names for release X.Y.Z are
+If the index endpoint is unavailable, a fresh Windows installation can use
+the built-in v0.1.0 pin. This still requires the executable from GitHub or
+an exact cached copy. The fallback is disabled after a signed checkpoint
+or managed install. An invalid signature or expired index stops the check.
+A verified installed client remains available offline.
 
-* `eq-client-vX.Y.Z-x86_64-pc-windows-msvc.exe`
-* `eq-client-vX.Y.Z-x86_64-unknown-linux-gnu` only when separately validated
+## Publishing an update
 
-A missing platform is unavailable. There is no installer, archive or
-cross-target fallback. Verify the source SHA, filename, target, byte count
-and SHA-256 independently before embedding a bootstrap pin. An unsigned
-bootstrap is for explicit installation only. Neither a sibling checksum
-file nor the release API authorizes an automatic install.
+1. Review the client source commit, Cargo version, tag `vX.Y.Z`, build
+   provenance and exact executable bytes. Confirm compatibility with the
+   interactive `--eq-dir` and P99 launch contract. Publish the verified
+   raw asset to the matching [client release](https://github.com/eq-p99-tools/eq-client/releases).
+   Use the corresponding filename below.
 
-## Stable index for signed client updates
+   * `eq-client-vX.Y.Z-x86_64-pc-windows-msvc.exe`
+   * `eq-client-vX.Y.Z-x86_64-unknown-linux-gnu` once independently qualified
 
-Attach `ma-client-index.json` and `ma-client-index.sig` to the latest GitHub
-release. The signature is 64 raw Ed25519 bytes over the exact JSON bytes,
-including any final newline. Pin public keys in the launcher separately.
-Do not ship private keys. The signed document is at most 4096 bytes.
+   The index also reserves `eq-client-vX.Y.Z-x86_64-apple-darwin` and
+   `eq-client-vX.Y.Z-aarch64-apple-darwin` for future raw macOS executables.
+   macOS packaging and installation remain untested and disabled. Use
+   a separate digest for each build. The hash of a packaged archive cannot
+   identify the executable inside it.
+
+2. Prepare `ma-client/ma-client-index.json` in the data repository. Use the
+   [current JSON](https://github.com/eq-p99-tools/eq-launcher-data/blob/main/ma-client/ma-client-index.json)
+   as a format example. The maximum size is 4,096 bytes.
 
 | Field | Contract |
 | --- | --- |
-| schema | Integer 1 |
-| key_id | Identifier of a previously provisioned signing key |
-| channel | stable |
-| version | Strictly increasing positive integer per index change |
-| issued_at, expires_at | UTC Unix seconds, lifetime at most 31 days |
-| release | Stable X.Y.Z without leading v or build metadata |
-| notes | Plain text, up to 2048 bytes |
-| assets | One or two objects with unique target and name, integer size in bytes up to 512 MiB and lowercase sha256 |
+| `schema` | Integer 1 |
+| `key_id` | Provisioned MA Client key, initially `ma-2026-12` |
+| `channel` | `stable` |
+| `version` | Increasing positive integer for each index change |
+| `issued_at`, `expires_at` | UTC Unix seconds, lifetime at most 31 days |
+| `release` | Stable X.Y.Z without leading v or build metadata |
+| `notes` | Plain text, up to 2,048 bytes |
+| `assets` | One to four objects with unique `target` and `name`, integer byte `size` up to 512 MiB and lowercase `sha256` |
 
-Use the versioned release URL derived from the signed release and target.
-No URLs come from the document. The installed client is reverified offline.
-An authenticated, unexpired index and opt-in are required for automatic
-upgrades. The local clock must be correct. Separate persisted checkpoints
-reject older indexes and conflicting same-version bytes. Rollback disables
-automatic updates and keeps the version floor.
+3. Sign the exact JSON bytes offline with the dedicated MA Client key.
+   Preserve any final newline. Place the 64 raw Ed25519 signature bytes
+   in `ma-client/ma-client-index.sig`. Keep the private key outside Git.
+   Verify the signature and executable hashes before committing both
+   metadata files together on `main`.
+4. On a supported platform with a published asset, run the live metadata
+   check from the launcher checkout. It contacts GitHub in an isolated
+   profile and requires a valid signed result. It downloads no executable.
 
-## Startup behavior
+```sh
+cargo test --locked -p eq-install --lib live_ma_client_index -- --ignored --nocapture
+```
 
-With an installed managed client and a signed channel, **Manual checks only**
-is the default. **Notify only** checks signed metadata at startup and shows
-an available version on Play. Choose **MA Client** and **Check for updates**
-to review the notes and approve installation. **Install automatically**
-permits a verified upgrade while idle. The launcher checks approval again
-before downloading and activating it. None of these options starts the game.
-If a new executable fails to start, open **MA Client**, review **Roll back**
-and select the previous verified version. Launch again explicitly.
+5. On Windows x64, exercise first installation from Play in a temporary
+   profile. This separate test downloads the executable at up to 60 MB/s,
+   checks the signed checkpoint and verified copy, and confirms that the
+   next startup stays quiet and a recent check suppresses another launch
+   check. It never starts the downloaded client.
 
-Provision the client signing keys in a reviewed launcher build before enabling
-this channel. Test keys are scoped to offline tests.
+```sh
+cargo test --locked -p eq-launcher live_ma_client_switch_and_startup -- --ignored --nocapture
+```
+
+## Renewal and rotation
+
+Index version 1 expires **2027-01-19 09:13:48 UTC**. Aim to renew by
+**2027-01-12** and one week before each subsequent expiry. Increment
+`version` for a renewal even when `release` stays the same. Keep the same
+executable hash and length for an existing release. Publish changed bytes
+under a newer release number. For key rotation, ship the new public key
+alongside the old one before switching signers. Retire the old key in a
+subsequent launcher build.

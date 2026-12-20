@@ -394,7 +394,10 @@ fn finish(app: &mut Launcher) -> &Outcome {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(app.error.is_none(), "{:?}", app.error);
+    let reveal = app.reveal_results;
     render(app);
+    // The throwaway context above cannot scroll the interactive test window.
+    app.reveal_results = reveal;
     app.output.as_ref().unwrap()
 }
 
@@ -500,7 +503,7 @@ fn desktop_scan_preserves_customizations_and_rescans_without_repair_source() -> 
 }
 
 #[test]
-fn cancellation_keeps_the_preview_but_a_new_scan_invalidates_confirmation() -> Result<()> {
+fn graphics_approval_cannot_apply_downloads_and_a_new_scan_discards_the_preview() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let target = temp.path();
     let mut app = Launcher::new()?;
@@ -523,7 +526,7 @@ fn cancellation_keeps_the_preview_but_a_new_scan_invalidates_confirmation() -> R
     app.answer_confirmation(true);
     assert!(app.job.is_none());
     app.request_confirmation();
-    assert!(app.confirming);
+    assert!(!app.confirming);
     app.answer_confirmation(false);
     assert!(!app.confirming);
     assert!(app.job.is_none());
@@ -535,7 +538,7 @@ fn cancellation_keeps_the_preview_but_a_new_scan_invalidates_confirmation() -> R
     assert_eq!(fs::read_dir(target)?.count(), 0);
 
     app.request_confirmation();
-    assert!(app.confirming);
+    assert!(!app.confirming);
     app.start(Request::Scan);
     assert!(!app.confirming);
     assert!(app.output.is_none());
@@ -657,11 +660,21 @@ fn keyboard_verifies_and_previews_repairs_with_one_folder() -> Result<()> {
         };
         assert_eq!(preview.plan.replacements().len(), usize::from(recovery));
         assert_eq!(preview.plan.additions().len(), 1);
-        activate(&mut app, "Review repair", 0);
-        assert!(app.confirming);
-        frame(&mut app, &ctx, None);
+        for _ in 0..8 {
+            frame(&mut app, &ctx, None);
+        }
+        let out = frame(&mut app, &ctx, None);
+        let shows = |name: &str| {
+            out.shapes.iter().any(|s| {
+                matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text() == name)
+            })
+        };
+        assert!(shows("Download and repair") && shows("Files to install"));
+        assert!(!shows("Review repair") && !shows("Torrent peers"));
+        assert!(!app.confirming && app.job.is_none());
         frame(&mut app, &ctx, Some(Key::Escape));
-        assert!(!app.confirming && app.job.is_none() && app.ready_torrent().is_some());
+        assert!(!app.confirming && app.job.is_none() && app.output.is_none());
         if recovery {
             assert_eq!(fs::read(target.join("classic.dat"))?, b"damaged");
         } else {
@@ -672,7 +685,7 @@ fn keyboard_verifies_and_previews_repairs_with_one_folder() -> Result<()> {
 }
 
 #[test]
-fn repair_dialog_escapes_safely_and_requires_moving_focus_to_approve() -> Result<()> {
+fn repair_summary_escapes_safely_and_requires_moving_focus_to_approve() -> Result<()> {
     use egui::Key::{Enter, Escape, Tab};
     let temp = tempfile::tempdir()?;
     let target = temp.path();
@@ -698,26 +711,28 @@ fn repair_dialog_escapes_safely_and_requires_moving_focus_to_approve() -> Result
         }
         ctx.run_ui(input, |ui| app.draw(ui)).textures_delta.clear();
     };
-    for key in [Escape, Enter] {
-        app.request_confirmation();
-        frame(&mut app, None);
-        frame(&mut app, None);
-        assert!(app.confirming);
-        frame(&mut app, Some(key));
-        assert!(!app.confirming, "{key:?} should dismiss the dialog");
-        assert!(app.job.is_none());
-        assert_eq!(fs::read_dir(target)?.count(), 0);
-        frame(&mut app, None);
-    }
-    app.request_confirmation();
     frame(&mut app, None);
-    frame(&mut app, None);
-    frame(&mut app, Some(Tab));
-    frame(&mut app, None);
-    assert!(app.confirming && app.job.is_none());
     frame(&mut app, Some(Enter));
+    assert!(app.ready_torrent().is_some() && app.job.is_none());
+    frame(&mut app, Some(Escape));
+    assert!(app.output.is_none() && app.job.is_none());
+    assert_eq!(fs::read_dir(target)?.count(), 0);
+    app.start(Request::PreviewTorrent(repair_bundle()));
+    assert!(matches!(finish(&mut app), Outcome::Torrent(_)));
+    for _ in 0..60 {
+        frame(&mut app, None);
+        let focused = ctx
+            .memory(|m| m.focused())
+            .and_then(|id| ctx.read_response(id));
+        let out = ctx.run_ui(Default::default(), |ui| app.draw(ui));
+        if focused.is_some_and(|r| out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text() == "Download and repair" && r.rect.contains(t.visual_bounding_rect().center())))) {
+            frame(&mut app, Some(Enter));
+            break;
+        }
+        frame(&mut app, Some(Tab));
+    }
     assert!(!app.confirming && app.job.is_some() && app.output.is_none());
-    app.answer_confirmation(true);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while app.job.is_some() {
         app.poll();
