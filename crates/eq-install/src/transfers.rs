@@ -4,7 +4,66 @@
 use crate::preferences;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// One timeline for all limited payloads in this process. At the same rate
+/// two jobs share one quota. A job with a different frozen rate buys time
+/// at its own rate, without resetting another provider's reservations.
+static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+const QUANTUM: Duration = Duration::from_millis(25);
+
+pub struct DownloadBudget {
+    rate: Option<u64>,
+    start: Instant,
+}
+
+impl DownloadBudget {
+    pub fn new(rate: Option<u64>) -> Result<Self> {
+        ensure!(rate != Some(0), "Download rate must be positive");
+        Ok(Self {
+            rate,
+            start: Instant::now(),
+        })
+    }
+
+    /// Charge actual bytes (including retries), never holding the shared
+    /// lock over a sleep or network call. Limit idle credit to one quantum.
+    pub fn charge(&self, bytes: usize, cancelled: impl Fn() -> bool) -> Result<()> {
+        let Some(rate) = self.rate else { return Ok(()) };
+        if bytes == 0 {
+            return Ok(());
+        }
+        ensure!(!cancelled(), "cancelled");
+        let ns = (bytes as u128 * 1_000_000_000).div_ceil(u128::from(rate));
+        let duration = Duration::from_nanos(u64::try_from(ns)?);
+        let deadline = {
+            let mut next = NEXT
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Download budget unavailable"))?;
+            let now = Instant::now();
+            let floor = now.checked_sub(QUANTUM).unwrap_or(now).max(self.start);
+            let finish = next
+                .unwrap_or(floor)
+                .max(floor)
+                .checked_add(duration)
+                .ok_or_else(|| anyhow::anyhow!("Download duration overflow"))?;
+            *next = Some(finish);
+            finish
+        };
+        loop {
+            ensure!(!cancelled(), "cancelled");
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(QUANTUM));
+        }
+    }
+}
 
 pub const MAX_MB_PER_SEC: u32 = 10_000;
 pub const MAX_CONNECTIONS: u16 = 1_000;

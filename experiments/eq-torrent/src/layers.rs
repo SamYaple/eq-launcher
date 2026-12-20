@@ -29,6 +29,25 @@ pub struct Source<'a> {
 /// An inventory read from bytes authenticated against a caller-trusted pin.
 pub struct Release(Catalog);
 
+/// Peer limits are for the whole launcher. A download must wait for the
+/// previous seed session to finish shutting down, even on a folder switch.
+pub(crate) fn peer_session(control: &Control<'_>) -> Result<std::sync::MutexGuard<'static, ()>> {
+    use std::sync::{Mutex, TryLockError};
+    static SESSION: Mutex<()> = Mutex::new(());
+    loop {
+        active(control.cancel)?;
+        match SESSION.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(25))
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                anyhow::bail!("Previous peer session failed. Restart the launcher.")
+            }
+        }
+    }
+}
+
 pub(crate) fn validate_layer(
     data: &[u8],
     group: &Group<'_>,
@@ -195,6 +214,7 @@ impl Release {
         // create_stage repeats the plan's destination and disk checks. The
         // catalog enforces disjoint paths, so write each file once in place.
         active(control.cancel)?;
+        let _session = peer_session(control)?;
         let stage = approved.create_stage()?;
         check_stage(stage.path())?;
         let mut offset = 0;

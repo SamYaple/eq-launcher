@@ -458,7 +458,8 @@ impl Launcher {
                 if matches!(
                     &request,
                     Request::Apply(_) | Request::ApplyGraphics(_) | Request::ApplyTorrent(_)
-                ) && self.session.root() == target
+                ) && (self.session.root() == target
+                    || matches!(&request, Request::ApplyTorrent(_)))
                     && let Some(sharing) = &mut self.sharing
                 {
                     sharing.refresh();
