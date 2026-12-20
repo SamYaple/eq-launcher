@@ -29,3 +29,8 @@ rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
+
+[[example]]
+name = "data_release"
+path = "../../tools/data_release.rs"
+test = true

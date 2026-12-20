@@ -103,7 +103,8 @@ pub fn choices(json: &[u8], profile: &str) -> Result<Vec<Choice>> {
 /// Validate the data-channel defaults and the entire public seed scope,
 /// including optional components not selected for this scan. A manifest may
 /// contain additional local-only entries. A swarm cannot include any such extras.
-pub(crate) fn release_revision(json: &[u8], catalog: &[Entry]) -> Result<String> {
+#[doc(hidden)]
+pub fn release_revision(json: &[u8], catalog: &[Entry]) -> Result<String> {
     let doc = Manifest::parse(json)?;
     ensure!(doc.profiles.len() <= 32, "Too many release profiles");
     for profile in &doc.profiles {
