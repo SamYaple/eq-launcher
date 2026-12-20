@@ -47,7 +47,7 @@ pub fn theme(ctx: &egui::Context) {
         w.noninteractive.fg_stroke.color = rgb(229, 235, 242);
         w.noninteractive.bg_stroke = Stroke::new(1., rgb(50, 68, 86));
         for (widget, bg, edge) in [
-            (&mut w.inactive, rgb(37, 53, 71), rgb(83, 108, 131)),
+            (&mut w.inactive, rgb(37, 53, 71), rgb(104, 132, 156)),
             (&mut w.hovered, rgb(49, 73, 92), rgb(119, 160, 180)),
             (&mut w.active, rgb(36, 86, 93), MINT),
             (&mut w.open, rgb(33, 72, 82), MINT),
