@@ -1,37 +1,48 @@
-# Verify a launcher release draft
+# Build and review desktop releases
 
-## Desktop packages
+Run [Build and publish desktop draft](workflows/release.yml) manually on
+`main`. Enter the complete reviewed commit SHA. To prepare an unpublished
+GitHub release, also select **Create an unpublished prerelease for review**.
+Leaving that option off creates test artifacts and attestations only.
 
-[Desktop packages](workflows/packages.yml) builds the Windows ZIP, Linux
-AppImage and universal macOS DMG. Run it manually or include `[packages]`
-in the commit message on a listed branch. Update the workflow tag together
-with the workspace version. The four native jobs use the checked-out
-commit and lockfile, verify their version strings and collect notices.
-The Mac job joins both native executables and verifies the mounted DMG.
-The final job binds the three packaged files to GitHub build provenance.
-This workflow has no permission to create tags or publish releases.
+1. Update the workspace version, lockfile, workflow tag and
+   [release notes](DRAFT.md) together. Verify the signed data expiry
+   dates and notices. Start from a reviewed main commit with passing CI.
+2. The workflow checks the selected revision and builds from the lockfile
+   on Windows, Linux, Apple silicon and Intel Mac runners. Every native
+   binary must report its source commit, target and version. Both Mac
+   builds go into one DMG. The packaging scripts check the final contents.
+3. The verification job downloads these packages, computes SHA-256 and
+   issues GitHub build attestations. Only the draft job has repository
+   write permission. It checks the source revision, the main CI result
+   and all three attestations before creating a new unpublished draft.
+   It compares each hosted file digest to the same run's artifact.
+4. Use the URL in the workflow summary to review the draft. Check the
+   source SHA, notes and all downloads. Keep the draft unpublished until
+   the maintainer independently approves publication. The workflow does
+   not replace existing releases or upload hand-built files.
 
-Use the `reviewed-desktop-packages` artifact from the successful run.
-Check its `SOURCE_COMMIT` against the reviewed revision. Verify each file
-and the source repository before attaching them to a draft.
+## Verify the downloaded files
+
+Obtain the expected source commit independently from the reviewed build.
+Run this in a directory containing only the three packages, `SHA256SUMS`
+and `SOURCE_COMMIT` with a current GitHub CLI and GNU checksum utilities.
 
 ```bash
+set -euo pipefail
+test "$(cat SOURCE_COMMIT)" = "$COMMIT"
 sha256sum -c SHA256SUMS
 for file in eq-launcher-*; do
   gh attestation verify "$file" --repo eq-p99-tools/eq-launcher \
-    --signer-workflow eq-p99-tools/eq-launcher/.github/workflows/packages.yml
+    --signer-workflow eq-p99-tools/eq-launcher/.github/workflows/release.yml \
+    --source-ref refs/heads/main --source-digest "$COMMIT" --deny-self-hosted-runners
 done
 ```
 
 The Windows build is unsigned. The Mac bundle is ad hoc signed and
 unnotarized. Test native installation and launch on clean machines before
-approving publication. Keep the release in draft while acceptance is pending.
-
-## Raw executable checks
-
-The [manual workflow](workflows/release.yml) creates temporary Actions
-artifacts only. It has read-only repository access. It does not create
-tags, publish files, sign executables or issue attestations.
+approving publication. GitHub build provenance does not supply a platform
+code-signing certificate.
 
 ## Stable data and offline startup
 
@@ -47,41 +58,3 @@ commit and set `EQ_LAUNCHER_DATA_DIR` to the verified absolute `stable/`
 path at build time. The four embedded files change the binary digest.
 Recheck those binaries independently, including offline first launch and
 rejection of expired metadata. No torrent descriptors are embedded.
-
-## Before dispatch
-
-- Require reviewed changes on protected `main`, including workflow changes.
-  The workflow checks the protected ref and expected commit. Review approvals
-  and the protection policy remain the maintainer's responsibility.
-- Check the root `LICENSE` and `THIRD-PARTY-NOTICES.md`. Desktop package
-  builds also use `tools/package_notices.py` to collect dependency notices.
-  The workflow checks their presence and preserves bytes. It cannot assess
-  license coverage.
-- Use **Verify release draft** on `main`. Enter the full reviewed commit
-  and the proposed Cargo version prefixed with `v`, such as `v0.1.0`.
-  An existing tag must already resolve to that commit. For retries rerun
-  all jobs, since each attempt has distinct artifact names.
-
-## After a successful run
-
-Use only the `draft-N` artifact from the attempt that passed **verify**.
-It contains raw Windows and Linux launchers, `SOURCE_COMMIT`, both notices
-and `SHA256SUMS`. Preserve the separate `build-record-N` JSON and its
-independent SHA-256 from the verified run summary. The record binds the
-expected workflow, commit, run, targets and exact draft bytes. It does not certify
-signing, review or reproducibility.
-
-To recheck a clean, extracted draft, substitute the actual values from the
-reviewed source and trusted run. Use the checker from that same commit.
-
-```bash
-python3 -I tools/check_release.py draft --tag v0.1.0 --version 0.1.0 \
-  --commit "$COMMIT" --run-id "$RUN_ID" \
-  --target x86_64-pc-windows-msvc --target x86_64-unknown-linux-gnu \
-  --provenance build-record.json --provenance-sha256 "$PIN"
-```
-
-Actions archives can lose the Linux execute bit. Restore it after verification.
-The smoke test checks `--version` outside the checkout. Before distribution,
-test GUI startup and recovery on clean machines, verify the source tag again,
-and establish independent provenance and publication controls.

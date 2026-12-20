@@ -1,227 +1,259 @@
-name: Verify release draft
-
-# Candidate artifacts only. No tag creation, publication or signing privileges.
-"on":
+name: Build and publish desktop draft
+on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: Proposed tag (vX.Y.Z or vX.Y.Z-rc.N)
-        type: string
-        required: true
       commit:
-        description: Reviewed full commit on protected main
+        description: Full reviewed main commit
         type: string
         required: true
+      draft:
+        description: Create an unpublished prerelease for review
+        type: boolean
+        default: false
 
+# Only the last job can create a draft. No job publishes a release or tag.
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: read
-
-concurrency:
-  group: launcher-draft-${{ github.sha }}
-  cancel-in-progress: false
-
 env:
   RUSTUP_TOOLCHAIN: "1.99.0"
   CARGO_INCREMENTAL: "0"
   EQ_LAUNCHER_COMMIT: ${{ github.sha }}
-  TAG: ${{ inputs.tag }}
-
+  TAG: v0.1.0-rc.1
 jobs:
-  validate:
+  source:
     if: github.repository == 'eq-p99-tools/eq-launcher' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     steps:
-      - name: Require protected main
-        env:
-          PROTECTED: ${{ github.ref_protected }}
-        run: test "$PROTECTED" = true
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Require reviewed source, matching Cargo version and distribution notices
+      - name: Check dispatch against the reviewed revision
         env:
           EXPECTED: ${{ inputs.commit }}
-        run: |
-          set -euo pipefail
-          test "$EXPECTED" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-          python3 -I - <<'PY'
-          import os, re, tomllib
-          from pathlib import Path
-          root = tomllib.loads(Path("Cargo.toml").read_text())
-          app = tomllib.loads(Path("apps/eq-launcher/Cargo.toml").read_text())
-          version = root["workspace"]["package"]["version"]
-          n = r"(?:0|[1-9][0-9]*)"
-          if not re.fullmatch(rf"{n}\.{n}\.{n}(?:-rc\.{n})?", version) or os.environ["TAG"] != "v"+version:
-              raise SystemExit("Expected tag matching the Cargo version")
-          if app["package"]["version"] != {"workspace": True}:
-              raise SystemExit("Launcher must inherit the workspace version")
-          PY
-          if git show-ref --verify --quiet "refs/tags/$TAG"; then
-            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
-          fi
-          for file in LICENSE THIRD-PARTY-NOTICES.md; do
-            git ls-files --error-unmatch -- "$file"
-            test -f "$file" && test ! -L "$file" && test -s "$file" || exit 1
-          done
-          python3 -I -B tools/test_check_release.py -v
+        run: test "$GITHUB_SHA" = "$EXPECTED"
 
-  windows:
-    needs: validate
-    runs-on: windows-2025
+  build:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            ext: .exe
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
-      TARGET: x86_64-pc-windows-msvc
-      EXT: .exe
-    outputs: &build_outputs
-      digest: ${{ steps.smoke.outputs.digest }}
-    steps: &build_steps
+      TARGET: ${{ matrix.target }}
+      EXT: ${{ matrix.ext }}
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-Ctarget-feature=+crt-static"
+    defaults:
+      run:
+        shell: bash
+    steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Quality gates and locked release build
-        shell: bash
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y xvfb xauth x11-utils libgl1-mesa-dri libxkbcommon-x11-0
+      - name: Confirm source and native toolchain
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -z "$(git status --porcelain)"
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustc -vV
-          cargo -V
-          sha256sum Cargo.lock
-          cargo fmt --all --check
-          cargo clippy --workspace --locked --all-targets -- -D warnings
-          cargo test --workspace --locked
+          rustc -vV | tr -d '\r' | grep -Fx "host: $TARGET"
+          cargo fetch --locked
+          if [[ "$RUNNER_OS" = Windows ]]; then py=python; else py=python3; fi
+          "$py" -I tools/package_notices.py "$TARGET" notices
+      - name: Build and smoke test the native launcher
+        run: |
+          set -euo pipefail
           cargo build --locked --release --target "$TARGET" -p eq-launcher --bin eq-launcher
           test -z "$(git status --porcelain --untracked-files=no)"
-      - name: Smoke and hash final bytes outside checkout
-        id: smoke
-        shell: bash
+          mkdir -p bin out
+          cp "target/$TARGET/release/eq-launcher$EXT" "bin/eq-launcher$EXT"
+          cd bin
+          actual=$(./eq-launcher"$EXT" --version | tr -d '\r')
+          echo "$actual"
+          test "$actual" = "eq-launcher ${TAG#v} (git $GITHUB_SHA, $TARGET)"
+      - if: runner.os == 'Windows'
+        name: Package Windows ZIP
         run: |
-          set -euo pipefail
-          python -I - <<'PY'
-          import hashlib, os, shutil, subprocess
-          from pathlib import Path
-          env = os.environ
-          target, ext, tag = env["TARGET"], env["EXT"], env["TAG"]
-          root = Path(env["RUNNER_TEMP"]) / "smoke"
-          root.mkdir()
-          source = Path("target") / target / "release" / ("eq-launcher" + ext)
-          binary = root / f"eq-launcher-{tag}-{target}{ext}"
-          shutil.copy(source, binary)
-          expected = f"eq-launcher {tag[1:]} (git {env['GITHUB_SHA']}, {target})"
-          digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-          result = subprocess.run([str(binary), "--version"], cwd=root, timeout=20,
-                                  check=True, capture_output=True, text=True)
-          if result.stdout != expected + "\n" or hashlib.sha256(binary.read_bytes()).hexdigest() != digest:
-              raise SystemExit("Smoke failed or executable changed")
-          print(expected, digest)
-          with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-              print("digest="+digest, file=f)
-          PY
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+          cp -R notices/. bin/
+          python -I -m zipfile -c "out/eq-launcher-$TAG-windows-x64.zip" bin/*
+          python -I -m zipfile -t "out/eq-launcher-$TAG-windows-x64.zip"
+      - if: runner.os == 'Linux'
+        name: Package and test AppImage
+        run: |
+          export NOTICES="$PWD/notices"
+          bash tools/package_appimage.sh bin/eq-launcher "$PWD/out/eq-launcher-$TAG-linux-x64.AppImage"
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: smoked-${{ env.TARGET }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/smoke/eq-launcher-${{ env.TAG }}-${{ env.TARGET }}${{ env.EXT }}
+          name: thin-${{ matrix.target }}
+          path: |
+            bin/eq-launcher
+            notices/
           if-no-files-found: error
-          compression-level: 0
+          retention-days: 3
+      - if: runner.os != 'macOS'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: package-${{ runner.os }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
 
-  linux:
-    needs: validate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      TARGET: x86_64-unknown-linux-gnu
-      EXT: ""
-    outputs: *build_outputs
-    steps: *build_steps
-
-  assemble:
-    needs: [windows, linux]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    outputs:
-      pin: ${{ steps.record.outputs.pin }}
+  universal:
+    needs: build
+    if: success()
+    runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: smoked-x86_64-pc-windows-msvc-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/win
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: smoked-x86_64-unknown-linux-gnu-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/linux
-      - name: Match both smoke digests and record the exact draft
-        id: record
-        env:
-          WIN: ${{ needs.windows.outputs.digest }}
-          LINUX: ${{ needs.linux.outputs.digest }}
+          pattern: thin-*
+          path: builds
+      - name: Check both inputs and test the mounted universal application
         run: |
           set -euo pipefail
-          [[ "$WIN" =~ ^[a-f0-9]{64}$ && "$LINUX" =~ ^[a-f0-9]{64}$ ]]
-          draft="$RUNNER_TEMP/draft"
-          mkdir "$draft"
-          win="eq-launcher-$TAG-x86_64-pc-windows-msvc.exe"
-          linux="eq-launcher-$TAG-x86_64-unknown-linux-gnu"
-          mv "$RUNNER_TEMP/win/$win" "$RUNNER_TEMP/linux/$linux" "$draft/"
-          cp LICENSE THIRD-PARTY-NOTICES.md "$draft/"
-          (
-            cd "$draft"
-            printf '%s  %s\n' "$WIN" "$win" "$LINUX" "$linux" | sha256sum --check --strict
-            printf '%s\n' "$GITHUB_SHA" > SOURCE_COMMIT
-            sha256sum "$win" "$linux" LICENSE THIRD-PARTY-NOTICES.md SOURCE_COMMIT > SHA256SUMS
-          )
-          python3 -I tools/check_release.py "$draft" --tag "$TAG" --version "${TAG#v}" \
-            --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
-            --target x86_64-pc-windows-msvc --target x86_64-unknown-linux-gnu \
-            --record > "$RUNNER_TEMP/build-record.json"
-          echo "pin=$(sha256sum "$RUNNER_TEMP/build-record.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          arm=builds/thin-aarch64-apple-darwin
+          intel=builds/thin-x86_64-apple-darwin
+          for dir in "$arm" "$intel"; do
+            test "$(cat "$dir/notices/SOURCE_COMMIT")" = "$GITHUB_SHA"
+          done
+          export NOTICES="$PWD/notices"
+          cp -R "$arm/notices" "$NOTICES"
+          mv "$NOTICES/DEPENDENCIES.txt" "$NOTICES/DEPENDENCIES-arm64.txt"
+          cp "$intel/notices/DEPENDENCIES.txt" "$NOTICES/DEPENDENCIES-x86_64.txt"
+          bash tools/package_dmg.sh "$arm/bin/eq-launcher" "$intel/bin/eq-launcher" "$PWD/out/eq-launcher-$TAG-macos-universal.dmg"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: draft-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/draft/
+          name: package-macOS
+          path: out/
           if-no-files-found: error
-          compression-level: 0
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: build-record-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/build-record.json
-          if-no-files-found: error
+          retention-days: 7
 
   verify:
-    needs: assemble
+    needs: [build, universal]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: package-*
+          path: draft
+          merge-multiple: true
+      - name: Check final artifact set and generate hashes
+        working-directory: draft
+        run: |
+          set -euo pipefail
+          test "$(find . -type f | wc -l)" = 3
+          for suffix in windows-x64.zip linux-x64.AppImage macos-universal.dmg; do
+            test -s "eq-launcher-$TAG-$suffix"
+          done
+          sha256sum eq-launcher-* | tee SHA256SUMS
+          sha256sum -c SHA256SUMS
+          echo "$GITHUB_SHA" > SOURCE_COMMIT
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: draft/eq-launcher-*
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: reviewed-desktop-packages
+          path: draft/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  draft:
+    if: inputs.draft && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: write
+      attestations: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          sparse-checkout: .github
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: draft-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/draft
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: build-record-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/record
-      - name: Verify downloaded draft against this run
+          name: reviewed-desktop-packages
+          path: candidate
+      - name: Require green CI and verified packages from this revision
+        id: validate
+        working-directory: candidate
         env:
-          PIN: ${{ needs.assemble.outputs.pin }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 -I tools/check_release.py "$RUNNER_TEMP/draft" --tag "$TAG" --version "${TAG#v}" \
-            --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
-            --target x86_64-pc-windows-msvc --target x86_64-unknown-linux-gnu \
-            --provenance "$RUNNER_TEMP/record/build-record.json" --provenance-sha256 "$PIN"
-          echo "Verified draft $TAG at $GITHUB_SHA in run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
-          echo "Build record SHA-256: $PIN" >> "$GITHUB_STEP_SUMMARY"
+          test "$(cat SOURCE_COMMIT)" = "$GITHUB_SHA"
+          test "$(find . -type f | wc -l)" = 5
+          sha256sum -c SHA256SUMS
+          for suffix in windows-x64.zip linux-x64.AppImage macos-universal.dmg; do
+            file="eq-launcher-$TAG-$suffix"
+            test -f "$file" && test ! -L "$file"
+            for delay in 5 15 30 60 0; do
+              if gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+                  --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+                  --source-ref refs/heads/main --source-digest "$GITHUB_SHA" \
+                  --deny-self-hosted-runners; then break; fi
+              test "$delay" != 0
+              sleep "$delay"
+            done
+          done
+          for attempt in {1..90}; do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" --jq '.workflow_runs[0]')
+            if [[ -n "$run" && "$run" != null ]] && [[ $(jq -r .status <<< "$run") == completed ]]; then
+              test "$(jq -r .conclusion <<< "$run")" = success
+              test "$(jq -r .head_sha <<< "$run")" = "$GITHUB_SHA"
+              echo "ci=$(jq -r .id <<< "$run")" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 15
+          done
+          exit 1
+      - name: Create the unpublished draft and check every hosted digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ steps.validate.outputs.ci }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' | grep -Fxc "$TAG" || true)" = 0
+          test -z "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')"
+          sed -e "s/COMMIT_HERE/$GITHUB_SHA/g" -e "s/BUILD_HERE/$GITHUB_RUN_ID/g" \
+              -e "s/TEST_HERE/$CI_RUN/g" .github/DRAFT.md > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" candidate/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "EQ Launcher $TAG" --draft --prerelease \
+            --notes-file "$RUNNER_TEMP/notes.md"
+          gh api "repos/$GITHUB_REPOSITORY/releases" > "$RUNNER_TEMP/releases.json"
+          item=$(jq -ce --arg tag "$TAG" --arg sha "$GITHUB_SHA" \
+            '.[] | select(.tag_name==$tag and .draft and .prerelease and .target_commitish==$sha and (.assets|length)==5)' "$RUNNER_TEMP/releases.json")
+          for file in candidate/*; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            jq -e --arg file "${file##*/}" --arg hash "$digest" \
+              'any(.assets[]; .name==$file and .state=="uploaded" and .digest==$hash)' <<< "$item"
+          done
+          echo "Unpublished draft for $GITHUB_SHA — $(jq -r .html_url <<< "$item")" >> "$GITHUB_STEP_SUMMARY"
