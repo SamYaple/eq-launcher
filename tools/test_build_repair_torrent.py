@@ -151,6 +151,109 @@ class ReleaseTests(unittest.TestCase):
             release.read_json(self.manifest)
         self.assertFalse(self.out.exists())
 
+    def demo(self):
+        here = Path(__file__).resolve().parent
+        self.doc = json.loads((here.parent / "manifests" / "demo.json").read_bytes())
+        self.spec = json.loads((here / "demo-repair-layers.json").read_bytes())
+        self.source = self.source / "eq-repair"
+        for layer in self.spec["layers"]:
+            for path in layer["files"]:
+                target = self.source / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(path.encode("ascii"))
+
+    def layers(self, output=None):
+        self.manifest.write_text(json.dumps(self.doc), encoding="utf-8")
+        self.allow.write_text(json.dumps(self.spec), encoding="utf-8")
+        return release.build_layers(self.manifest, self.source, self.allow, output or self.out)
+
+    def test_independent_layers_exact_catalog_and_infohash(self):
+        self.demo()
+        pin = self.layers()
+        raw = (self.out / "catalog.json").read_bytes()
+        self.assertEqual(pin, hashlib.sha256(raw).hexdigest())
+        catalog = json.loads(raw)
+        first = {layer["id"]: layer for layer in catalog["layers"]}
+        self.assertEqual(list(first), ["base", "brewalls", "hd", "luclin", "rustle4k"])
+        self.assertEqual([f["path"] for f in first["base"]["files"]], ["classic.dat", "core.dat"])
+        for name, layer in first.items():
+            self.assertEqual(layer["torrent"], name + ".torrent")
+            torrent = (self.out / layer["torrent"]).read_bytes()
+            self.assertEqual(hashlib.sha256(torrent).hexdigest(), layer["sha256"])
+            self.assertTrue(torrent.startswith(b"d4:infod") and torrent.endswith(b"ee"))
+            infohash = hashlib.sha1(torrent[len(b"d4:info"):-1], usedforsecurity=False)
+            self.assertEqual(infohash.hexdigest(), layer["infohash"])
+
+        self.doc["revision"] = "next-release"
+        self.doc["files"].reverse()
+        self.spec["layers"].reverse()
+        for layer in self.spec["layers"]:
+            layer["files"].reverse()
+            if layer["id"] == "rustle4k":
+                layer["version"] = "2"
+                path = layer["files"][0]
+        changed = b"updated synthetic skin"
+        (self.source / path).write_bytes(changed)
+        entry = next(e for e in self.doc["files"] if e["path"] == path)
+        entry.update(size=len(changed), sha256=hashlib.sha256(changed).hexdigest())
+        next_dir = self.base / "next"
+        self.assertNotEqual(self.layers(next_dir), pin)
+        second = json.loads((next_dir / "catalog.json").read_bytes())
+        for layer in second["layers"]:
+            old = first[layer["id"]]
+            equal = layer["id"] != "rustle4k"
+            self.assertEqual(layer == old, equal)
+            self.assertEqual((next_dir / layer["torrent"]).read_bytes()
+                             == (self.out / old["torrent"]).read_bytes(), equal)
+            self.assertEqual(layer["infohash"] == old["infohash"], equal)
+
+    def test_reject_layer_overlap_aliases_and_invalid_names(self):
+        self.demo()
+        layers = self.spec["layers"]
+        for change in ({"id": "base"}, {"id": "con"}, {"id": "../other"}, {"id": "A"},
+                       {"id": "new.torrent"}, {"id": "a" * 65}, {"version": 1}, {"version": ""},
+                       {"files": []}, {"files": ["core.dat"]}, {"files": ["CORE.dat"]}):
+            with self.subTest(change=change):
+                self.spec["layers"] = layers[:-1] + [dict(layers[-1], **change)]
+                with self.assertRaises(ValueError):
+                    self.layers()
+                self.assertFalse(self.out.exists())
+        self.spec["layers"] = layers
+        (self.source / "maps/demo.txt").write_bytes(b"wrong")
+        with self.assertRaisesRegex(ValueError, "Wrong size"):
+            self.layers()
+        self.assertFalse(self.out.exists())
+
+    def test_seed_check_is_read_only_and_needs_trusted_pin(self):
+        self.demo()
+        pin = self.layers()
+        snapshot = {p.name: p.read_bytes() for p in self.out.iterdir()}
+        self.assertEqual(release.verify_release(self.source, self.out, pin), pin)
+        self.assertEqual(snapshot, {p.name: p.read_bytes() for p in self.out.iterdir()})
+        with self.assertRaisesRegex(ValueError, "Catalog SHA-256"):
+            release.verify_release(self.source, self.out, "a" * 64)
+        torrent = self.out / "luclin.torrent"
+        torrent.write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "Torrent SHA-256"):
+            release.verify_release(self.source, self.out, pin)
+        torrent.write_bytes(snapshot[torrent.name])
+        (self.source / "core.dat").write_bytes(b"bad data")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            release.verify_release(self.source, self.out, pin)
+        with self.assertRaises(ValueError):
+            self.layers()
+        self.assertEqual(snapshot, {p.name: p.read_bytes() for p in self.out.iterdir()})
+
+    def test_optional_assets_require_their_specific_namespaces(self):
+        for path in ("maps/zone.txt", "maps/packs/pack-1/zone_10.txt"):
+            self.assertEqual(release.safe_path(path), "map")
+        for path in ("uifiles/skin/test.xml", "graphics/packs/hd/zone.s3d/test.dds"):
+            self.assertEqual(release.safe_path(path), "skin")
+        for path in ("maps/user/config.txt", "uifiles/settings.xml", "uifiles/skin/eqhost.txt",
+                     "maps/packs/../zone.txt", "graphics/packs/hd/a.xml", "graphics/packs/a.dds"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                release.safe_path(path)
+
 
 if __name__ == "__main__":
     unittest.main()

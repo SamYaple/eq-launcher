@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "layers": [
+    {
+      "id": "base",
+      "version": "1",
+      "files": [
+        "core.dat",
+        "classic.dat"
+      ]
+    },
+    {
+      "id": "luclin",
+      "version": "1",
+      "files": [
+        "shared.dat",
+        "luclin.dat"
+      ]
+    },
+    {
+      "id": "brewalls",
+      "version": "1",
+      "files": [
+        "maps/demo.txt"
+      ]
+    },
+    {
+      "id": "rustle4k",
+      "version": "1",
+      "files": [
+        "uifiles/demo-rustle-4k/demo.xml"
+      ]
+    },
+    {
+      "id": "hd",
+      "version": "1",
+      "files": [
+        "graphics/packs/eq-classic-hd/demo.dds"
+      ]
+    }
+  ]
+}

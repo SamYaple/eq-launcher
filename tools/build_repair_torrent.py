@@ -1,19 +1,7 @@
-r"""Build offline, private v1 repair metadata with Python 3.10+.
+"""Build and verify private BitTorrent v1 repair layers offline (Python 3.10+).
 
-Use a trusted, quiescent local source tree and an independently reviewed list
-of exact paths. No discovery, publication, trackers, peer traffic or seeding.
-The allowlist selects required data files. A path with multiple owners must
-first be resolved into an unambiguous release manifest.
-
-Use the synthetic donor from manifests/README.md. For this example, save
-["core.dat", "classic.dat", "shared.dat", "luclin.dat"] in allow.json.
-
-    python -B tools/build_repair_torrent.py --manifest manifests/demo.json \
-        --source /tmp/donor --allowlist /tmp/allow.json --output /tmp/demo-3
-
-Use one new output directory per immutable release, outside the donor and
-repository. Keep the metadata and SHA-256 pin private. The pin covers the
-whole .torrent file. Distribute a trusted pin separately from the metadata.
+See tools/REPAIR_TORRENTS.md for the layout and synthetic example. Use trusted,
+quiescent local directories. This tool never announces, seeds or uploads.
 """
 import argparse
 import hashlib
@@ -21,6 +9,8 @@ import json
 import os
 import re
 import stat
+import tempfile
+import shutil
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -84,12 +74,16 @@ def unique(pairs):
     return result
 
 
-def read_json(path):
+def read_bytes(path):
     with regular(local(path)) as (stream, meta):
-        require(meta.st_size <= LIMIT, "Oversized JSON input")
+        require(meta.st_size <= LIMIT, "Input exceeds 16 MiB")
         data = stream.read(LIMIT + 1)
-        require(len(data) == meta.st_size, "JSON input changed")
-    return json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        require(len(data) == meta.st_size, "Input changed")
+    return data
+
+
+def read_json(path):
+    return json.loads(read_bytes(path).decode("utf-8"), object_pairs_hook=unique)
 
 
 def safe_path(path):
@@ -102,8 +96,26 @@ def safe_path(path):
                 and all(" " <= c <= "~" and c not in '<>:"\\|?*~' for c in part),
                 f"Unsafe asset path: {path!r}")
         require(not PRIVATE.match(part) and part != "titanium.stock", "Private path refused")
-    suffix = Path(path.lower()).suffix
-    require(suffix[1:] in ASSETS or path.lower() in TEXT_ASSETS, f"Unsupported asset: {path}")
+    lower = path.lower()
+    parts = lower.split("/")
+    suffix = Path(lower).suffix[1:]
+    if parts[0] == "maps":
+        named = (len(parts) == 4 and parts[1] == "packs"
+                 and re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", parts[2]))
+        require((len(parts) == 2 or named)
+                and re.fullmatch(r"[a-z0-9][a-z0-9_]*\.txt", parts[-1]), "Invalid map asset")
+        return "map"
+    if parts[0] == "uifiles":
+        require(len(parts) >= 3 and suffix in {"xml", "dds", "png", "bmp", "tga", "jpg"},
+                "Invalid UI skin asset")
+        return "skin"
+    if parts[0] == "graphics":
+        require(len(parts) >= 4 and parts[1] == "packs"
+                and re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", parts[2])
+                and suffix in {"dds", "png", "bmp"}, "Invalid graphics pack asset")
+        return "skin"
+    require(suffix in ASSETS or lower in TEXT_ASSETS, f"Unsupported asset: {path}")
+    return "required"
 
 
 def select(doc, paths):
@@ -120,10 +132,10 @@ def select(doc, paths):
     wanted = {}
     dirs = {}
     for path in paths:
-        safe_path(path)
+        kind = safe_path(path)
         key = path.lower()
         require(key not in wanted, "Duplicate or case-aliased path")
-        wanted[key] = path
+        wanted[key] = (path, kind)
         for i, char in enumerate(path):
             if char == "/":
                 prefix = path[:i]
@@ -136,9 +148,10 @@ def select(doc, paths):
         path = entry["path"]
         if path.lower() not in wanted:
             continue
-        require(wanted[path.lower()] == path and path not in files, f"Ambiguous asset: {path}")
-        require(isinstance(entry["component"], str) and entry["component"] in owners
-                and entry["kind"] == "required", f"Expected a required asset: {path}")
+        require(wanted[path.lower()] == (path, entry["kind"]) and path not in files,
+                f"Ambiguous asset or incorrect kind: {path}")
+        require(isinstance(entry["component"], str) and entry["component"] in owners,
+                f"Unknown asset owner: {path}")
         require(type(entry["size"]) is int and 0 <= entry["size"] < 2**64
                 and isinstance(entry["sha256"], str) and re.fullmatch(r"[a-f0-9]{64}", entry["sha256"]),
                 f"Invalid size or SHA-256: {path}")
@@ -198,13 +211,16 @@ def pieces(root, files):
     return bytes(hashes)
 
 
-def build(manifest, source, allowlist, output):
+def locations(source, output):
     root, destination = local(source), local(output)
     directory(root)
     directory(destination.parent)
     require(not destination.is_relative_to(root), "Keep release outputs outside the source")
     require(not os.path.lexists(destination), "Choose a new output directory")
-    files = select(read_json(manifest), read_json(allowlist))
+    return root, destination
+
+
+def metainfo(root, files):
     total = sum(f["size"] for f in files)
     count = (total + PIECE - 1) // PIECE
     require(0 < count <= LIMIT // 20, "Empty or oversized torrent")
@@ -221,27 +237,138 @@ def build(manifest, source, allowlist, output):
             "Metainfo exceeds 16 MiB")
     info[b"pieces"] = pieces(root, files)
     require(len(info[b"pieces"]) == count * 20, "Piece count mismatch")
-    data = encode(metadata)
+    return encode(metadata), hashlib.sha1(encode(info), usedforsecurity=False).hexdigest()
+
+
+def write_pinned(destination, name, data):
     pin = hashlib.sha256(data).hexdigest()
-    # Only create outputs after all source bytes pass. Exclusive creation
-    # leaves existing releases intact, including on a concurrent build.
-    destination.mkdir(mode=0o700)
-    with (destination / TORRENT).open("xb") as stream:
+    with (destination / name).open("xb") as stream:
         stream.write(data)
-    with (destination / (TORRENT + ".sha256")).open("xb") as stream:
-        stream.write(f"{pin}  {TORRENT}\n".encode("ascii"))
+    with (destination / (name + ".sha256")).open("xb") as stream:
+        stream.write(f"{pin}  {name}\n".encode("ascii"))
+    return pin
+
+
+def build(manifest, source, allowlist, output):
+    """Single-layer compatibility mode for an existing flat allowlist."""
+    root, destination = locations(source, output)
+    files = select(read_json(manifest), read_json(allowlist))
+    data, _ = metainfo(root, files)
+    destination.mkdir(mode=0o700)
+    return write_pinned(destination, TORRENT, data)
+
+
+def layers_from(doc, spec):
+    require(isinstance(spec, dict) and set(spec) == {"schema", "layers"}
+            and type(spec["schema"]) is int and spec["schema"] == 1
+            and isinstance(spec["layers"], list) and 1 <= len(spec["layers"]) <= 256,
+            "Expected a schema 1 layer list")
+    layers = {}
+    paths = []
+    for layer in spec["layers"]:
+        require(isinstance(layer, dict) and set(layer) == {"id", "version", "files"},
+                "Invalid layer fields")
+        name, version = layer["id"], layer["version"]
+        require(isinstance(name, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", name)
+                and not DEVICE.fullmatch(name) and name not in layers, "Invalid or duplicate layer ID")
+        require(isinstance(version, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", version),
+                "Invalid layer version")
+        require(isinstance(layer["files"], list) and layer["files"], "Empty layer")
+        layers[name] = layer
+        paths.extend(layer["files"])
+    # One pass over the whole allowlist catches overlap and aliases across layers.
+    index = {entry["path"]: entry for entry in select(doc, paths)}
+    for name, layer in sorted(layers.items()):
+        yield name, layer["version"], [index[path] for path in sorted(layer["files"])]
+
+
+def generate(root, doc, spec, stage=None):
+    catalog = {"schema": 1, "layers": []}
+    for name, version, files in layers_from(doc, spec):
+        # Versions and release IDs belong in the catalog. Torrent bytes depend
+        # only on the selected paths, their sizes, and their contents.
+        data, infohash = metainfo(root, files)
+        filename = name + ".torrent"
+        catalog["layers"].append({
+            "id": name, "version": version, "torrent": filename, "files": files,
+            "sha256": hashlib.sha256(data).hexdigest(), "infohash": infohash,
+        })
+        if stage is not None:
+            with (stage / filename).open("xb") as stream:
+                stream.write(data)
+    return catalog
+
+
+def build_layers(manifest, source, layers, output):
+    root, destination = locations(source, output)
+    # Bound memory to one layer at a time. Never publish a catalog for a
+    # partial release. Exclusive creation prevents overwriting older outputs.
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        stage = Path(tmp)
+        catalog = generate(root, read_json(manifest), read_json(layers), stage)
+        encoded = (json.dumps(catalog, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        require(len(encoded) <= LIMIT, "Catalog exceeds 16 MiB")
+        destination.mkdir(mode=0o700)
+        for layer in catalog["layers"]:
+            filename = layer["torrent"]
+            with (stage / filename).open("rb") as src, (destination / filename).open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+        return write_pinned(destination, "catalog.json", encoded)
+
+
+def verify_release(source, release, pin):
+    root, release = local(source), local(release)
+    require(root.name == NAME.decode(), "Point --source to the seed directory named eq-repair")
+    directory(root)
+    directory(release)
+    raw = read_bytes(release / "catalog.json")
+    require(hashlib.sha256(raw).hexdigest() == pin, "Catalog SHA-256 mismatch")
+    catalog = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    require(isinstance(catalog, dict) and isinstance(catalog.get("layers"), list),
+            "Invalid release catalog")
+    # Reuse selection validation without depending on the author's manifest.
+    spec = {"schema": catalog.get("schema"), "layers": []}
+    files = []
+    for layer in catalog["layers"]:
+        require(isinstance(layer, dict) and isinstance(layer.get("files"), list)
+                and all(isinstance(f, dict) and isinstance(f.get("component"), str)
+                        for f in layer["files"]), "Invalid release membership")
+        files.extend(layer["files"])
+        spec["layers"].append({"id": layer.get("id"), "version": layer.get("version"),
+                               "files": [f.get("path") for f in layer["files"]]})
+    doc = {"schema": 1, "files": files,
+           "components": [{"id": owner} for owner in {f["component"] for f in files}]}
+    rebuilt = generate(root, doc, spec)
+    require(catalog == rebuilt, "Seed data and catalog disagree")
+    for layer in rebuilt["layers"]:
+        data = read_bytes(release / layer["torrent"])
+        require(hashlib.sha256(data).hexdigest() == layer["sha256"],
+                f"Torrent SHA-256 mismatch: {layer['torrent']}")
     return pin
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--manifest", type=Path, required=True, help="Schema 1 manifest")
-    parser.add_argument("--source", type=Path, required=True, help="Local donor directory")
-    parser.add_argument("--allowlist", type=Path, required=True, help="JSON array of asset paths")
-    parser.add_argument("--output", type=Path, required=True, help="New release directory")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, required=True, help="Local donor or seed directory")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--layers", type=Path, help="Schema 1 layer definitions")
+    mode.add_argument("--verify", type=Path, help="Existing release directory to check offline")
+    mode.add_argument("--allowlist", type=Path, help="Single flat list for compatibility")
+    parser.add_argument("--manifest", type=Path, help="Schema 1 manifest for a build")
+    parser.add_argument("--output", type=Path, help="New release directory for a build")
+    parser.add_argument("--pin", help="Trusted SHA-256 of catalog.json for verification")
     args = parser.parse_args()
     try:
-        print(build(**vars(args)))
+        if args.verify:
+            if not args.pin or args.manifest or args.output:
+                parser.error("--verify requires --pin and accepts no --manifest or --output")
+            verify_release(args.source, args.verify, args.pin)
+            print("Verified all listed seed files and torrents.")
+        else:
+            if not args.manifest or not args.output or args.pin:
+                parser.error("A build requires --manifest and --output, and accepts no --pin")
+            builder = build_layers if args.layers else build
+            print(builder(args.manifest, args.source, args.layers or args.allowlist, args.output))
     except (OSError, ValueError, RecursionError) as exc:
         parser.error(str(exc))
 
