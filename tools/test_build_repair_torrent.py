@@ -68,7 +68,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((self.out / "eq-repair.torrent").read_bytes(), expected)
 
     def test_demo_manifest_and_explicit_selection(self):
-        self.doc = json.loads((Path(__file__).resolve().parents[1] / "manifests" / "demo.json")
+        self.doc = json.loads((Path(__file__).resolve().parents[1] / "fixtures" / "demo.json")
                               .read_text(encoding="utf-8"))
         names = ["classic.dat", "core.dat", "shared.dat", "luclin.dat"]
         for name in names:
@@ -155,7 +155,7 @@ class ReleaseTests(unittest.TestCase):
 
     def demo(self):
         here = Path(__file__).resolve().parent
-        self.doc = json.loads((here.parent / "manifests" / "demo.json").read_bytes())
+        self.doc = json.loads((here.parent / "fixtures" / "demo.json").read_bytes())
         self.spec = json.loads((here / "demo-repair-layers.json").read_bytes())
         self.source = self.source / "eq-repair"
         for layer in self.spec["layers"]:

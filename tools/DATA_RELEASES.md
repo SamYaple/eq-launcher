@@ -1,82 +1,86 @@
-# Preparing signed launcher data
+# Signed launcher data
 
-Use `data_release` offline to prepare or audit one flat release directory.
-The tool never signs, publishes, reads a private key, starts a torrent or
-opens a network connection. Run from the launcher repository with the
-locked Cargo dependencies already available.
+The separate [stable directory](https://github.com/eq-p99-tools/eq-launcher-data/tree/main/stable)
+contains metadata only. The launcher pins its HTTPS location, Ed25519
+public keys and minimum version in [trust/data.rs](../crates/eq-install/src/trust/data.rs).
+A data release cannot authorize MA Client updates.
 
-## Review the inputs
+## Verify stable version 2
 
-Keep the reviewed inventory sources, pack provenance and publisher links in
-this repository. Stage only these files in a fresh release directory.
+Run from the launcher checkout with a sibling `eq-launcher-data` checkout
+and the locked Cargo dependencies already available. Compare the public key
+and version floor to the reviewed launcher source before using these commands.
 
-* `manifest.json` is a schema 1 launcher manifest.
-* `catalog.json` is the schema 1 layer catalog. Every listed file must also
-  appear in the manifest with the same component, path, kind, size and hash.
-  The manifest may also describe local-only files.
-* Include exactly the listed `<layer-id>.torrent` files. The generator's
-  `catalog.json.sha256` is optional and must match if present. It does not
-  establish trust.
+```sh
+cargo run --locked --offline -p eq-install --example data_release -- verify ../eq-launcher-data/stable data-2026-12 5d75553e7a697dea26818eab8b9628f1ee9c153b705df662a0adc64ff55187f5 2
+cargo run --locked --offline -p eq-torrent --example check_catalog -- --public ../eq-launcher-data/stable 6325d86595e50ffb76446a23349b0898f43daed569855f12cc061ee5c0167c92
+```
 
-Keep game payloads, installer media, user files, secrets, and development
-fixtures outside the release directory. Publisher links record provenance.
-The launcher uses a separately
-provisioned HTTPS directory and data-only Ed25519 public keys. It currently
-requires those settings to be provisioned in a trusted build before a live
-channel is enabled.
+The first command verifies the signature, validity interval, manifest,
+catalog and complete set of torrent descriptors. Its final argument is a
+minimum. Check the reported version and use the authenticated catalog SHA-256
+it prints for the second command. The example digest above is for version 2.
+The second command checks public discovery settings, infohashes and file
+membership. Neither command connects to a tracker or downloads files.
+[Seed verification](REPAIR_TORRENTS.md) separately checks payloads.
 
-## Prepare and sign
+## Prepare the next release
 
-Choose an unused positive numeric version higher than the previous stable
-index, including when reverting content or renewing expiry. Set UTC Unix
-timestamps in seconds. The validity interval includes the issue time and
-excludes expiry. Its maximum length is 31 days. Use the ID of a previously
-provisioned public key.
+1. Start a fresh directory with only `manifest.json`, `catalog.json` and
+   exactly the listed `<layer-id>.torrent` files. Leave the old index and
+   signature behind. The optional `catalog.json.sha256` must match if present.
+2. Edit the relevant component's `publisher` in `manifest.json` for a pack
+   source, or edit the top-level `p99` for the server ZIP. See the
+   [schema](../fixtures/README.md). Check URL, size, SHA-256 and extraction
+   paths. Keep private keys, game content, fixtures and user data out.
+3. When installed bytes or membership change, update the manifest entries and
+   [rebuild affected layers](REPAIR_TORRENTS.md). Each catalog file must match
+   its manifest component, path, kind, size and hash. A link-only change
+   leaves the torrents alone.
+4. Use a higher stable version for every change, renewal or rollback.
+   Choose UTC Unix seconds with a lifetime of at most 31 days. Substitute the
+   new directory, known key ID, version and times below.
 
 ```text
 cargo run --locked --offline -p eq-install --example data_release -- prepare DIR KEY_ID VERSION ISSUED_AT EXPIRES_AT
-```
-
-The helper checks the inventory, layer membership, exact filename set and
-each torrent SHA-256, then exclusively creates `index.json`. It prints the
-catalog SHA-256. Use that digest to check the public torrents' actual
-bencoded contents, infohashes, discovery mode and complete membership with
-the transfer engine before signing.
-
-```text
 cargo run --locked --offline -p eq-torrent --example check_catalog -- --public DIR CATALOG_SHA256
 ```
 
-For a private development catalog omit `--public` and keep it separate from
-the stable channel. [Seed tree verification](REPAIR_TORRENTS.md) separately
-covers the game bytes on the seed host.
+Use the digest printed by `prepare`. Have the authorized offline signer sign
+the exact new `index.json`, including the final LF. Save the 64 raw Ed25519
+bytes as `index.sig`. Any change invalidates the corresponding signature
+or hash. Recheck the final tree with both verification commands, using the
+new minimum, key and digest. Publish the full verified `stable/` directory in
+one commit on the data repository's `main` branch. Preserve all bytes across
+checkouts. Ordinary data updates require no launcher build.
 
-Hand the exact `index.json` bytes, including the final LF, to the authorized
-offline signer. Place the returned 64 raw Ed25519 signature bytes in
-`index.sig`. Any change to the index invalidates that signature. Changing
-a manifest, catalog or torrent requires updating its pins and signing a
-new, higher-version index in a fresh directory. Preserve bytes across Git
-checkouts and deployment, including JSON line endings.
+## Renewal and rotation
 
-## Verify independently
+Version 2 expires **2027-01-19 08:58:14 UTC**. Aim to publish a higher signed
+index by **2027-01-12**. Repeat the check a week before each expiry. Expired
+caches and bundled snapshots cannot extend that deadline. Reusing an index
+version requires byte-identical signed content.
 
-Use the public key from the trusted launcher configuration as 64 hex
-characters. Supply a minimum version from independent release records.
-For a new release use at least the prior published version plus one.
-The tool has no persistent publisher state.
+To rotate keys, ship the replacement public key alongside the current one
+before signing a higher version with it. Retire the old key in a subsequent
+launcher build. For compromise, revoke it immediately in a trusted build
+and raise the minimum above withdrawn releases. Renewal alone does not
+require a key change.
 
-```text
-cargo run --locked --offline -p eq-install --example data_release -- verify DIR KEY_ID PUBLIC_KEY_HEX MIN_VERSION
+## Optional offline startup
+
+For a build with a reviewed first-use snapshot, verify the data checkout
+first. Set the absolute input path for this build only.
+
+```sh
+EQ_LAUNCHER_DATA_DIR="$(cd ../eq-launcher-data/stable && pwd)" cargo build --locked --offline --release -p eq-launcher
 ```
 
-Verify again on the exact staged publishing tree. Promote the complete
-reviewed directory together. After initial provisioning, ordinary data
-revisions need no launcher rebuild. The launcher accepts a same-version
-retry only for exactly the same signed index. It rechecks expiry and
-revocation on cached scans. Rotate by provisioning overlapping public keys
-before signing a higher version with the replacement. Removing a compromised
-key or raising the minimum accepted version requires a trusted launcher
-configuration update.
+The [build script](../crates/eq-install/build.rs) reads only `index.json`,
+`index.sig`, `manifest.json` and `catalog.json`. Unset the variable to build
+without a snapshot. Refresh tries HTTPS first. After failure it can use a
+valid cache or, if the cache is absent, verify and cache the snapshot under
+the same policy. Torrent descriptors still come from HTTPS.
 
-The example opts into the workspace test suite. Run its synthetic tests
-alone with `cargo test --locked --offline -p eq-install --example data_release`.
+Run the synthetic publisher tests with
+`cargo test --locked --offline -p eq-install --example data_release`.

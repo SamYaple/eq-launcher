@@ -1,7 +1,7 @@
 use super::{resolve, single_graphics};
 use serde_json::{Value, json};
 
-const DEMO: &[u8] = include_bytes!("../../../../manifests/graphics-demo.json");
+const DEMO: &[u8] = include_bytes!("../../../../fixtures/graphics-demo.json");
 
 #[test]
 fn executable_controls_selection_mode() {

@@ -38,6 +38,7 @@ impl Fixture {
         Repository {
             directory: self.dir.path().join("cache"),
             source: Source::Local(self.dir.path().join("remote")),
+            bootstrap: None,
             keys: std::slice::from_ref(&self.key),
             minimum: 1,
             now: || Ok(1000),
@@ -80,6 +81,97 @@ impl Fixture {
 
 fn refresh(repo: &Repository<'_>) -> Result<Release> {
     repo.refresh(&control(), || Ok(Settings::default()))
+}
+
+#[test]
+fn build_snapshot_is_optional_and_contains_only_signed_metadata() {
+    assert_eq!(BOOTSTRAP.is_some(), cfg!(eq_data_bootstrap));
+    let Some(source) = BOOTSTRAP else {
+        return;
+    };
+    let Source::Bundled(files) = source else {
+        panic!("Expected an embedded first-use snapshot");
+    };
+    assert_eq!(
+        files.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["index.json", "index.sig", "manifest.json", "catalog.json"]
+    );
+    assert_eq!(files[1].1.len(), 64);
+}
+
+#[test]
+fn first_refresh_can_cache_a_signed_snapshot_without_changing_torrent_source() -> Result<()> {
+    let f = Fixture::new("snapshot")?;
+    f.publish(2)?;
+    let mut repo = f.repo();
+    let remote = f.dir.path().join("remote");
+    let snapshot = f.dir.path().join("snapshot");
+    fs::rename(&remote, &snapshot)?;
+    repo.bootstrap = Some(Source::Local(snapshot));
+    let first = refresh(&repo)?;
+    assert!(first.is_cached());
+    assert!(first.warning().unwrap().contains("included"));
+    assert!(matches!(first.source(), Source::Local(path) if path == &remote));
+    repo.recheck(&first, &control())?;
+    assert_eq!(repo.offline(&control())?.version(), 2);
+
+    fs::create_dir(&remote)?;
+    f.publish(3)?;
+    let updated = refresh(&repo)?;
+    assert!(!updated.is_cached());
+    assert!(repo.recheck(&first, &control()).is_err());
+    fs::remove_file(remote.join("index.json"))?;
+    assert_eq!(refresh(&repo)?.version(), 3);
+    repo.recheck(&updated, &control())?;
+
+    // Even an unusable existing cache cannot be reset by the fallback.
+    let mut raw: Value = serde_json::from_slice(&fs::read(repo.path())?)?;
+    raw["manifest"] = "{}".into();
+    let damaged = serde_json::to_vec(&raw)?;
+    fs::write(repo.path(), &damaged)?;
+    assert!(refresh(&repo).is_err());
+    assert_eq!(fs::read(repo.path())?, damaged);
+    Ok(())
+}
+
+#[test]
+fn snapshot_enforces_the_same_version_time_and_signature_policy() -> Result<()> {
+    let f = Fixture::new("snapshot")?;
+    f.publish(2)?;
+    let mut repo = f.repo();
+    let snapshot = f.dir.path().join("snapshot");
+    fs::rename(f.dir.path().join("remote"), &snapshot)?;
+    repo.bootstrap = Some(Source::Local(snapshot.clone()));
+    repo.minimum = 3;
+    assert!(refresh(&repo).is_err());
+    assert!(!repo.path().exists());
+    repo.minimum = 2;
+    repo.now = || Ok(1100);
+    assert!(refresh(&repo).is_err());
+    assert!(!repo.path().exists());
+    repo.now = || Ok(1000);
+    fs::write(snapshot.join("index.sig"), [0; 64])?;
+    assert!(refresh(&repo).is_err());
+    assert!(!repo.path().exists());
+    Ok(())
+}
+
+#[test]
+fn same_signed_index_reuses_only_verified_payloads() -> Result<()> {
+    let f = Fixture::new("signer")?;
+    let repo = f.repo();
+    f.publish(4)?;
+    let first = refresh(&repo)?;
+    fs::remove_file(f.dir.path().join("remote/manifest.json"))?;
+    fs::remove_file(f.dir.path().join("remote/catalog.json"))?;
+    assert!(!refresh(&repo)?.is_cached());
+    let mut raw: Value = serde_json::from_slice(&fs::read(repo.path())?)?;
+    raw["catalog"] = "{}".into();
+    fs::write(repo.path(), serde_json::to_vec(&raw)?)?;
+    assert!(refresh(&repo).is_err());
+    f.publish(4)?;
+    assert!(!refresh(&repo)?.is_cached());
+    repo.recheck(&first, &control())
 }
 
 #[test]

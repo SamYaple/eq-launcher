@@ -20,7 +20,9 @@ cargo run --locked --release -p eq-launcher
 
 1. Select **New install** under **Install Titanium**. Choose **Internet Archive** for the
    [five-disc Titanium download](https://archive.org/details/EverQuestTitanium)
-   or **Local ISOs** to select all five matching images in any order.
+   or **Local ISOs** to select any one of the five matching images. Setup
+   looks for a unique set beside it. If the set is ambiguous, select
+   all five matching images together in one folder.
    If you already have the ZIP, extract the ISOs first.
    For **Physical CDs**, insert disc 1 and select the root of the drive.
    Dismiss any AutoPlay prompts. Swap discs only when prompted and update
@@ -29,12 +31,14 @@ cargo run --locked --release -p eq-launcher
    establish publisher authenticity.
 2. Choose an existing parent folder and a new folder name. Even an empty
    existing destination is refused. Use a trusted, private local volume.
-3. **Include P99 Files** starts checked. Clear the box for stock Titanium.
-4. Select **Review installation** to see the source, destination and peak
-   storage estimate. With P99 selected, review also obtains and verifies
-   the 32 MiB patch. No game files are installed during review.
+3. **Include P99 Files** starts checked when the signed list includes a
+   release. Clear the box for stock Titanium.
+4. Select **Review installation** to see what will be installed, the
+   destination, download size and disk space. Review downloads no game
+   or server files. Cancel to change the selection.
    Approve **Download and install** or **Install from media** to continue.
-5. Setup verifies and stages the full game group, including the original
+5. Follow each step on its own progress card. Setup checks any selected
+   P99 package, then verifies and stages the game, including the original
    executable, then checks every file before moving the folder into place.
    No images are mounted and no programs from the media are executed.
    Choose **Continue to Play & SSO** or **Verify installed files**. For later
@@ -73,7 +77,7 @@ value. Saving transfer limits never enables uploads.
 
 ### Help other players
 
-On builds with a public repair bundle, choosing an EQ folder or completing
+With a verified catalog, choosing an EQ folder or completing
 a new install opens **Help other players**. **Allow seeding while the
 launcher is open** starts checked. Choose **Save choice** to confirm or
 clear the checkbox first to decline. **Not now**, Escape and closing the
@@ -96,12 +100,14 @@ build are untested. Partial media installs are unsupported.
 
 Setup and Play use the same P99 release entry in the trusted resource
 manifest. It supplies the version, download URL, file size and SHA-256.
-The bundled [release entry](manifests/p99.json) uses the v62 ZIP on Google
-Drive. A matching filename in the working directory takes precedence.
+The [current release entry](https://github.com/eq-p99-tools/eq-launcher-data/blob/main/stable/manifest.json)
+is the top-level `p99` object. A matching filename in the working directory
+takes precedence over downloading the selected version.
 Both sources must match the manifest before the launcher inspects the ZIP.
-The reviewed bytes stay in memory until you approve or cancel.
+New installations fetch the package only after you approve setup. The
+download size includes the patch unless a matching local ZIP is present.
+An invalid local copy stops setup. A changed release requires a new review.
 
-Review the version, source, package contents and hash before approving.
 The package includes a DLL that the game can load. The launcher never runs
 the supplied batch file. Setup keeps the displaced stock files and five
 conflicting files from the [P99 setup guide](https://www.project1999.com/forums/showthread.php?nojs=1&p=2905654)
@@ -128,8 +134,8 @@ keeps the previous selection.
 The launcher saves just the local game folder in `installation.json`
 under the per-user configuration directory. If the drive is unavailable,
 the setup screen returns and the saved path is preserved. Restarting
-loads the local inventory if present. It does not start a scan, a
-download, the proxy or the game.
+loads the local inventory if present and refreshes the signed file list.
+Opening the launcher does not start a game scan, the proxy or the game.
 
 ## Play and optional SSO
 
@@ -170,19 +176,16 @@ builds may lack these modes. The launcher never supplies login credentials.
 
 ## Check or repair an existing installation
 
-Without a configured repair bundle, the built-in demo uses synthetic files. It cannot establish
-whether a real EQ installation is complete. Follow the
-[demo instructions](manifests/README.md) to create a disposable installation.
-
-1. Open **Manage files** and choose the installation folder. For a demo, pick an existing
-   empty directory. Select a profile and optional components.
-2. Choose **Verify files** for a read-only check. Add Luclin in the demo to
-   see a missing zone and its shared dependency. Choose any combination of
-   compatible map packs and UI skins. Skin selection controls installation
+1. Open **Manage files** or **More → Files & packs** and choose one
+   installation folder. On a managed install, **Installation** checks the
+   local inventory. Switch to **Zones & packs** for the GitHub inventory.
+2. Choose **Verify files** for a read-only check. Kunark and Velious are
+   selected by default. Add Luclin if needed. Combine compatible map packs
+   and UI skins. Skin selection controls installation
    only. Conflicting files must be resolved by deselecting a pack.
 3. For new packs, use **Zones & packs**. Choose the packs and select
    **Install packs**. Review download sizes, file paths and free space,
-   then confirm **Download and install**. The launcher uses HTTPS for
+   then choose **Review downloads** and confirm **Download and install**. The launcher uses HTTPS for
    approved publisher ZIPs, verifies the archive and each selected file,
    and preserves existing files. Packs without a verified archive cannot
    be fetched this way.
@@ -202,47 +205,38 @@ For torrent repairs, **Installation** checks a managed Titanium inventory
 and offers only exact matching eligible files. **Zones & packs** checks
 the configured MA content selection separately, including optional packs.
 This is a partial check. A pack selection cannot install the game engine.
-The preview runs offline and includes staging space. After confirmation,
+The launcher checks the signed file list before previewing staging space. After confirmation,
 the tracker, DHT and peers can see your IP and requested torrent identifiers.
 The repair downloader exchanges metadata and peer addresses. File uploads
 run only in the separately authorized seeding session.
 It verifies the approved files before copying any into the installation.
 Cancelling during the copy keeps files already added.
 
-### Building with a repair bundle
+### GitHub file lists
 
-The [data release procedure](tools/DATA_RELEASES.md) covers signed refresh,
-offline verification and preparing a new catalog. A configured channel
-refreshes before a pack scan or preview. Review the new selection if the
-file list changes. The launcher rechecks the reviewed version before writing.
-Publisher links appear on pack tooltips. No archive downloads are triggered
-by a scan or by reading the catalog.
+The launcher fetches the [stable index and signature](https://github.com/eq-p99-tools/eq-launcher-data/tree/main/stable)
+on startup and before planning pack scans, downloads and torrent repairs.
+It verifies the signed version, expiry and SHA-256 digests. An unchanged
+index and signature reuse the verified manifest and catalog. A failed
+refresh can use an unexpired verified cache. On first use, builds with
+an embedded signed snapshot can use it if GitHub is unreachable.
 
-The embedded development bundle remains available for private testing
-until a stable HTTPS directory and trusted public keys are provisioned.
+A changed file list requires a new review. Previewing a repair never
+joins a swarm. Only approved repairs or enabled seeding retrieve torrent
+descriptors. A scan can compare individual files without downloading
+a ZIP or starting BitTorrent. See [data releases](tools/DATA_RELEASES.md)
+for signing, updating and building with an offline snapshot.
 
-Set `EQ_REPAIR_DIR` to a trusted metadata directory containing `manifest.json`,
-`catalog.json` and only the [published torrent files](tools/REPAIR_TORRENTS.md)
-listed in the catalog. Use public torrents with the project HTTPS tracker.
-Provide the expected lowercase SHA-256 digests independently through
-`EQ_REPAIR_MANIFEST_SHA256` and `EQ_REPAIR_CATALOG_SHA256`. Build with
-`cargo build --locked --release -p eq-launcher`. The build verifies the
-pins and embeds those exact documents. Keep all private bundles, payloads
-and builds made with them out of Git. Unconfigured builds omit the bundle.
+For an authorized live check, run
+`cargo test --locked --release -p eq-launcher live_github_metadata -- --ignored --nocapture`.
+This verifies every descriptor without joining any swarm. The ignored
+`live_https_packs` test downloads and installs HTTPS packs into a temporary
+folder. The ignored `live_bundle` test contacts public peers and downloads
+files. Set `EQ_TEST_SAMPLE=1` to limit that test to one file per layer.
+Only private test builds should set `EQ_REPAIR_LAN_PEER` to a private IPv4
+seed address and port at compile time. Leave it unset for distribution.
 
-For an approved live test, use a disposable machine with space for two
-copies. Run `cargo test --locked -p eq-launcher live_bundle -- --ignored --nocapture`
-with the same build variables. This contacts public swarms, downloads into
-a temporary folder, verifies the results and repeats the preview. Set
-`EQ_TEST_SAMPLE=1` to limit the ignored test to one file per layer.
-Normal checks run offline.
-
-Private test builds only can set `EQ_REPAIR_LAN_PEER` at compile time to an
-additional private IPv4 seed address and port. It appears in the confirmation
-dialog and works alongside public discovery. This is useful when the router
-cannot loop traffic back to a local seed. Leave it unset for distribution.
-
-Verification runs offline. The launcher uses torrents for repairs.
+The launcher uses torrents for repairs.
 Existing maps, skins and settings are preserved. Close the game before
 making changes. Use stable, trusted directories without links or concurrent
 writers. Space checks cannot reserve a drive against other programs. A crash can leave a temporary
@@ -250,16 +244,19 @@ writers. Space checks cannot reserve a drive against other programs. A crash can
 
 ## Switching graphics packs
 
-The demo offers Brewall's and Good's for maps and EQ Classic HD and Highres
-4X HD for graphics. You can install any combination of DuxaUI, Rustle and
-Rustle 4K under **UI skins**. Each has a separate folder. Installing a skin
-leaves your active interface unchanged. All demo files are synthetic.
+Brewall's and Good's maps, DuxaUI, Rustle and Rustle 4K have HTTPS
+archives in the current catalog. Each UI skin has a separate folder.
+Installing one leaves the active interface unchanged. EQ Classic HD and
+Highres 4X HD have repair layers but no approved HTTPS archives yet.
 
 The MA Client profile accepts multiple graphics packs under
 `graphics/packs/<pack-id>/`. Native activation and live reload require
 support in the client. The Titanium Client uses one pack at a time.
 
-1. In **classic-original**, verify the stock installation before the first
+The following steps require a compatible override inventory, such as the
+synthetic **classic-original** profile in the [fixtures](fixtures/README.md).
+
+1. Verify the stock installation before the first
    switch. Select one graphics pack or clear the selection to restore stock.
 2. Choose **Preview graphics change**. First install the pack into its
    separate folder. The launcher
@@ -307,7 +304,7 @@ eq-install-cli scan --manifest "path/to/new EQ folder/Titanium.inventory.json" -
 ```
 
 ```console
-cargo run --locked -p eq-install-cli -- scan --manifest manifests/demo.json --profile classic --extra luclin --target "path/to/demo" --json
+cargo run --locked -p eq-install-cli -- scan --manifest fixtures/demo.json --profile classic --extra luclin --target "path/to/demo" --json
 ```
 
 Repeat `--extra` to combine optional components. Omit `--json` for a text
@@ -339,7 +336,7 @@ For the optional desktop integration test set `EQ_TITANIUM_ISOS` to all five
 ISO paths using the platform PATH separator and run
 `cargo test --locked --release -p eq-launcher offline_media_through_the_desktop_worker -- --ignored`.
 It creates a disposable install in the system temporary directory.
-Use synthetic fixtures for tests. See the [manifest schema](manifests/README.md)
+See the [manifest schema](fixtures/README.md)
 for file ownership, allowed identifiers and profile compatibility.
 
 ```console

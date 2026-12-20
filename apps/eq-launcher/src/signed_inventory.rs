@@ -46,10 +46,20 @@ impl Launcher {
             if let Some(sharing) = &mut self.sharing {
                 sharing.stop();
             }
+            // A verified offline fallback is a successful refresh. On a hard
+            // failure a previously loaded DLL pin must no longer be offered.
+            self.update_p99(None);
             self.inventory_error = Some(format!(
                 "Cannot verify zones and packs. Check your connection and system clock, then retry. {e:#}"
             ));
         }
+    }
+
+    fn update_p99(&mut self, release: Option<eq_install::manifest::P99Release>) {
+        if let Some(wizard) = &mut self.install {
+            wizard.set_release(release.clone());
+        }
+        self.p99_release = release;
     }
 
     fn use_inventory(&mut self, bundle: Bundle, request: Option<Request>) -> Result<()> {
@@ -70,7 +80,7 @@ impl Launcher {
             self.catalog = next;
             self.include_damaged = false;
         }
-        self.p99_release = release;
+        self.update_p99(release);
         self.bundle = Some(bundle.clone());
         if first {
             self.bind_sharing(false);
@@ -78,7 +88,9 @@ impl Launcher {
             sharing.set_bundle(bundle.clone());
         }
         if changed {
-            self.files = true;
+            if self.install.is_none() {
+                self.files = true;
+            }
             self.error =
                 Some("Zones and packs changed. Review the new selection before continuing.".into());
         } else if let Some(request) = request {
@@ -92,7 +104,8 @@ impl Launcher {
     }
 
     pub(super) fn inventory_status(&self, ui: &mut Ui) {
-        if let Some(bundle) = &self.bundle
+        if self.inventory_error.is_none()
+            && let Some(bundle) = &self.bundle
             && let Some(label) = bundle.revision_label()
         {
             let text = format!("{} · {label}", torrents::NAME);

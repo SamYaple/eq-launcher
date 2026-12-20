@@ -5,6 +5,8 @@ pub(crate) mod fetch;
 mod images;
 pub mod p99;
 pub mod profile;
+mod siblings;
+pub use siblings::expand_iso_selection;
 #[cfg(test)]
 mod tests;
 
@@ -27,7 +29,7 @@ pub const FILE_COUNT: usize = 4867;
 pub const GAME_BYTES: u64 = 3_777_223_461;
 pub const INVENTORY: &str = "Titanium.inventory.json";
 const INVENTORY_RESERVE: u64 = 16 * 1024 * 1024;
-// The seven user-approved SHA-256 pins correspond to the exact mounted
+// The seven SHA-256 pins correspond to the exact mounted
 // members of the supported disc images, data1.hdr then data1.cab through data6.cab.
 const CABINET_SHA256: [&str; 7] = [
     "019077aa8589ec68378f7e26caf62378f4e45eb36ee053638d57272ef2daa883",
@@ -92,12 +94,55 @@ pub struct Plan {
     destination: PathBuf,
     source: Source,
     p99: Option<p99::Package>,
+    pending: Option<(manifest::P99Release, Option<PathBuf>)>,
     budget: VolumeBudget,
     settings: crate::transfers::Settings,
 }
 
 impl Plan {
+    /// Review records the selected version and source without opening or
+    /// downloading the ZIP. Reserve for the largest acceptable extraction.
+    pub fn request_p99(mut self, release: manifest::P99Release) -> Result<Self> {
+        release.validate()?;
+        ensure!(
+            self.p99.is_none() && self.pending.is_none(),
+            "P99 already selected"
+        );
+        let local = p99::cached(
+            &std::env::current_dir()?,
+            release.version,
+            &Control {
+                cancel: &false.into(),
+                progress: &|_, _| {},
+            },
+        )?;
+        self.pending = Some((release, local));
+        self.budget = self.initial_budget()?;
+        Ok(self)
+    }
+    pub fn p99_version(&self) -> Option<u32> {
+        self.pending
+            .as_ref()
+            .map(|(r, _)| r.version)
+            .or_else(|| self.p99.as_ref().map(p99::Package::version))
+    }
+    pub fn download_bytes(&self) -> u64 {
+        let media = if matches!(self.source, Source::Archive) {
+            ZIP_SIZE
+        } else {
+            0
+        };
+        media
+            + match &self.pending {
+                Some((release, None)) => release.size,
+                _ => 0,
+            }
+    }
     pub fn with_p99(mut self, package: p99::Package) -> Result<Self> {
+        ensure!(
+            self.p99.is_none() && self.pending.is_none(),
+            "P99 already selected"
+        );
         self.p99 = Some(package);
         self.budget = self.initial_budget()?;
         Ok(self)
@@ -119,6 +164,8 @@ impl Plan {
     fn check_remaining(&self, directory: &Path, mut plan: space::Plan) -> Result<VolumeBudget> {
         if let Some(pkg) = &self.p99 {
             p99::budget(&mut plan, directory, pkg);
+        } else if self.pending.is_some() {
+            p99::pending_budget(&mut plan, directory);
         }
         space::check(&plan)?
             .pop()
@@ -243,13 +290,16 @@ fn budget(parent: &Path, remaining: Remaining) -> Result<VolumeBudget> {
 }
 
 fn image_sizes(paths: &[PathBuf]) -> Result<Vec<u64>> {
+    checked_image_sizes(paths, DISCS.map(|d| d.1))
+}
+
+fn checked_image_sizes(paths: &[PathBuf], mut wanted: [u64; DISCS.len()]) -> Result<Vec<u64>> {
     let sizes = paths
         .iter()
         .map(|p| local_size(p))
         .collect::<Result<Vec<_>>>()?;
     let mut sorted = sizes.clone();
     sorted.sort_unstable();
-    let mut wanted = DISCS.map(|d| d.1);
     wanted.sort_unstable();
     ensure!(
         sorted == wanted,
@@ -301,6 +351,7 @@ pub fn preview_with_settings(
         Source::Archive => Remaining::All,
     };
     Ok(Plan {
+        pending: None,
         settings,
         p99: None,
         identity: Handle::from_path(&parent)?,
@@ -478,7 +529,7 @@ pub fn install(plan: Plan, control: &Control<'_>, stage: &dyn Fn(&'static str)) 
 /// A retry carries the error from the previous attempt. No drive handles
 /// are retained during the callback, so the user can eject the old CD.
 pub fn install_with_discs(
-    plan: Plan,
+    mut plan: Plan,
     control: &Control<'_>,
     stage: &dyn Fn(&'static str),
     next: &mut dyn FnMut(usize, Option<&str>) -> Result<PathBuf>,
@@ -486,6 +537,27 @@ pub fn install_with_discs(
     active(control)?;
     plan.recheck()?;
     plan.initial_budget()?;
+    if let Some((release, local)) = plan.pending.take() {
+        ensure!(
+            p99::authorized_release(control)? == release,
+            "P99 files changed. Review the installation again."
+        );
+        let package = if let Some(path) = local {
+            stage("Checking local Project 1999 files");
+            p99::Package::local(&path)?
+        } else {
+            stage("Downloading Project 1999 files");
+            p99::check(&plan.parent, None, &release, plan.settings, control)?
+                .context("No P99 package available")?
+        };
+        ensure!(
+            package.digest() == release.sha256 && package.version() == release.version,
+            "Project 1999 files changed during setup."
+        );
+        plan = plan.with_p99(package)?;
+        active(control)?;
+        plan.recheck()?;
+    }
 
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
@@ -542,6 +614,11 @@ pub fn install_with_discs(
         "Incomplete Titanium game group"
     );
     if let Some(bytes) = plan.p99_package() {
+        let release = p99::authorized_release(control)?;
+        ensure!(
+            release.version == bytes.version() && release.sha256 == bytes.digest(),
+            "P99 files changed. Review the installation again."
+        );
         stage("Applying P99 files and preserving original files");
         p99::apply(bytes, &payload, &mut files, control)?;
     }

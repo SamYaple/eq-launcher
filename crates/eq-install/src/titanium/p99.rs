@@ -95,18 +95,18 @@ impl Package {
         })
     }
 
-    /// Direct file callers have only the bundled release as a trust source.
+    /// Local files need the same signed authorization as downloaded packages.
     pub fn local(path: &Path) -> Result<Self> {
-        let release = manifest::bundled_p99()?;
-        let version = version_of(path).context("Expected P99FilesV<number>.zip")?;
-        ensure!(
-            version == release.version,
-            "No bundled checksum for P99 v{version}"
-        );
         let control = Control {
             cancel: &false.into(),
             progress: &|_, _| {},
         };
+        let release = authorized_release(&control)?;
+        let version = version_of(path).context("Expected P99FilesV<number>.zip")?;
+        ensure!(
+            version == release.version,
+            "P99 version differs from the signed file list"
+        );
         let bytes = local_bytes(path, &release, &control)?;
         Self::review(
             version,
@@ -115,6 +115,11 @@ impl Package {
             Some((release.size, &release.sha256)),
         )
     }
+}
+
+pub(super) fn authorized_release(control: &Control<'_>) -> Result<P99Release> {
+    let signed = crate::trust::data::cached(control)?;
+    manifest::p99_release(signed.manifest())?.context("The signed file list has no P99 release")
 }
 
 fn local_bytes(path: &Path, release: &P99Release, control: &Control<'_>) -> Result<Vec<u8>> {
@@ -132,7 +137,11 @@ fn version_of(path: &Path) -> Option<u32> {
     (v >= 62 && v.to_string() == n).then_some(v)
 }
 
-fn cached(directory: &Path, version: u32, control: &Control<'_>) -> Result<Option<PathBuf>> {
+pub(super) fn cached(
+    directory: &Path,
+    version: u32,
+    control: &Control<'_>,
+) -> Result<Option<PathBuf>> {
     let mut candidate = None;
     for entry in fs::read_dir(directory)? {
         active(control)?;
@@ -156,6 +165,10 @@ fn reserve(plan: &mut space::Plan, parent: &Path, total: u64, count: usize) {
     plan.additions.push(file(total));
     plan.additions
         .extend(std::iter::repeat_n(file(0), count + 128));
+}
+
+pub(super) fn pending_budget(plan: &mut space::Plan, parent: &Path) {
+    reserve(plan, parent, archive::MAX_TOTAL, archive::MAX_FILES);
 }
 
 pub(super) fn budget(plan: &mut space::Plan, parent: &Path, package: &Package) {
@@ -182,9 +195,13 @@ pub fn check(
     if installed.is_some_and(|v| v >= release.version) {
         return Ok(None);
     }
+    ensure!(
+        &authorized_release(control)? == release,
+        "P99 release changed. Refresh and review again."
+    );
     settings.validate()?;
     let mut plan = space::Plan::default();
-    reserve(&mut plan, directory, 256 * 1024 * 1024, 5000);
+    pending_budget(&mut plan, directory);
     space::check(&plan)?;
     let cwd = std::env::current_dir()?;
     acquire(&cwd, release, control, || {
@@ -344,7 +361,13 @@ fn cwd_packages_are_exact_and_numeric() -> Result<()> {
     let path = cached(dir.path(), 62, &control)?.unwrap();
     assert_eq!(path.file_name().unwrap(), "P99FilesV62.zip");
     assert!(cached(dir.path(), 99, &control)?.is_none());
-    assert!(Package::local(&path).is_err());
+    let synthetic = P99Release {
+        version: 62,
+        size: 2,
+        sha256: "a".repeat(64),
+        url: "https://www.project1999.com/files/P99FilesV62.zip".into(),
+    };
+    assert!(local_bytes(&path, &synthetic, &control).is_err());
     Ok(())
 }
 

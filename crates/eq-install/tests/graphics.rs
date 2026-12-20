@@ -4,7 +4,7 @@
 use eq_install::{Control, Kind, State, manifest, repair, scan};
 use std::{fs, sync::atomic::AtomicBool};
 
-const DEMO: &[u8] = include_bytes!("../../../manifests/graphics-demo.json");
+const DEMO: &[u8] = include_bytes!("../../../fixtures/graphics-demo.json");
 const BASE: &str = "example.dds";
 const BRIGHT: &str = "graphics/packs/bright/example.dds";
 const TREE: &str = "graphics/packs/bright/forest.s3d/tree.bmp";
@@ -20,7 +20,7 @@ fn control() -> Control<'static> {
 
 #[test]
 fn classic_profiles_share_variant_bytes_and_keep_a_distinct_stock_texture() -> anyhow::Result<()> {
-    let demo = include_bytes!("../../../manifests/demo.json");
+    let demo = include_bytes!("../../../fixtures/demo.json");
     let ids = ["eq-classic-hd", "highres-4x-hd"];
     let native = manifest::resolve(demo, "classic", &ids.map(String::from))?;
     let stock = manifest::resolve(demo, "classic-original", &[])?;

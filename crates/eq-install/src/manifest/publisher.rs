@@ -248,7 +248,7 @@ mod tests {
 
     fn fixture() -> Value {
         let mut doc: Value =
-            serde_json::from_slice(include_bytes!("../../../../manifests/demo.json")).unwrap();
+            serde_json::from_slice(include_bytes!("../../../../fixtures/demo.json")).unwrap();
         let skin = doc["components"]
             .as_array_mut()
             .unwrap()
@@ -286,10 +286,15 @@ mod tests {
 
     #[test]
     fn rustle_sources_use_only_canonical_drive_downloads() -> Result<()> {
-        let sources: BTreeMap<String, Publisher> =
-            serde_json::from_slice(include_bytes!("../../../../manifests/publishers.json"))?;
-        for (key, prefix) in [("skin-rustle", "rustle2"), ("skin-rustle-4k", "rustle2.4k")] {
-            let publisher = &sources[key];
+        for prefix in ["rustle2", "rustle2.4k"] {
+            let mut doc = fixture();
+            let record = publisher(&mut doc);
+            record["archives"][0]["url"] = json!(
+                "https://drive.usercontent.google.com/download?id=123456789012345678901234567890123&export=download&confirm=t"
+            );
+            record["archives"][0]["strip_prefix"] = json!(prefix);
+            record["archives"][0]["destination"] = json!(format!("uifiles/{prefix}"));
+            let publisher: Publisher = serde_json::from_value(record.clone())?;
             page(&publisher.page, &[])?;
             assert_eq!(publisher.archives.len(), 1);
             let a = &publisher.archives[0];
@@ -340,7 +345,7 @@ mod tests {
         assert_eq!(parsed.archives[1].strip_prefix, "");
         for url in [
             "https://drive.google.com/file/d/example/view",
-            "https://drive.google.com/drive/folders/1eDDIsm-mADYgEz-2rcRUlkygXBCHjZrJ",
+            "https://drive.google.com/drive/folders/123456789012345678901234567890123",
             "https://wiki.project1999.com/Example_UI",
             "https://www.project1999.com/forums/archive/index.php/t-123.html",
         ] {

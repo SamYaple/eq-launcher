@@ -11,7 +11,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-const DEMO: &[u8] = include_bytes!("../../../manifests/graphics-demo.json");
+const DEMO: &[u8] = include_bytes!("../../../fixtures/graphics-demo.json");
 const BACKUP: &str = ".eq-launcher-graphics/original/example.dds";
 const STOCK: &str = "example.dds";
 const BRIGHT: &str = "graphics/packs/bright/example.dds";

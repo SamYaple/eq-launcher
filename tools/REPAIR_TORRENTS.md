@@ -2,16 +2,20 @@
 
 Build and check offline with Python 3.10 or newer. Use a trusted, idle local
 tree containing only approved assets you have permission to distribute.
-Keep release metadata, pins and seed data outside Git.
+Keep seed data and signing keys private. The separate
+[stable data repository](https://github.com/eq-p99-tools/eq-launcher-data/tree/main/stable)
+holds the signed index, manifest, catalog and individual torrent files.
+Follow [data release checks](DATA_RELEASES.md) before publishing metadata.
+The tools below run locally and publish nothing.
 
 ## Build an immutable release
 
-Start with the synthetic donor in `manifests/README.md`. For this example,
+Start with the [synthetic donor](../fixtures/README.md). For this example,
 place the donor files under `/seed/eq-repair/`. Each demo file contains
 its own relative ASCII path with forward slashes and no newline.
 
 ```sh
-python -B tools/build_repair_torrent.py --manifest manifests/demo.json \
+python -B tools/build_repair_torrent.py --manifest fixtures/demo.json \
   --source /seed/eq-repair --layers tools/demo-repair-layers.json \
   --output /private/release-1
 ```
@@ -49,7 +53,7 @@ seeding use the public format below.
 For approved public distribution, use `--tracker --public` on both commands.
 
 ```sh
-python -B tools/build_repair_torrent.py --manifest manifests/demo.json \
+python -B tools/build_repair_torrent.py --manifest fixtures/demo.json \
   --source /seed/eq-repair --layers tools/demo-repair-layers.json \
   --output /private/release-public --tracker --public
 python -B tools/build_repair_torrent.py --source /seed/eq-repair \
@@ -66,13 +70,13 @@ SHA-256 and the catalog pin. Keep the previous release separate. Update the
 tracker allowlist and trusted pin for the new release before rollout.
 
 `catalog.json` records each version, filename, SHA-256, v1 infohash and full
-manifest entries. Keep the printed catalog SHA-256 in a separate trusted
-channel. The adjacent checksum file is convenient for checking a local copy.
+manifest entries. For stable releases use the catalog pin from the verified
+signed index. The adjacent checksum file is only a local convenience.
 The legacy `--allowlist` option builds one flat torrent without a catalog.
 
 ## Check a seed box
 
-Use the exact root layout below. Keep metadata outside the seed directory.
+The example shows a subset of the seed tree. Keep metadata outside it.
 
 ```text
 /seed/eq-repair/core.dat

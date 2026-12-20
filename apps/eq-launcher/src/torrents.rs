@@ -18,7 +18,7 @@ pub const NAME: &str = "Zones & packs";
 
 #[derive(Clone, Debug)]
 pub enum Bundle {
-    #[allow(dead_code, reason = "Only configured private builds embed a bundle")]
+    #[allow(dead_code, reason = "Synthetic data for offline tests")]
     Builtin {
         manifest: &'static [u8],
         pin: &'static str,
@@ -26,13 +26,6 @@ pub enum Bundle {
     },
     Signed(Arc<data::Release>),
 }
-
-pub const BUNDLE: Option<Bundle> = {
-    // build.rs emits None or Some(Bundle { ... }) for the embedded pins.
-    #[allow(unused_imports)]
-    use self::Bundle::Builtin as Bundle;
-    include!(concat!(env!("OUT_DIR"), "/bundle.rs"))
-};
 
 // A private test build can reach its seed even when the router cannot
 // reflect connections back to the seed's external address. Never accept
@@ -61,7 +54,7 @@ impl Bundle {
     #[cfg(test)]
     pub(crate) fn test_only() -> Self {
         Self::Builtin {
-            manifest: include_bytes!("../../../manifests/demo.json"),
+            manifest: include_bytes!("../../../fixtures/demo.json"),
             pin: "",
             files: &[],
         }
@@ -112,17 +105,14 @@ impl Bundle {
         )
     }
 
-    // Only the compiled bundle and authenticated data channel can nominate
+    // Only the authenticated data channel can nominate
     // a package containing a DLL. Never use a local installation inventory.
     pub fn p99_release(&self) -> Result<Option<eq_install::manifest::P99Release>> {
         use eq_install::manifest;
         match self {
             Self::Builtin {
                 manifest: bytes, ..
-            } => match manifest::p99_release(bytes)? {
-                Some(release) => Ok(Some(release)),
-                None => Ok(Some(manifest::bundled_p99()?)),
-            },
+            } => manifest::p99_release(bytes),
             Self::Signed(release) => manifest::p99_release(release.manifest()),
         }
     }
@@ -262,7 +252,7 @@ mod tests {
     #[test]
     fn mismatched_catalog_stops_seeding_before_discovery() -> Result<()> {
         let bundle = Bundle::Builtin {
-            manifest: include_bytes!("../../../manifests/demo.json"),
+            manifest: include_bytes!("../../../fixtures/demo.json"),
             pin: "caa32be37f297407c5a8efba3696c397bef7819404398f8854d72d9273ccc903",
             files: &[("catalog.json", b"tampered")],
         };
@@ -287,7 +277,7 @@ mod tests {
         // No .torrent file is present, even though the selection has a match.
         const INDEX:&[u8]=br#"{"schema":1,"layers":[{"id":"base","version":"1","torrent":"base.torrent","sha256":"1111111111111111111111111111111111111111111111111111111111111111","infohash":"2222222222222222222222222222222222222222","files":[{"path":"classic.dat","component":"titanium","kind":"required","size":11,"sha256":"518e652f2e96cb49796457ebc8cfdc9e4f1fff2790162684c6d53465498dc1cd"}]}]}"#;
         let bundle = Bundle::Builtin {
-            manifest: include_bytes!("../../../manifests/demo.json"),
+            manifest: include_bytes!("../../../fixtures/demo.json"),
             pin: "caa32be37f297407c5a8efba3696c397bef7819404398f8854d72d9273ccc903",
             files: &[("catalog.json", INDEX)],
         };
@@ -327,10 +317,58 @@ mod tests {
         Ok(())
     }
 
+    fn live_data() -> Result<Bundle> {
+        let control = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        };
+        let release = data::refresh(&control)?;
+        ensure!(
+            !release.is_cached(),
+            "Expected a live GitHub response: {:?}",
+            release.warning()
+        );
+        Ok(Bundle::signed(release))
+    }
+
     #[test]
-    #[ignore = "Requires a trusted bundle and real HTTPS access to the approved pack archives"]
+    #[ignore = "Downloads the GitHub inventory and all torrent descriptors without contacting peers"]
+    fn live_github_metadata() -> Result<()> {
+        let bundle = live_data()?;
+        let control = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        };
+        let release = bundle.release(&control)?;
+        let settings = transfers::load(&eq_install::transfer_settings_path()?)?;
+        let source = bundle.source();
+        let count =
+            release.verify_public_files(|layer| source.metainfo(layer, settings, &control))?;
+        eprintln!(
+            "Verified {} files in {} layers. {:?}, {} choices, P99 {:?}",
+            count,
+            release
+                .catalog()
+                .group(release.catalog().available())?
+                .len(),
+            bundle.revision_label(),
+            bundle.inventory()?.options.len(),
+            bundle.p99_release()?.map(|r| r.version)
+        );
+        ensure!(count > 0, "Empty release");
+        let again = live_data()?;
+        assert_eq!(again.inventory()?.bytes, bundle.inventory()?.bytes);
+        assert_eq!(
+            data::cached(&control)?.manifest(),
+            bundle.inventory()?.bytes
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires real HTTPS access to GitHub and the approved pack archives"]
     fn live_https_packs() -> Result<()> {
-        let bundle = BUNDLE.context("Build with a pinned bundle")?;
+        let bundle = live_data()?;
         let mut inventory = bundle.inventory()?;
         for i in 0..inventory.options.len() {
             let enabled = inventory.options[i]
@@ -382,7 +420,7 @@ mod tests {
     #[test]
     #[ignore = "operator-approved public swarm check on a disposable target"]
     fn live_bundle() -> Result<()> {
-        let bundle = BUNDLE.context("Build with a pinned bundle")?;
+        let bundle = live_data()?;
         let mut inventory = bundle.inventory()?;
         for i in 0..inventory.options.len() {
             inventory.set_extra(i, true);

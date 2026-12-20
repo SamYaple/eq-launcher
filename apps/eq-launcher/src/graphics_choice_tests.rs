@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 
-const DEMO: &[u8] = include_bytes!("../../../manifests/graphics-demo.json");
+const DEMO: &[u8] = include_bytes!("../../../fixtures/graphics-demo.json");
 
 fn frame(catalog: &mut Catalog, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
     let input = egui::RawInput {

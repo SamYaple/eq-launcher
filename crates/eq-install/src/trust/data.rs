@@ -32,15 +32,47 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-const KEYS: &[TrustedKey<'static>] = &[];
-const DIRECTORY: Option<&str> = None;
-const MIN_VERSION: u64 = 1;
+const KEYS: &[TrustedKey<'static>] = &[TrustedKey {
+    id: "data-2026-12",
+    public_key: [
+        0x5d, 0x75, 0x55, 0x3e, 0x7a, 0x69, 0x7d, 0xea, 0x26, 0x81, 0x8e, 0xab, 0x8b, 0x96, 0x28,
+        0xf1, 0xee, 0x9c, 0x15, 0x3b, 0x70, 0x5d, 0xf6, 0x62, 0xa0, 0xad, 0xc6, 0x4f, 0xf5, 0x51,
+        0x87, 0xf5,
+    ],
+}];
+const DIRECTORY: Option<&str> =
+    Some("https://raw.githubusercontent.com/eq-p99-tools/eq-launcher-data/main/stable");
+const MIN_VERSION: u64 = 2;
 const CHANNEL: &str = "stable";
 const LIFETIME: u64 = 31 * 86400;
 
 pub fn configured() -> bool {
     !KEYS.is_empty() && DIRECTORY.is_some()
 }
+
+// First-refresh fallback only. Torrents always use the configured release directory.
+#[cfg(not(eq_data_bootstrap))]
+const BOOTSTRAP: Option<Source> = None;
+
+#[cfg(eq_data_bootstrap)]
+const BOOTSTRAP: Option<Source> = Some(Source::Bundled(&[
+    (
+        "index.json",
+        include_bytes!(concat!(env!("OUT_DIR"), "/index.json")),
+    ),
+    (
+        "index.sig",
+        include_bytes!(concat!(env!("OUT_DIR"), "/index.sig")),
+    ),
+    (
+        "manifest.json",
+        include_bytes!(concat!(env!("OUT_DIR"), "/manifest.json")),
+    ),
+    (
+        "catalog.json",
+        include_bytes!(concat!(env!("OUT_DIR"), "/catalog.json")),
+    ),
+]));
 
 fn clock() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
@@ -54,6 +86,7 @@ fn active(control: &Control<'_>) -> Result<()> {
 struct Repository<'a> {
     directory: PathBuf,
     source: Source,
+    bootstrap: Option<Source>,
     keys: &'a [TrustedKey<'a>],
     minimum: u64,
     now: fn() -> Result<u64>,
@@ -67,14 +100,15 @@ fn production() -> Result<Repository<'static>> {
     Ok(Repository {
         directory: crate::config_dir()?.join("data-releases"),
         source: Source::Https(DIRECTORY.context("Missing release location")?.into()),
+        bootstrap: BOOTSTRAP,
         keys: KEYS,
         minimum: MIN_VERSION,
         now: clock,
     })
 }
 
-/// Refresh before a scan. On failure only a still-valid, authenticated
-/// cache can be returned. Display warning() and revision() in that case.
+/// Refresh before a scan. On failure use a verified cache or, on first use,
+/// verify and cache the optional bundled release. Display warning() and revision().
 pub fn refresh(control: &Control<'_>) -> Result<Release> {
     production()?.refresh(control, || {
         transfers::load(&crate::transfer_settings_path()?)
@@ -265,6 +299,19 @@ impl Repository<'_> {
             Ok(release) => Ok(release),
             Err(error) => {
                 active(control)?;
+                if let Some(source) = &self.bootstrap
+                    && !self.path().try_exists()?
+                {
+                    let mut first = self
+                        .update_from(Settings::default(), control, Some(source))
+                        .with_context(|| format!(
+                            "Cannot use the included file list. Check the clock and retry online or update the launcher. Refresh failed ({error})."
+                        ))?;
+                    first.warning = Some(format!(
+                        "Refresh failed ({error}). Using the verified file list included with this launcher."
+                    ));
+                    return Ok(first);
+                }
                 let mut cached = self.offline(control).with_context(|| format!(
                     "No usable verified file list. Check your connection and clock, then retry. Refresh failed ({error})."
                 ))?;
@@ -277,12 +324,44 @@ impl Repository<'_> {
     }
 
     fn update(&self, settings: Settings, control: &Control<'_>) -> Result<Release> {
+        self.update_from(settings, control, None)
+    }
+
+    fn update_from(
+        &self,
+        settings: Settings,
+        control: &Control<'_>,
+        bootstrap: Option<&Source>,
+    ) -> Result<Release> {
         active(control)?;
         let path = self.path();
-        let previous = preferences::load::<Record>(&path)?.map(|p| p.checkpoint);
+        let cached = preferences::load::<Record>(&path)?;
+        ensure!(
+            bootstrap.is_none() || cached.is_none(),
+            "Another file list refresh completed. Retry the scan."
+        );
+        let previous = cached.as_ref().map(|p| p.checkpoint.clone());
+        // A damaged payload must trigger a full fetch even if its signed index
+        // is unchanged. Keep the rollback floor independently of payload reuse.
+        let policy = self.policy(previous.as_ref())?;
+        let reuse = cached.as_ref().and_then(|p| {
+            let [index, signature, manifest, catalog] = [
+                p.index.as_bytes(),
+                p.signature.as_slice(),
+                p.manifest.as_bytes(),
+                p.catalog.as_bytes(),
+            ];
+            super::verify(&policy, index, signature, manifest, catalog)
+                .ok()
+                .filter(|verified| verified.version() >= self.minimum)
+                .map(|_| [index, signature, manifest, catalog])
+        });
         // Reserve for worst-case escaping before the first metadata request.
         reserve(&self.directory, Record::MAX_BYTES)?;
-        let [index, signature, manifest, catalog] = self.source.signed_data(settings, control)?;
+        let [index, signature, manifest, catalog] = bootstrap
+            .unwrap_or(&self.source)
+            .signed_data(settings, control, reuse)?;
+        drop(cached);
         let (_, checkpoint) = super::authenticate::<Pins>(
             &self.policy(previous.as_ref())?,
             &index,

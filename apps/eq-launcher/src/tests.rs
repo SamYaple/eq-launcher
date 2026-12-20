@@ -153,7 +153,7 @@ fn play_verifies_directly_only_with_a_loaded_inventory() -> Result<()> {
 #[test]
 fn foreign_generations_cannot_become_a_titanium_pack_source() -> Result<()> {
     let mut doc: serde_json::Value =
-        serde_json::from_slice(include_bytes!("../../../manifests/demo.json"))?;
+        serde_json::from_slice(include_bytes!("../../../fixtures/demo.json"))?;
     for (generation, server) in [("rof2", "eqemu"), ("takp", "quarm")] {
         doc["generation"] = generation.into();
         for profile in doc["profiles"].as_array_mut().unwrap() {
@@ -433,7 +433,7 @@ fn assert_single_installation(out: &egui::FullOutput, bundle: bool) {
 fn repair_bundle() -> torrents::Bundle {
     const INDEX:&[u8]=br#"{"schema":1,"layers":[{"id":"base","version":"1","torrent":"base.torrent","sha256":"1111111111111111111111111111111111111111111111111111111111111111","infohash":"2222222222222222222222222222222222222222","files":[{"path":"classic.dat","component":"titanium","kind":"required","size":11,"sha256":"518e652f2e96cb49796457ebc8cfdc9e4f1fff2790162684c6d53465498dc1cd"}]}]}"#;
     torrents::Bundle::Builtin {
-        manifest: include_bytes!("../../../manifests/demo.json"),
+        manifest: include_bytes!("../../../fixtures/demo.json"),
         pin: "caa32be37f297407c5a8efba3696c397bef7819404398f8854d72d9273ccc903",
         files: &[("catalog.json", INDEX)],
     }

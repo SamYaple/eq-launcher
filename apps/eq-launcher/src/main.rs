@@ -54,11 +54,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             theme(&cc.egui_ctx);
             let mut launcher = Launcher::startup(installation::settings_path())?;
-            if eq_install::trust::data::configured() {
-                launcher.refresh_inventory(None);
-            } else {
-                launcher.enable_torrents(torrents::BUNDLE)?;
-            }
+            launcher.refresh_inventory(None);
             launcher.session.start_auto_update();
             Ok(Box::new(launcher))
         }),
@@ -117,7 +113,7 @@ struct Catalog {
 impl Catalog {
     fn demo() -> Result<Self> {
         Self::load(
-            include_bytes!("../../../manifests/demo.json").to_vec(),
+            include_bytes!("../../../fixtures/demo.json").to_vec(),
             DEMO_NAME.into(),
         )
     }
@@ -460,11 +456,7 @@ impl Launcher {
             install: None,
             catalog: Catalog::demo()?,
             bundle: None,
-            p99_release: if eq_install::trust::data::configured() {
-                None
-            } else {
-                Some(manifest::bundled_p99()?)
-            },
+            p99_release: None,
             refresh: None,
             inventory_error: None,
             sharing: None,
@@ -480,6 +472,7 @@ impl Launcher {
         })
     }
 
+    #[cfg(test)]
     fn enable_torrents(&mut self, bundle: Option<torrents::Bundle>) -> Result<()> {
         if let Some(source) = &bundle {
             self.p99_release = source.p99_release()?;
@@ -707,6 +700,7 @@ impl Launcher {
                             match bundle.inventory() {
                                 Ok(catalog) => {
                                     self.catalog = catalog;
+                                    self.include_damaged = false;
                                     self.review = None;
                                     changed = true;
                                 }
@@ -731,7 +725,7 @@ impl Launcher {
                 ui.separator();
                 field(ui, "Torrent repair", |ui| {
                     if self.bundle.is_none() {
-                        ui.colored_label(MUTED, "No torrent catalog in this build.");
+                        ui.colored_label(MUTED, "File list unavailable. Retry to enable repairs.");
                     } else {
                         changed |= ui.checkbox(&mut self.include_damaged, "Include damaged files")
                             .on_hover_text("Preview replacements for modified game data. Review them before approving. Originals are backed up.")
@@ -1065,7 +1059,7 @@ impl Launcher {
             ui,
             Icon::Disc,
             "Install Titanium",
-            "Use Internet Archive or five local ISOs.",
+            "Use Internet Archive, local ISOs or CDs.",
             "New install",
             false,
         ) {
@@ -1126,7 +1120,17 @@ impl Launcher {
         }
         if let Some(message) = &self.inventory_error {
             ui.colored_label(GOLD, message);
-            if ui.button("Retry file list").clicked() {
+            let idle = self.job.is_none()
+                && !self.confirming
+                && self
+                    .install
+                    .as_ref()
+                    .is_none_or(install::Wizard::can_refresh)
+                && self.session.can_refresh_inventory();
+            if ui
+                .add_enabled(idle, egui::Button::new("Retry file list"))
+                .clicked()
+            {
                 self.refresh_inventory(None);
                 return;
             }

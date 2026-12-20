@@ -1,5 +1,5 @@
 //! Resolve a profile and optional components into a validated file list.
-//! Schema 1 is documented alongside the synthetic inventory in manifests/.
+//! Schema 1 is documented alongside the synthetic inventory in fixtures/.
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Entry, Kind, Selection};
@@ -10,7 +10,7 @@ use serde::Deserialize;
 mod graphics_choice_tests;
 mod p99;
 mod publisher;
-pub use p99::{P99Release, bundled_p99, p99_release};
+pub use p99::{P99Release, p99_release};
 pub use publisher::{Archive, Publisher};
 
 #[derive(Deserialize)]
@@ -755,7 +755,7 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    const DEMO: &[u8] = include_bytes!("../../../manifests/demo.json");
+    const DEMO: &[u8] = include_bytes!("../../../fixtures/demo.json");
 
     fn demo() -> Value {
         serde_json::from_slice(DEMO).unwrap()

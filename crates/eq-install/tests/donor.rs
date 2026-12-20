@@ -3,7 +3,7 @@ use anyhow::Result;
 use eq_install::{Control, Entry, Kind, Selection, State, manifest, repair, scan};
 use std::{fs, path::Path, sync::atomic::AtomicBool};
 
-const DEMO: &[u8] = include_bytes!("../../../manifests/demo.json");
+const DEMO: &[u8] = include_bytes!("../../../fixtures/demo.json");
 
 fn control() -> Control<'static> {
     static CANCEL: AtomicBool = AtomicBool::new(false);

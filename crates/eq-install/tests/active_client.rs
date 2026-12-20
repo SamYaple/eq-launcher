@@ -39,7 +39,7 @@ fn detached_clients_guard_only_their_installation() -> Result<()> {
         fs::write(donor.join(path), path)?;
     }
     let selection = manifest::resolve(
-        include_bytes!("../../../manifests/demo.json"),
+        include_bytes!("../../../fixtures/demo.json"),
         "classic",
         &[],
     )?;

@@ -1,8 +1,11 @@
 # Installation manifests
 
-The checked-in demo is synthetic. Keep game content, ISO images, private
-inventories and settings outside this repository. Use only trusted local
-manifests. Schema validation does not authenticate a publisher.
+These fixtures are synthetic. Keep game content, ISO images, private
+inventories and settings outside this repository. Live metadata belongs in
+the separate [stable manifest](https://github.com/eq-p99-tools/eq-launcher-data/blob/main/stable/manifest.json).
+See [data releases](../tools/DATA_RELEASES.md) for signing, verification
+and the optional offline snapshot. Local inventories cannot authorize
+publisher downloads, server ZIPs or public sharing.
 
 ## Try a local scan
 
@@ -10,7 +13,7 @@ From the repository root, run this PowerShell example to create a fresh donor
 and an incomplete target in a unique temporary directory.
 
 ```powershell
-$demo = Get-Content -LiteralPath manifests/demo.json -Raw | ConvertFrom-Json
+$demo = Get-Content -LiteralPath fixtures/demo.json -Raw | ConvertFrom-Json
 $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $donor = Join-Path $root donor
 $target = Join-Path $root target
@@ -29,6 +32,7 @@ Copy-Item -LiteralPath (Join-Path $donor demo.dds) -Destination $target
 [IO.File]::WriteAllText((Join-Path $target maps/demo.txt), "custom")
 $donor
 $target
+cargo run --locked --offline -p eq-install-cli -- scan --manifest fixtures/demo.json --profile classic --extra maps-labels --extra skin-rustle-4k --target $target --json
 ```
 
 Use the demo profile `classic` for the MA Client. The target has
@@ -138,7 +142,7 @@ Keep these files separate. Allowing a difference never approves an overwrite.
 Open `graphics-demo.json` for a smaller test with the same graphics labels.
 Its `native` profile keeps the short IDs `bright` and `dark`, and `legacy`
 uses `legacy-bright` and `legacy-dark` at `example.dds`. To create its donor,
-run the first example with `manifests/graphics-demo.json` and stop after the
+run the first example with `fixtures/graphics-demo.json` and stop after the
 `foreach` loop. Create an empty target folder and copy only `example.dds`
 from the donor to start at stock.
 
@@ -188,25 +192,32 @@ schema versions fail validation.
 | TAKP | Quarm or TAKP | No verified media or overlay provider. No launcher preset. |
 | RoF2 | EQEmu | Separate generation with no verified media or launch contract. No launcher preset. |
 
-The setup wizard needs the complete Titanium ZIP or all five discs. Its
+The wizard accepts Internet Archive, five local ISOs or five mounted CDs.
+For stock Titanium, clear **Include P99 Files**. For a managed P99 install, the
 server package must supply nonempty `dsetup.dll` and `spells_us.txt`.
 Managed profiles require the Titanium copy of `eqgame.exe`. Play checks
 these dependencies by ownership and size for P99. Use Verify files for a
 checksum scan. Existing folders without an inventory remain user-selected
 local installations. A partial zones and packs list cannot prove readiness.
 
-These limits reflect the MA Client source at `8ecfa5a1` and its pinned
-eq-network dependency at `889aadff`. The client recognizes Quarm but
-requires a separate TAKP tree. The Titanium checksum inventory skips
-absent files. Neither protocol selection nor inventory labels establish
-server acceptance. Generic schema validation still permits compatible
-file inventories for inspection without adding a desktop launch mode.
+Schema validation permits compatible inventories for inspection. It cannot
+establish server acceptance. See [MA Client releases](../tools/MA_CLIENT_RELEASES.md)
+for the current platform and download options.
+
+## P99 package in schema 1
+
+Edit the top-level `p99` object in the signed release manifest. Supply a
+numeric `version` of at least 62, `size` in bytes from 1 through 64 MiB,
+lowercase hexadecimal `sha256` and the exact `url`. Supported forms are
+`https://www.project1999.com/files/P99FilesV{version}.zip` or
+`https://drive.usercontent.google.com/download?id=FILE_ID&export=download&confirm=t`.
+Without this object the signed file list offers no P99 package.
 
 ## Publisher references in schema 1
 
-A component may include a *publisher* object. Its *page* is a landing
-page. Omit *archives* for browser-only sources. This illustrative entry
-uses a synthetic ZIP name and digest.
+Edit a component's optional `publisher` directly in `manifest.json`. Set
+`page` to the landing page. Omit `archives` for browser-only sources.
+This example uses a synthetic ZIP name and digest.
 
 ~~~json
 {
@@ -242,14 +253,15 @@ layers retain their metadata.
   https://codeload.github.com/OWNER/REPO/zip/FULL_COMMIT with 40 lowercase
   hex digits. Google Drive ZIPs use the exact download form
   `https://drive.usercontent.google.com/download?id=FILE_ID&export=download&confirm=t`.
-  Require a byte size from 1 through 8 GiB and a lowercase
+  Use a 33-character Drive file ID for pack ZIPs. Require a byte size
+  from 1 through 8 GiB and a lowercase
   SHA-256 digest for each complete ZIP. Redirects and authentication
   parameters have no representation.
 * Strip the exact *strip_prefix* folder, using an empty string for the ZIP
   root. Use relative paths with forward slashes and no trailing slash.
-  Each *destination* must be an owned maps/packs/ID, graphics/packs/ID
-  or uifiles/FOLDER directory. Multiple archives may contribute to the
-  same directory. Only files listed for that component qualify. Stock
+  Each *destination* must be an owned `maps/packs/ID`, `graphics/packs/ID`
+  or `uifiles/FOLDER` directory. HTTPS repair skips files with more than
+  one matching archive. Only files listed for that component qualify. Stock
   UI replacements, executables and settings are excluded.
 * Downloads use approved HTTPS hosts and reject redirects. The launcher
   verifies the archive before extraction and checks selected files against

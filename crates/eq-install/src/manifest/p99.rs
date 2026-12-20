@@ -1,10 +1,9 @@
 //! P99 package metadata is authoritative only in an authenticated data
-//! release or the built-in fallback. A player inventory cannot grant trust.
+//! release. A player inventory cannot grant trust.
 use super::Manifest;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
-const FALLBACK: &[u8] = include_bytes!("../../../../manifests/p99.json");
 const DRIVE: &str = "https://drive.usercontent.google.com/download?id=";
 const QUERY: &str = "&export=download&confirm=t";
 
@@ -62,29 +61,29 @@ pub fn p99_release(json: &[u8]) -> Result<Option<P99Release>> {
     Ok(Manifest::parse(json)?.p99)
 }
 
-/// Use only when the active trusted metadata provides no P99 release.
-pub fn bundled_p99() -> Result<P99Release> {
-    let release: P99Release = serde_json::from_slice(FALLBACK)?;
-    release.validate()?;
-    Ok(release)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    const DEMO: &[u8] = include_bytes!("../../../../manifests/demo.json");
+    const DEMO: &[u8] = include_bytes!("../../../../fixtures/demo.json");
+
+    fn example() -> Value {
+        json!({
+            "version":62,"size":123,"sha256":"a".repeat(64),
+            "url":format!("{DRIVE}synthetic{QUERY}")
+        })
+    }
 
     #[test]
-    fn fallback_and_optional_signed_override() -> Result<()> {
-        let bundled = bundled_p99()?;
-        assert_eq!((bundled.version, bundled.size), (62, 33_569_567));
-        assert!(bundled.url.starts_with(DRIVE));
+    fn only_explicit_manifest_metadata_nominates_a_release() -> Result<()> {
         assert_eq!(p99_release(DEMO)?, None);
         let mut doc: Value = serde_json::from_slice(DEMO)?;
-        doc["p99"] = serde_json::from_slice(FALLBACK)?;
-        assert_eq!(p99_release(&serde_json::to_vec(&doc)?)?, Some(bundled));
+        doc["p99"] = example();
+        assert_eq!(
+            p99_release(&serde_json::to_vec(&doc)?)?,
+            Some(serde_json::from_value(example())?)
+        );
         doc["p99"]["version"] = json!(63);
         doc["p99"]["url"] = json!("https://www.project1999.com/files/P99FilesV63.zip");
         doc["p99"]["size"] = json!(64 << 20);
@@ -109,7 +108,7 @@ mod tests {
             ("unexpected", json!(1)),
         ] {
             let mut doc: Value = serde_json::from_slice(DEMO)?;
-            doc["p99"] = serde_json::from_slice(FALLBACK)?;
+            doc["p99"] = example();
             doc["p99"][field] = bad;
             let raw = serde_json::to_vec(&doc)?;
             assert!(p99_release(&raw).is_err(), "{field}");
@@ -120,7 +119,7 @@ mod tests {
 
     #[test]
     fn only_canonical_versioned_or_drive_download_urls() -> Result<()> {
-        let mut release = bundled_p99()?;
+        let mut release: P99Release = serde_json::from_value(example())?;
         for url in [
             "http://www.project1999.com/files/P99FilesV62.zip",
             "https://www.project1999.com/files/P99FilesV63.zip",

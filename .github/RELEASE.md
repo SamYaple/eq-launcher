@@ -4,6 +4,21 @@ The [manual workflow](workflows/release.yml) creates temporary Actions
 artifacts only. It has read-only repository access. It does not create
 tags, publish files, sign executables or issue attestations.
 
+## Stable data and offline startup
+
+The workflow builds from this checkout with `EQ_LAUNCHER_DATA_DIR` unset.
+A fresh installation needs HTTPS for its first verified file list. Verify
+the [separate stable release](https://github.com/eq-p99-tools/eq-launcher-data/tree/main/stable)
+against the launcher key and minimum version (currently 2) using the
+[data release checks](../tools/DATA_RELEASES.md). Check the next renewal
+date before shipping.
+
+For a separate build with an offline snapshot, record the exact data
+commit and set `EQ_LAUNCHER_DATA_DIR` to the verified absolute `stable/`
+path at build time. The four embedded files change the binary digest.
+Recheck those binaries independently, including offline first launch and
+rejection of expired metadata. No torrent descriptors are embedded.
+
 ## Before dispatch
 
 - Require reviewed changes on protected `main`, including workflow changes.

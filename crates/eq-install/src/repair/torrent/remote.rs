@@ -66,6 +66,7 @@ impl Source {
         &self,
         settings: Settings,
         control: &Control<'_>,
+        previous: Option<[&[u8]; 4]>,
     ) -> Result<[Vec<u8>; 4]> {
         let mut reader = Reader::open(self, settings, control)?;
         let mut files: [Vec<u8>; 4] = Default::default();
@@ -81,6 +82,18 @@ impl Source {
         {
             files[i] = reader.read(name, cap, control)?;
             report(control, i + 1, 4)?;
+            // The verifier authenticates the entire result again. Only reuse
+            // its validated payloads for a byte-identical signed index.
+            if i == 1
+                && let Some([index, signature, manifest, catalog]) = previous
+                && files[0] == index
+                && files[1] == signature
+            {
+                files[2] = manifest.to_vec();
+                files[3] = catalog.to_vec();
+                report(control, 4, 4)?;
+                break;
+            }
         }
         Ok(files)
     }
@@ -484,6 +497,26 @@ mod tests {
                 .selected(&catalog, &catalog.available()[..1], settings, &ctl)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_index_and_signature_skip_both_large_downloads() -> Result<()> {
+        let source = Source::Bundled(&[("index.json", b"index"), ("index.sig", b"sig")]);
+        let ctl = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        };
+        let load = |prev| source.signed_data(Settings::default(), &ctl, prev);
+        let mut cache: [&[u8]; 4] = [b"index", b"sig", b"manifest", b"catalog"];
+        assert!(load(None).is_err());
+        assert_eq!(load(Some(cache))?, cache);
+        for i in [0, 1] {
+            let original = cache[i];
+            cache[i] = b"changed";
+            assert!(load(Some(cache)).is_err());
+            cache[i] = original;
+        }
         Ok(())
     }
 

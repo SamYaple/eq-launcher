@@ -1,5 +1,6 @@
 //! Guided, full-media setup. This flow cannot repair an existing installation.
-mod patch;
+mod progress;
+use progress::History;
 #[cfg(test)]
 mod tests;
 
@@ -27,13 +28,6 @@ pub enum Action {
     Verify(PathBuf),
     Play(PathBuf),
     Stay,
-}
-
-#[derive(Clone, Copy)]
-struct Progress {
-    stage: &'static str,
-    done: usize,
-    total: usize,
 }
 
 struct DiscPrompt {
@@ -83,7 +77,7 @@ struct Worker {
     drive: Option<PathBuf>,
     prompts: mpsc::Receiver<DiscPrompt>,
     prompt: Option<DiscPrompt>,
-    progress: Arc<Mutex<Progress>>,
+    progress: Arc<Mutex<History>>,
     stop: Arc<AtomicBool>,
     result: mpsc::Receiver<Result<PathBuf>>,
 }
@@ -99,11 +93,9 @@ impl Worker {
         let (tx, result) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
-        let progress = Arc::new(Mutex::new(Progress {
-            stage: "Rechecking space",
-            done: 0,
-            total: 0,
-        }));
+        let mut history = History::new();
+        history.stage("Checking disk space");
+        let progress = Arc::new(Mutex::new(history));
         let state = progress.clone();
         std::thread::spawn(move || {
             let target = plan.destination().to_owned();
@@ -111,19 +103,9 @@ impl Worker {
                 plan,
                 &Control {
                     cancel: &cancel,
-                    progress: &|done, total| {
-                        let mut p = state.lock().unwrap();
-                        p.done = done;
-                        p.total = total;
-                    },
+                    progress: &|done, total| state.lock().unwrap().update(done, total),
                 },
-                &|stage| {
-                    *state.lock().unwrap() = Progress {
-                        stage,
-                        done: 0,
-                        total: 0,
-                    }
-                },
+                &|stage| state.lock().unwrap().stage(stage),
                 &mut |number, reason| request_disc(&mut first, &ask, &cancel, number, reason),
             );
             let _ = tx.send(result.map(|()| target));
@@ -181,7 +163,7 @@ enum Media {
 pub struct Wizard {
     p99: bool,
     release: Option<eq_install::manifest::P99Release>,
-    patch: Option<patch::Review>,
+    completed: Option<History>,
     parent: Option<PathBuf>,
     name: String,
     media: Media,
@@ -210,6 +192,19 @@ impl Wizard {
         }
     }
 
+    pub(super) fn can_refresh(&self) -> bool {
+        self.worker.is_none() && self.plan.is_none()
+    }
+
+    pub(super) fn set_release(&mut self, release: Option<eq_install::manifest::P99Release>) {
+        if self.can_refresh() && self.release != release {
+            // Restore the first-run default if no choice was previously available.
+            self.p99 = release.is_some() && (self.release.is_none() || self.p99);
+            self.release = release;
+            self.message = None;
+        }
+    }
+
     fn with_preferences(preferences: Result<PathBuf>) -> Self {
         let stored = preferences
             .as_ref()
@@ -220,9 +215,9 @@ impl Wizard {
             Err(e) => (None, Some(format!("Cannot read transfer limits. {e:#}"))),
         };
         Self {
-            p99: true,
-            release: eq_install::manifest::bundled_p99().ok(),
-            patch: None,
+            p99: false,
+            release: None,
+            completed: None,
             preferences,
             limits: saved.unwrap_or_default(),
             saved,
@@ -266,16 +261,15 @@ impl Wizard {
     }
 
     fn start_review(&mut self) -> Result<()> {
-        let plan = self.preview()?;
+        let mut plan = self.preview()?;
         if self.p99 {
             let release = self
                 .release
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("No P99 release in the trusted file list."))?;
-            self.patch = Some(patch::Review::start(plan, release)?);
-        } else {
-            self.plan = Some(plan);
+            plan = plan.request_p99(release)?;
         }
+        self.plan = Some(plan);
         Ok(())
     }
 
@@ -324,12 +318,16 @@ impl Wizard {
                         self.media = Media::Archive;
                         self.message = None;
                     }
-                    if choice(ui, matches!(self.media, Media::Isos(_)), "Local ISOs").clicked()
+                    if choice(ui, matches!(self.media, Media::Isos(_)), "Local ISOs")
+                        .on_hover_text(
+                            "Select one ISO to find the others in its folder, or select all five.",
+                        )
+                        .clicked()
                         && let Some(paths) = rfd::FileDialog::new()
                             .add_filter("Titanium discs", &["iso"])
                             .pick_files()
                     {
-                        self.media = Media::Isos(paths);
+                        self.media = Media::Isos(titanium::expand_iso_selection(paths));
                         self.message = None;
                     }
                     let discs = matches!(self.media, Media::Cds(_));
@@ -404,7 +402,7 @@ impl Wizard {
                 });
                 if ui.add_enabled(self.release.is_some(), egui::Checkbox::new(&mut self.p99, "Include P99 Files"))
                     .on_disabled_hover_text("No P99 package is listed in the trusted manifest.")
-                    .on_hover_text("Review checks for a matching local ZIP before downloading. Clear for stock Titanium.")
+                    .on_hover_text("Install the Project 1999 server files with the game. Clear for stock Titanium.")
                     .changed() {
                     self.message = None;
                 }
@@ -413,7 +411,7 @@ impl Wizard {
         let needed = if matches!(self.media, Media::Cds(None)) {
             Some("Choose the root folder of disc 1.")
         } else if matches!(&self.media,Media::Isos(paths) if paths.len()!=5) {
-            Some("Select five local ISOs to continue.")
+            Some("Couldn’t find a full set. Select all five ISOs together.")
         } else if self.parent.is_none() {
             Some("Choose a parent folder to continue.")
         } else if self.name.is_empty() {
@@ -430,19 +428,6 @@ impl Wizard {
             }
             if let Some(reason) = needed {
                 ui.colored_label(MUTED, reason);
-            } else if self.p99
-                && let Some(release) = &self.release
-            {
-                ui.colored_label(
-                    MUTED,
-                    format!(
-                        "Fetches P99 v{} if needed ({:.1} MiB).",
-                        release.version,
-                        release.size as f64 / 1048576.
-                    ),
-                );
-            } else {
-                ui.colored_label(MUTED, "Review disk space before installing.");
             }
         });
     }
@@ -450,47 +435,73 @@ impl Wizard {
     fn confirmation(&mut self, ctx: &egui::Context) {
         let Some(plan) = &self.plan else { return };
         let opening = ctx.memory(|m| m.top_modal_layer().is_none());
-        let dialog=egui::Modal::new(egui::Id::new("titanium confirm")).show(ctx,|ui|{
-            ui.set_width(458.);
-            ui.heading("Install EverQuest Titanium?");
-            egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-155.).clamp(100.,305.)).show(ui,|ui|{
-                if matches!(plan.source(), Source::Archive) {
-                    ui.label("Download 3.38 GiB from Internet Archive over HTTPS.");
-                    ui.label("Setup removes temporary media when it finishes.");
-                    match plan.settings().max_download_mb_per_sec {
-                        0=>ui.strong("Unlimited download speed"),
-                        limit=>ui.strong(format!("Download limit  {limit} MB/s")),
-                    };
-                } else if let Source::Cds(drive) = plan.source() {
-                    ui.label("Read and verify five physical CDs, one at a time.");
-                    ui.label(format!("Disc 1 drive  {}",drive.display()));
+        let download = plan.download_bytes();
+        let dialog = egui::Modal::new(egui::Id::new("titanium confirm")).show(ctx, |ui| {
+            ui.set_width(510.);
+            ui.heading("Review installation");
+            ui.add_space(6.);
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 155.).clamp(100., 305.))
+                .show(ui, |ui| {
+                    form_card(ui, |ui| {
+                        field(ui, "Installing", |ui| {
+                            ui.label("EverQuest Titanium (game and Titanium Client)");
+                            if let Some(version) = plan.p99_version() {
+                                ui.label(format!("Project 1999 files (v{version})"));
+                            }
+                        });
+                        ui.separator();
+                        field(ui, "Install to", |ui| {
+                            ui.add(
+                                egui::Label::new(display_path(
+                                    &plan.destination().display().to_string(),
+                                ))
+                                .wrap(),
+                            );
+                        });
+                        ui.separator();
+                        field(ui, "Download", |ui| {
+                            if download > 0 {
+                                ui.label(capacity(download));
+                            } else {
+                                ui.label("None");
+                            }
+                        });
+                        let budget = plan.budget();
+                        field(ui, "Disk space", |ui| {
+                            ui.label(format!(
+                                "{} needed  ·  {} available",
+                                capacity(budget.required),
+                                capacity(budget.available)
+                            ));
+                        });
+                    });
+                });
+            ui.add_space(6.);
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel");
+                if opening {
+                    cancel.request_focus();
+                }
+                let label = if download > 0 {
+                    "Download and install"
                 } else {
-                    ui.label("Read five local disc images.");
-                }
-                ui.strong("New folder");
-                ui.label(plan.destination().display().to_string());
-                ui.label("Install 4,867 game files, including executables, and a local verification inventory. No installer or game will run.");
-                if let Some(pkg)=plan.p99_package(){
-                    crate::server_files::describe(ui,pkg);
-                    ui.label("Replaced stock files and five conflicting zone files will be saved under Titanium.stock. No existing installation will be changed.");
-                }
-                storage(ui,std::slice::from_ref(plan.budget()),None);
-                if matches!(plan.source(),Source::Cds(_)) {
-                    ui.colored_label(GOLD,"Use the matching five-disc set. Setup reads data only and never runs the disc installer.");
+                    "Install from media"
+                };
+                let yes = ui.add(
+                    egui::Button::new(egui::RichText::new(label).strong().color(INK))
+                        .fill(GOLD)
+                        .min_size(egui::vec2(0., BUTTON_HEIGHT)),
+                );
+                if cancel.clicked() {
+                    Some(false)
+                } else if yes.clicked() && !yes.double_clicked() && !yes.triple_clicked() {
+                    Some(true)
                 } else {
-                    ui.colored_label(GOLD,"The checksums identify this Archive copy. Publisher authenticity has not been established.");
+                    None
                 }
-            });
-            ui.separator();
-            ui.horizontal(|ui|{
-                let cancel=ui.button("Cancel");
-                if opening {cancel.request_focus();}
-                let label=if matches!(plan.source(),Source::Archive) {"Download and install"} else {"Install from media"};
-                let yes=ui.button(label);
-                if cancel.clicked(){Some(false)}
-                else if yes.clicked() && !yes.double_clicked() && !yes.triple_clicked(){Some(true)}
-                else {None}
-            }).inner
+            })
+            .inner
         });
         if dialog.should_close() || dialog.inner == Some(false) {
             self.plan = None;
@@ -517,44 +528,28 @@ impl Wizard {
                 "Setup stopped unexpectedly. Check the destination."
             )),
             Err(mpsc::TryRecvError::Empty) => {
-                let p = *worker.progress.lock().unwrap();
-                card(ui, |ui| {
-                    if worker.stop.load(Ordering::Relaxed) || !worker.disc_prompt(ui) {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.strong(p.stage);
-                        });
-                        if p.total > 0 {
-                            ui.add(
-                                egui::ProgressBar::new(p.done as f32 / p.total as f32)
-                                    .show_percentage(),
-                            );
-                            // The smallest physical cabinet header is just under
-                            // 500 KiB. File counts stay below the package limits.
-                            let line = if p.total > 100_000 {
-                                format!(
-                                    "{:.1} / {:.1} MiB",
-                                    p.done as f64 / 1048576.,
-                                    p.total as f64 / 1048576.
-                                )
-                            } else {
-                                format!("{} / {} files", p.done, p.total)
-                            };
-                            ui.label(line);
-                        }
-                    }
-                    if worker.stop.load(Ordering::Relaxed) {
-                        ui.label("Cancelling and cleaning up temporary files…");
-                    } else if ui.button("Cancel installation").clicked() {
-                        worker.stop.store(true, Ordering::Relaxed);
-                    }
-                });
+                let stopping = worker.stop.load(Ordering::Relaxed);
+                if !stopping {
+                    worker.disc_prompt(ui);
+                }
+                if stopping {
+                    ui.label("Cancelling and cleaning up temporary files…");
+                } else if ui.button("Cancel installation").clicked() {
+                    worker.stop.store(true, Ordering::Relaxed);
+                }
+                let history = worker.progress.lock().unwrap().clone();
+                history.draw(ui);
                 ui.ctx().request_repaint_after(Duration::from_millis(120));
                 return;
             }
         };
         match result {
-            Ok(path) => self.installed = Some(path),
+            Ok(path) => {
+                let mut history = worker.progress.lock().unwrap().clone();
+                history.finish();
+                self.completed = Some(history);
+                self.installed = Some(path);
+            }
             Err(_) if worker.stop.load(Ordering::Relaxed) => {
                 self.message = Some("Installation cancelled.".into())
             }
@@ -570,17 +565,6 @@ impl Wizard {
             return Action::Back;
         }
         ui.heading("New Titanium installation");
-        if let Some(review) = &mut self.patch {
-            if let Some(result) = review.poll(ui) {
-                self.patch = None;
-                match result {
-                    Ok(plan) => self.plan = Some(plan),
-                    Err(error) => self.message = Some(error.to_string()),
-                }
-                ui.ctx().request_repaint();
-            }
-            return Action::Stay;
-        }
         if self.worker.is_some() {
             self.progress(ui);
             // Publish the selection immediately, even if the user closes
@@ -593,18 +577,20 @@ impl Wizard {
         ui.add_enabled_ui(self.plan.is_none(), |ui| {
             if let Some(path) = &self.installed {
                 card(ui, |ui| {
-                    ui.colored_label(MINT, "Installation complete  ·  All staged files verified");
-                    ui.label(path.display().to_string());
-                    ui.label(
-                        "The local inventory records these media files. Keep it for future checks.",
-                    );
-                    if primary(ui, "Continue to Play & SSO", true) {
-                        action = Action::Play(path.clone());
-                    }
-                    if ui.button("Verify installed files").clicked() {
-                        action = Action::Verify(path.clone());
-                    }
+                    ui.colored_label(MINT, "Installation complete");
+                    ui.label(display_path(&path.display().to_string()));
+                    ui.horizontal_wrapped(|ui| {
+                        if primary(ui, "Continue to Play & SSO", true) {
+                            action = Action::Play(path.clone());
+                        }
+                        if ui.button("Verify installed files").clicked() {
+                            action = Action::Verify(path.clone());
+                        }
+                    });
                 });
+                if let Some(history) = &self.completed {
+                    history.draw(ui);
+                }
             } else {
                 self.settings(ui);
                 if let Some(msg) = &self.message {

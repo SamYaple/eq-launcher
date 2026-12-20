@@ -19,12 +19,22 @@ cargo clippy --locked --offline --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+## Launcher metadata
+
+The launcher verifies the [stable data release](https://github.com/eq-p99-tools/eq-launcher-data/tree/main/stable)
+and uses its signed catalog pin. An optional build snapshot or a valid cache
+can supply the file list offline. Public torrent metadata still comes from
+the configured HTTPS directory. Repair fetches the selected layers after
+approval. Separate opt-in sharing checks complete layers in catalog order.
+
 ## Check a candidate without networking
 
 From this directory run
 `cargo run --locked --offline --example check_catalog -- RELEASE_DIR EXPECTED_PIN`
 using a local metadata directory and a separately trusted catalog SHA-256.
-This checks the entire catalog and the ordered file paths, lengths, SHA-256
+Use [data release verification](../../tools/DATA_RELEASES.md) to establish the
+pin before running this check. The example checks the entire catalog and
+the ordered file paths, lengths, SHA-256
 metainfo pin, infohash and file count for every layer. Use the Python
 publisher's separate seed check to hash the actual payload files.
 The default accepts only private torrents (`private=1`) with the project
@@ -47,7 +57,9 @@ In Rust, use `Release::verify_public_files` for public catalogs and
 
 Use `layers::Release::authenticate` with a trusted external SHA-256 pin for
 the complete catalog, then pass `release.catalog().available()` to
-`eq_install::repair::torrent::preview`. After approval call a preparation
+`eq_install::repair::torrent::preview` for missing files. Use
+`preview_with_replacements` only for separately reviewed repairs of damaged
+files. After approval call a preparation
 method on a synchronous worker with the plan, transfer settings, control
 and a callback returning borrowed local metainfo and peers per layer.
 
@@ -75,6 +87,7 @@ every selected torrent before connecting, downloads serially to one private
 stage, then checks file hashes with the normal donor preview. Progress reports
 aggregate selected bytes. Wait for success even after reaching 100%.
 
+Recheck the approved signed release after transfer and before applying it.
 Keep the returned `Verified` alive through `repair::apply(verified.plan(), ...)`.
 The worker never applies on its own. Dropping the result discards the stage.
 Get a new preview after failure or cancellation because the staging parent
@@ -123,8 +136,9 @@ on the host firewall and router.
 - [librqbit 9.1.0](https://docs.rs/crate/librqbit/9.1.0) is Apache-2.0.
   Keep its `disable-upload` feature and runtime flag enabled together for
   every download. Only the seeding session clears the runtime flag.
-  Both internal tracker flags, local discovery and the inbound peer listener
-  stay disabled in both modes. Private mode also disables DHT, peer exchange
+  Internal trackers and local discovery stay disabled. Download sessions
+  disable the inbound peer listener. Opt-in seeding opens an IPv4 listener
+  and announces separately over HTTPS. Private mode also disables DHT, peer exchange
   and metadata serving. BitTorrent handshake and control frames are still
   exchanged. The dependency binds an idle UDP tracker-response socket on an
   ephemeral port even when no trackers are configured.

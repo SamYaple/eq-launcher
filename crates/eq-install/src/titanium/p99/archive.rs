@@ -12,10 +12,10 @@ use std::{
 };
 use zip::ZipArchive;
 
-const MAX_FILES: usize = 5_000;
+pub(super) const MAX_FILES: usize = 5_000;
 const MAX_ZIP: usize = 64 << 20;
 const MAX_FILE: u64 = 32 << 20;
-const MAX_TOTAL: u64 = 256 << 20;
+pub(super) const MAX_TOTAL: u64 = 256 << 20;
 const BAD: &str = "Unsupported or inconsistent P99 ZIP layout";
 
 #[derive(Clone, Debug, PartialEq, Eq)]

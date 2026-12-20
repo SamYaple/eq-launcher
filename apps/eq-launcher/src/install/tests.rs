@@ -31,11 +31,30 @@ fn frame(ctx: &egui::Context, wizard: &mut Wizard, key: Option<Key>) {
 }
 
 #[test]
+fn retry_restores_p99_in_place_without_overriding_a_stock_choice() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut wizard = Wizard::with_preferences(Ok(temp.path().join("limits.json")));
+    wizard.parent = Some(temp.path().to_owned());
+    wizard.set_release(None);
+    assert!(!wizard.p99 && wizard.release.is_none());
+    let mut release = crate::server_files::synthetic_release();
+    wizard.set_release(Some(release.clone()));
+    assert!(wizard.p99 && wizard.can_refresh());
+    assert_eq!(wizard.parent.as_deref(), Some(temp.path()));
+    wizard.p99 = false;
+    release.version += 1;
+    wizard.set_release(Some(release.clone()));
+    assert!(!wizard.p99 && wizard.release.as_ref() == Some(&release));
+    assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn opening_setup_and_choosing_a_parent_never_starts_a_download() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let ctx = egui::Context::default();
     let mut wizard = Wizard::default();
-    assert!(wizard.p99 && wizard.patch.is_none());
+    assert!(!wizard.p99 && wizard.release.is_none());
     assert!(matches!(wizard.media, Media::Archive));
     assert!(wizard.preview().is_err());
     frame(&ctx, &mut wizard, None);
@@ -45,7 +64,7 @@ fn opening_setup_and_choosing_a_parent_never_starts_a_download() -> Result<()> {
     frame(&ctx, &mut wizard, None);
     assert!(wizard.plan.is_none() && wizard.worker.is_none());
     assert!(wizard.installed.is_none());
-    assert!(wizard.patch.is_none());
+
     assert_eq!(fs::read_dir(temp.path())?.count(), 0);
     Ok(())
 }
@@ -69,6 +88,46 @@ fn download_limit_is_frozen_at_review_and_unreadable_preferences_block_network()
     };
     wizard.limits.max_download_mb_per_sec = 0;
     assert_eq!(plan.settings().bytes_per_second(), Some(60_000_000));
+    assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn review_uses_metadata_only_and_cancel_does_not_download() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut release = crate::server_files::synthetic_release();
+    release.version = 123456;
+    release.url = "https://www.project1999.com/files/P99FilesV123456.zip".into();
+    let mut wizard = Wizard::for_release(Some(release.clone()));
+    wizard.parent = Some(temp.path().canonicalize()?);
+    if let Err(error) = wizard.start_review() {
+        if error.to_string().contains("Insufficient disk space") {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    let plan = wizard.plan.as_ref().unwrap();
+    assert_eq!(plan.download_bytes(), titanium::ZIP_SIZE + release.size);
+    assert!(plan.p99_package().is_none() && wizard.worker.is_none());
+    let mut app = crate::Launcher::new()?;
+    app.install = Some(wizard);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    for _ in 0..3 {
+        render_compact(&mut app, &ctx, vec![]);
+    }
+    let out = render_compact(&mut app, &ctx, vec![]);
+    for label in [
+        "Install to",
+        "Project 1999 files (v123456)",
+        "Disk space",
+        "Download and install",
+    ] {
+        button(&out, label);
+    }
+    click(&mut app, &ctx, "Cancel");
+    let wizard = app.install.unwrap();
+    assert!(wizard.plan.is_none() && wizard.worker.is_none());
     assert_eq!(fs::read_dir(temp.path())?.count(), 0);
     Ok(())
 }
@@ -100,6 +159,7 @@ fn stale_dialog(keys: &[Key], approved: bool) -> Result<()> {
     let ctx = egui::Context::default();
     let mut wizard = Wizard {
         parent: Some(root.clone()),
+        release: Some(crate::server_files::synthetic_release()),
         p99: false,
         ..Default::default()
     };
@@ -115,6 +175,9 @@ fn stale_dialog(keys: &[Key], approved: bool) -> Result<()> {
     let target = plan.destination().to_owned();
     assert!(!target.exists());
     wizard.plan = Some(plan);
+    assert!(!wizard.can_refresh());
+    wizard.set_release(None);
+    assert!(wizard.release.is_some());
     fs::create_dir(&target)?;
     let sentinel = target.join("local.ini");
     fs::write(&sentinel, "keep")?;
@@ -182,6 +245,12 @@ fn media_through_desktop_worker(include_patch: bool) -> Result<()> {
     let images = std::env::var_os("EQ_TITANIUM_ISOS").expect("missing ISO paths");
     let mut isos: Vec<_> = std::env::split_paths(&images).collect();
     assert_eq!(isos.len(), 5);
+    if std::env::var_os("EQ_TEST_SINGLE_ISO").is_some() {
+        let found = titanium::expand_iso_selection(vec![isos[2].clone()]);
+        assert_eq!(found.len(), 5);
+        assert!(isos.iter().all(|p| found.contains(p)));
+        isos = found;
+    }
     isos.reverse();
     let lengths = || {
         isos.iter()
@@ -194,24 +263,27 @@ fn media_through_desktop_worker(include_patch: bool) -> Result<()> {
     let mut wizard = Wizard {
         parent: Some(temp.path().canonicalize()?),
         media: Media::Isos(isos.clone()),
-        p99: include_patch,
         ..Wizard::with_preferences(Ok(temp.path().join("limits.json")))
     };
+    if include_patch {
+        let signed = eq_install::trust::data::refresh(&Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        })?;
+        let release = eq_install::manifest::p99_release(signed.manifest())?
+            .ok_or_else(|| anyhow::anyhow!("Signed release has no P99 package"))?;
+        wizard.set_release(Some(release));
+    }
     wizard.limits.max_download_mb_per_sec = 60;
     wizard.start_review()?;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while wizard.patch.is_some() {
-        assert!(Instant::now() < deadline);
-        frame(&ctx, &mut wizard, None);
-        std::thread::sleep(Duration::from_millis(50));
-    }
+
     assert!(wizard.message.is_none(), "{:?}", wizard.message);
     assert!(wizard.worker.is_none() && fs::read_dir(temp.path())?.next().is_none());
     if include_patch {
         let expected = wizard.release.as_ref().unwrap();
-        let pkg = wizard.plan.as_ref().unwrap().p99_package().unwrap();
-        assert_eq!(pkg.version(), expected.version);
-        assert_eq!(pkg.digest(), expected.sha256);
+        let plan = wizard.plan.as_ref().unwrap();
+        assert_eq!(plan.p99_version(), Some(expected.version));
+        assert!(plan.p99_package().is_none());
     }
     for key in [None, None, Some(Tab), None, Some(Enter)] {
         frame(&ctx, &mut wizard, key);
@@ -333,7 +405,13 @@ fn compact_media_and_inline_limits_persist_without_starting_installation() -> Re
     assert_eq!(reopened.limits.max_download_mb_per_sec, 60);
     assert_eq!(reopened.limits.max_torrent_connections, 35);
     assert_eq!(transfers::load(&prefs)?, reopened.limits);
-    assert!(reopened.p99);
+    assert!(!reopened.p99 && reopened.release.is_none());
+    app.install
+        .as_mut()
+        .unwrap()
+        .set_release(Some(crate::server_files::synthetic_release()));
+    assert!(app.install.as_ref().unwrap().p99);
+    render_compact(&mut app, &ctx, vec![]);
     click(&mut app, &ctx, "Include P99 Files");
     assert!(!app.install.as_ref().unwrap().p99);
     click(&mut app, &ctx, "Physical CDs");
@@ -385,11 +463,7 @@ fn cd_prompts_reuse_the_first_drive_allow_new_mounts_and_cancel_cleanly() -> Res
     let mut app = crate::Launcher::new()?;
     let mut wizard = Wizard::with_preferences(Ok(temp.path().join("transfers.json")));
     wizard.worker = Some(Worker {
-        progress: Arc::new(Mutex::new(Progress {
-            stage: "Checking discs",
-            done: 1,
-            total: 5,
-        })),
+        progress: Arc::new(Mutex::new(History::new())),
         stop,
         result,
         drive: Some(initial),

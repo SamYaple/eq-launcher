@@ -20,6 +20,22 @@ use std::{
     time::Duration,
 };
 
+fn matches_release(release: Option<&P99Release>, version: u32, digest: &str) -> bool {
+    release.is_some_and(|r| r.version == version && r.sha256 == digest)
+}
+
+// A review can outlive its signed authorization. The cache read verifies
+// signatures, expiry and the version floor without opening a connection.
+pub(crate) fn recheck(version: u32, digest: &str, control: &Control<'_>) -> Result<()> {
+    let cached = eq_install::trust::data::cached(control)?;
+    let release = eq_install::manifest::p99_release(cached.manifest())?;
+    anyhow::ensure!(
+        matches_release(release.as_ref(), version, digest),
+        "The P99 release changed. Refresh the file list and review it again."
+    );
+    Ok(())
+}
+
 enum ResultPage {
     Current,
     Preview(Box<p99::update::Plan>, Package),
@@ -202,7 +218,7 @@ impl Updates {
             }
             // A refreshed manifest can supersede a pending review.
             if let Some(pkg) = &self.panel.package
-                && !newer.is_some_and(|r| r.version == pkg.version() && r.sha256 == pkg.digest())
+                && !matches_release(newer, pkg.version(), pkg.digest())
             {
                 self.confirm = false;
                 self.panel = Panel::default();
@@ -230,6 +246,7 @@ impl Updates {
                     let root = root.to_owned();
                     let release = release.clone();
                     self.panel.start(move |control| {
+                        recheck(release.version, &release.sha256, control)?;
                         let settings = eq_install::transfer_settings_path()
                             .and_then(|p| eq_install::transfers::load(&p))?;
                         let Some(pkg) =
@@ -277,9 +294,11 @@ impl Updates {
                 self.confirm = false;
                 if yes
                     && proxy_closed
+                    && let Some(release) = newer.cloned()
                     && let Some(plan) = self.panel.reviewed.take()
                 {
                     self.panel.start(move |control| {
+                        recheck(release.version, &release.sha256, control)?;
                         p99::update::apply(&plan, control)?;
                         Ok(ResultPage::Updated)
                     });
@@ -288,6 +307,27 @@ impl Updates {
         }
         self.confirm || self.panel.reviewed.is_some() || self.panel.busy()
     }
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_release() -> P99Release {
+    P99Release {
+        version: 62,
+        size: 123,
+        sha256: "a".repeat(64),
+        url: "https://www.project1999.com/files/P99FilesV62.zip".into(),
+    }
+}
+
+#[test]
+fn only_the_reviewed_p99_version_and_digest_are_authorized() {
+    let release = synthetic_release();
+    let version = release.version;
+    let digest = &release.sha256;
+    assert!(matches_release(Some(&release), version, digest));
+    assert!(!matches_release(None, version, digest));
+    assert!(!matches_release(Some(&release), version + 1, digest));
+    assert!(!matches_release(Some(&release), version, &"0".repeat(64)));
 }
 
 #[test]

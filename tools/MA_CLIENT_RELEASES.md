@@ -7,10 +7,23 @@ Quarm, RoF2 or other server compatibility from a filename. Schema 1 has no
 negotiation for a different launch contract. A breaking CLI, platform or
 profile change requires a launcher change before inclusion in stable.
 
+## Current build
+
+The [client updater](../crates/eq-install/src/ma_update.rs) pins Windows x64
+v0.1.0 for explicit installation. It requires the x64 Visual C++ runtime.
+Choose **MA Client**, **Check available download**, then **Review version
+0.1.0**. Confirm the install and use **Launch EQ** separately. On Linux,
+use **Choose a local executable**. Local executables stay outside updates.
+
+The client signing key list is empty, so signed startup updates are disabled.
+The [stable data channel](https://github.com/eq-p99-tools/eq-launcher-data/tree/main/stable)
+has separate keys and cannot authorize MA Client binaries.
+
 ## Assets
 
 Use the reviewed source commit on main, the matching Cargo version and tag
-`vX.Y.Z`. Follow the draft procedure in [release checks](../.github/RELEASE.md).
+`vX.Y.Z` from the client repository. The [launcher draft checks](../.github/RELEASE.md)
+cover launcher binaries only.
 The publisher must validate the reviewed commit, hosted run, provenance,
 and exact bytes before promotion. In the eq-p99-tools/eq-client repository
 the raw asset names for release X.Y.Z are
@@ -24,7 +37,7 @@ and SHA-256 independently before embedding a bootstrap pin. An unsigned
 bootstrap is for explicit installation only. Neither a sibling checksum
 file nor the release API authorizes an automatic install.
 
-## Stable index
+## Stable index for signed client updates
 
 Attach `ma-client-index.json` and `ma-client-index.sig` to the latest GitHub
 release. The signature is 64 raw Ed25519 bytes over the exact JSON bytes,
@@ -60,5 +73,5 @@ before downloading and activating it. None of these options starts the game.
 If a new executable fails to start, open **MA Client**, review **Roll back**
 and select the previous verified version. Launch again explicitly.
 
-Production signing and the reviewed initial download remain separate
-release gates. Test keys are scoped to offline tests.
+Provision the client signing keys in a reviewed launcher build before enabling
+this channel. Test keys are scoped to offline tests.

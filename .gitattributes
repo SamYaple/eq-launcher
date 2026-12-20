@@ -1,3 +1,1 @@
 * text=auto eol=lf
-# Preserve exact signed bytes across Windows and Unix checkouts.
-manifests/releases/** -text

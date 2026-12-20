@@ -1,5 +1,20 @@
 # Titanium disc reader checks
 
+Choose a new destination and clear **Include P99 Files** for a stock check.
+**Internet Archive** retrieves a pinned ZIP over HTTPS. **Local ISOs** reads
+all five matching images without mounting them. **Physical CDs** reads one
+mounted root at a time. The launcher never runs the vendor installer. The
+pins identify a specific media set and do not establish publisher authenticity.
+
+For a mounted-disc rehearsal, present disc 1 again when prompted for disc 2.
+Expect a retry, then supply discs 2–5 in order. The mount path can change.
+Repeat with cancellation at the first swap and check the destination stays
+absent. For a completed stock install compare every path, size and SHA-256
+in `Titanium.inventory.json` against an independent reference. The game
+group has 4,867 files totaling 3,777,223,461 bytes before optional updates.
+
+## Offline tests
+
 Run `cargo test --locked --offline -p eq-install --lib titanium::discs` after
 fetching the locked dependencies. These tests generate small fixtures in
 temporary directories. They require no disc images, game client, network,
@@ -21,6 +36,11 @@ parser and decoder, and the launcher's streaming fingerprint function.
 - Keep the production five-disc qualification checks in force. The miniature
   header must fail the production group-size check.
 
+The [mounted-disc tests](../crates/eq-install/src/titanium/discs/physical/tests.rs)
+cover swap retries, split records, linked entries and cancellation. This
+reader verifies each required header or cabinet before use and rechecks
+1 MiB blocks during extraction. It releases media handles between discs.
+
 These tests cover reader behavior. A release review separately needs a
 qualified media set, independent path and byte checks, and comparison with
 a known clean installation. Record observed setup prompts and any patch
@@ -31,7 +51,7 @@ which prompt appeared during setup.
 
 The locked ISO parser is `iso9660 0.1.1` (MIT OR Apache-2.0), the InstallShield
 reader is `cabriolet 0.1.6` (MIT OR Apache-2.0), and ZIP handling uses
-`zip 4.6.1` (MIT). The first two read staged local media. The ISO adapter
+`zip 4.6.1` (MIT). The ISO adapter
 requires complete 2,048-byte sectors. The cabinet reader locates sibling
 volumes by filename, checks nonempty v7 records against embedded digests,
 and buffers one decoded record at a time. The launcher checks input digests,

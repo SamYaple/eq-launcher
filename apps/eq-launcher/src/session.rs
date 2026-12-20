@@ -71,6 +71,15 @@ impl Session {
         }
     }
 
+    pub(super) fn can_refresh_inventory(&self) -> bool {
+        !self.updating
+            && !self.installing_client()
+            && self.ma_dialog.is_none()
+            && self.review.is_none()
+            && self.setup.is_none()
+            && !self.proxy_dialog
+    }
+
     fn installing_client(&self) -> bool {
         self.automatic.as_ref().is_some_and(|task| task.installing)
     }

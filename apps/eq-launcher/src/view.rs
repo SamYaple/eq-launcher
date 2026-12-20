@@ -61,7 +61,7 @@ pub fn theme(ctx: &egui::Context) {
     });
 }
 
-fn capacity(bytes: u64) -> String {
+pub fn capacity(bytes: u64) -> String {
     if bytes >= 1 << 30 {
         format!("{:.2} GiB", bytes as f64 / (1_u64 << 30) as f64)
     } else {
@@ -104,7 +104,7 @@ pub fn storage(
     !volumes.is_empty()
 }
 
-fn display_path(path: &str) -> String {
+pub fn display_path(path: &str) -> String {
     match path.strip_prefix(r"\\?\UNC\") {
         Some(share) => format!(r"\\{share}"),
         None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),

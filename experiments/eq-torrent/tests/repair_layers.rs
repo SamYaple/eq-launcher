@@ -80,7 +80,7 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
         .ancestors()
         .nth(2)
         .unwrap();
-    let manifest = repo.join("manifests/demo.json");
+    let manifest = repo.join("fixtures/demo.json");
     let mut selected = manifest::resolve(&fs::read(&manifest)?, "classic", &["luclin".into()])?;
     // A Titanium inventory owns the same selected files under one component.
     for file in &mut selected.files {

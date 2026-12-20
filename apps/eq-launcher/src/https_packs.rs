@@ -344,8 +344,7 @@ mod tests {
 
     // Synthetic launcher data only. Never fetch the declared URLs.
     fn fixture(extra_archive: bool) -> Result<crate::Catalog> {
-        let mut doc: Value =
-            serde_json::from_slice(include_bytes!("../../../manifests/demo.json"))?;
+        let mut doc: Value = serde_json::from_slice(include_bytes!("../../../fixtures/demo.json"))?;
         let skin = doc["components"]
             .as_array_mut()
             .unwrap()

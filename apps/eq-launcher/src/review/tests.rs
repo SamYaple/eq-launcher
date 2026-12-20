@@ -30,7 +30,7 @@ fn allow_some_all_restart_revoke_and_detect_new_edits() -> Result<()> {
     }
     fs::write(root.join("local.ini"), "private")?;
     let selection = manifest::resolve(
-        include_bytes!("../../../../manifests/demo.json"),
+        include_bytes!("../../../../fixtures/demo.json"),
         "classic",
         &["maps".into(), "luclin".into()],
     )?;
