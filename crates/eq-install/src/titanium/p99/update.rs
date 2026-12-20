@@ -324,7 +324,7 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<()> {
     root.check()?;
     staged.check()?;
     File::create_new(staged.path.join(INVENTORY))?.write_all(&plan.document)?;
-    let saved = tempfile::Builder::new()
+    let mut saved = tempfile::Builder::new()
         .prefix(&format!(".eq-launcher-p99-v{}-backup-", plan.previous))
         .tempdir_in(&root.path)?;
     let backups = Root::open(saved.path())?;
@@ -333,7 +333,9 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<()> {
         backup(root, &backups, &change.before, control)?;
     }
     plan.recheck(false, control)?;
-    // Keep the backup on disk through publication, including after a crash.
+    // A panic in a progress callback must not discard the only verified
+    // backup. Re-enable automatic cleanup only after a complete rollback.
+    saved.disable_cleanup(true);
     let mut committed = 0;
     let result = (|| -> Result<()> {
         for change in &plan.replacements {
@@ -368,12 +370,12 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<()> {
             return Err(error.context(format!(
                 "Rollback incomplete for {}. Backup retained in {}",
                 failed.join(", "),
-                saved.keep().display()
+                saved.path().display()
             )));
         }
+        saved.disable_cleanup(false);
         return Err(error);
     }
-    let _ = saved.keep();
     Ok(())
 }
 
@@ -569,6 +571,33 @@ mod tests {
             assert_eq!(fs::read(root.join(PATCH[1]))?, b"old");
             assert!(backup_dirs(root).is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_publication_keeps_verified_backup() -> Result<()> {
+        let dir = install()?;
+        let root = dir.path();
+        let plan = preview(root, package(63, &PATCH)?, &control())?;
+        let interrupted = std::panic::catch_unwind(|| {
+            apply(
+                &plan,
+                &Control {
+                    cancel: &AtomicBool::new(false),
+                    progress: &|n, total| {
+                        if n == 1 && total == plan.replacements.len() {
+                            panic!("simulated callback failure");
+                        }
+                    },
+                },
+            )
+        });
+        assert!(interrupted.is_err());
+        assert_eq!(fs::read(root.join(PATCH[0]))?, b"new");
+        assert_eq!(
+            fs::read(backup_dirs(root)[0].join("dsetup.dll.original"))?,
+            b"old"
+        );
         Ok(())
     }
 
