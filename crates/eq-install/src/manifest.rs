@@ -6,6 +6,9 @@ use crate::{Entry, Kind, Selection};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
+#[cfg(test)]
+mod graphics_choice_tests;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -91,6 +94,11 @@ pub fn profiles(json: &[u8]) -> Result<Vec<String>> {
 /// Return selectable extras in declaration order for this profile.
 pub fn options(json: &[u8], profile: &str) -> Result<Vec<String>> {
     Ok(Manifest::parse(json)?.profile(profile)?.optional.clone())
+}
+
+/// The original client installs a single graphics replacement in place.
+pub fn single_graphics(json: &[u8], profile: &str) -> Result<bool> {
+    Ok(Manifest::parse(json)?.profile(profile)?.executable == "original")
 }
 
 /// Resolve required dependencies and selected extras, independent of input order.
@@ -193,6 +201,21 @@ pub fn resolve(json: &[u8], profile: &str, extras: &[String]) -> Result<Selectio
             }
         }
         files.push((*winner).clone());
+    }
+    // Keep the more specific path conflict above when two packs compete.
+    // Count the full dependency closure, even for packs with disjoint files.
+    if preset.executable == "original" {
+        let mut graphics = selected
+            .into_iter()
+            .map(|id| index[id])
+            .filter(|component| component.graphics);
+        if let (Some(first), Some(second)) = (graphics.next(), graphics.next()) {
+            anyhow::bail!(
+                "The original client supports one graphics pack. Select either {} or {}.",
+                first.name(),
+                second.name()
+            );
+        }
     }
     ensure!(
         files.iter().any(|e| e.kind == Kind::Required),
