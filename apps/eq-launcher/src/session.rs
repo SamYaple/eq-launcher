@@ -16,6 +16,7 @@ mod tests;
 pub enum Action {
     Stay,
     Files,
+    Verify,
     Change,
     Install,
 }
@@ -298,7 +299,7 @@ impl Session {
                 self.ready = false;
             }
             if ui
-                .selectable_label(self.native.is_some(), "Rust client…")
+                .selectable_label(self.native.is_some(), "Rust client")
                 .clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .set_title("Choose a trusted Rust client")
@@ -338,7 +339,7 @@ impl Session {
                 self.message = None;
             }
             if self.use_sso {
-                if ui.button("Choose proxy…").clicked()
+                if ui.button("Choose proxy").clicked()
                     && let Some(exe) = rfd::FileDialog::new()
                         .set_title("Choose P99 Login Proxy")
                         .pick_file()
@@ -347,7 +348,7 @@ impl Session {
                     self.message = None;
                     self.ready = false;
                 }
-                if ui.button("Install proxy…").clicked() {
+                if ui.button("Install proxy").clicked() {
                     self.setup = Some(Setup::default());
                 }
             } else if self.offline {
@@ -366,13 +367,13 @@ impl Session {
         };
         Self::path_line(ui, &exe);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Open proxy settings…").clicked() {
+            if ui.button("Open proxy settings").clicked() {
                 self.ask(sso::validate(&exe).map(Review::Settings));
             }
             if ui
                 .add_enabled(
                     self.proxy_child.is_none() && !self.ready,
-                    egui::Button::new("Start proxy in tray…"),
+                    egui::Button::new("Start proxy in tray"),
                 )
                 .clicked()
             {
@@ -401,16 +402,20 @@ impl Session {
         } else {
             "Use this installation’s login settings"
         };
-        ui.horizontal_wrapped(|ui| {
-            if primary(ui, "Review launch…", can_review) {
-                self.ask(self.preview_game());
-            }
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
             ui.colored_label(MUTED, mode);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary(ui, "Review launch", can_review) {
+                    self.ask(self.preview_game());
+                }
+            });
         });
     }
 
-    pub fn draw(&mut self, ui: &mut Ui, health: &str) -> Action {
+    pub fn draw(&mut self, ui: &mut Ui, health: &str, can_verify: bool) -> Action {
         self.poll(ui.ctx());
+        ui.spacing_mut().item_spacing.y = 11.;
         let setup_open = self.setup.is_some();
         let enabled = self.review.is_none() && !self.active();
         let can_navigate = enabled && !self.updating;
@@ -433,11 +438,15 @@ impl Session {
                 } else {
                     ui.add_enabled_ui(can_navigate, |ui| {
                         ui.menu_button("More", |ui| {
-                            if ui.button("Change game folder…").clicked() {
+                            if ui.button("Files & packs").clicked() {
+                                action = Action::Files;
+                                ui.close();
+                            }
+                            if ui.button("Change game folder").clicked() {
                                 action = Action::Change;
                                 ui.close();
                             }
-                            if ui.button("New Titanium install…").clicked() {
+                            if ui.button("Install another copy").clicked() {
                                 action = Action::Install;
                                 ui.close();
                             }
@@ -469,11 +478,20 @@ impl Session {
                 )
                 .on_hover_text(health);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if can_verify {
+                        "Verify files"
+                    } else {
+                        "Manage files"
+                    };
                     if ui
-                        .add_enabled(can_navigate, egui::Button::new("Check files…"))
+                        .add_enabled(can_navigate, egui::Button::new(label))
                         .clicked()
                     {
-                        action = Action::Files;
+                        action = if can_verify {
+                            Action::Verify
+                        } else {
+                            Action::Files
+                        };
                     }
                 });
             });

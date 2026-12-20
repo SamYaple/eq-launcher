@@ -17,7 +17,7 @@ fn resume_shows_play_without_restoring_readiness_or_starting_a_launch() -> Resul
     let ctx = egui::Context::default();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         ui.set_width(545.);
-        assert_eq!(session.draw(ui, "Not checked yet"), Action::Stay);
+        assert_eq!(session.draw(ui, "Not checked yet", false), Action::Stay);
     });
     output.textures_delta.clear();
     assert!(!session.active() && session.review.is_none() && session.proxy_child.is_none());

@@ -187,7 +187,11 @@ impl Setup {
     }
 
     fn choices(&mut self, ui: &mut Ui, game_root: &Path) {
-        ui.strong("Install P99 Login Proxy · v2.0.1");
+        ui.label(
+            egui::RichText::new("Install P99 Login Proxy · v2.0.1")
+                .size(18.)
+                .strong(),
+        );
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(self.local.is_none(), "GitHub release")
@@ -197,9 +201,9 @@ impl Setup {
                 self.error = None;
             }
             let (label, ext) = if cfg!(windows) {
-                ("Local ZIP…", "zip")
+                ("Local ZIP", "zip")
             } else {
-                ("Local AppImage…", "AppImage")
+                ("Local AppImage", "AppImage")
             };
             if ui.selectable_label(self.local.is_some(), label).clicked()
                 && let Some(path) = rfd::FileDialog::new()
@@ -220,7 +224,7 @@ impl Setup {
             MUTED,
             "Setup creates a new “P99 Login Proxy” folder outside EQ. It won’t start the proxy.",
         );
-        if primary(ui, "Review proxy installation…", self.parent.is_some()) {
+        if primary(ui, "Review proxy installation", self.parent.is_some()) {
             self.error = None;
             match self.preview(game_root, eq_install::transfer_settings_path) {
                 Ok(review) => self.review = Some(review),

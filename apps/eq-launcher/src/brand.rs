@@ -131,8 +131,14 @@ fn landscape(p: &Painter, rect: Rect) {
     }
 }
 
+pub const SCENIC_HEIGHT: f32 = 138.;
+
+pub fn height(scenic: bool) -> f32 {
+    if scenic { SCENIC_HEIGHT } else { 60. }
+}
+
 pub fn banner(ui: &mut Ui, home: bool) {
-    let height = if home { 138. } else { 60. };
+    let height = height(home);
     let (rect, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
     let p = ui.painter_at(rect);

@@ -87,6 +87,69 @@ fn preference_error_does_not_block_play_or_replace_invalid_settings() -> Result<
 }
 
 #[test]
+fn play_verifies_directly_only_with_a_loaded_inventory() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for managed in [true, false] {
+        let root = temp.path().join(if managed { "managed" } else { "other" });
+        if managed {
+            managed_folder(&root)?;
+        } else {
+            fs::create_dir(&root)?;
+        }
+        let mut app = Launcher::new()?;
+        app.select_game(&root, SelectionSource::Resume)?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let frame = |app: &mut Launcher, events| {
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(680., 510.),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+            output.textures_delta.clear();
+            output
+        };
+        let label = if managed {
+            "Verify files"
+        } else {
+            "Manage files"
+        };
+        let out = frame(&mut app, vec![]);
+        assert!(app.job.is_none() && !app.files);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("expected health action");
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        frame(&mut app, events);
+        assert!(app.files && !app.confirming);
+        if managed {
+            assert!(matches!(finish(&mut app), Outcome::Scanned(_, 0)));
+        } else {
+            assert!(app.job.is_none() && app.output.is_none());
+        }
+        assert!(!root.join("test.dat").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
     let ctx = egui::Context::default();
     theme(&ctx);
@@ -119,8 +182,8 @@ fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
     let default = egui::vec2(680., 510.);
     for size in [default, egui::vec2(585., 450.)] {
         let out = frame(&mut app, size);
-        let play = visible(&out, "Choose folder…");
-        for label in ["New install…", "Manage files"] {
+        let play = visible(&out, "Choose folder");
+        for label in ["New install", "Manage files"] {
             assert!((visible(&out, label) - play).abs() < 2.);
         }
     }
@@ -132,7 +195,7 @@ fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
     app.files = false;
     app.install = Some(install::Wizard::default());
     let out = frame(&mut app, default);
-    visible(&out, "Review installation…");
+    visible(&out, "Review installation");
     Ok(())
 }
 

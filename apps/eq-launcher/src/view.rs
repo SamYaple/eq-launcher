@@ -304,7 +304,7 @@ pub fn folder(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bool {
             },
         );
         if ui
-            .add_sized([90., 30.], egui::Button::new("Browse…"))
+            .add_sized([90., 30.], egui::Button::new("Browse"))
             .clicked()
             && let Some(p) = rfd::FileDialog::new().set_title(label).pick_folder()
         {

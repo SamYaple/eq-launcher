@@ -18,9 +18,9 @@ cargo run --locked --release -p eq-launcher
 
 ## Install Titanium from scratch
 
-1. Select **New install…** under **Install Titanium**. Choose **Internet Archive** for the
+1. Select **New install** under **Install Titanium**. Choose **Internet Archive** for the
    [five-disc Titanium ZIP](https://archive.org/details/EverQuestTitanium),
-   **Local ZIP…** for the same download, or **Five local ISOs…** to select
+   **Local ZIP** for the same download, or **Five local ISOs** to select
    all matching images in any order. Only use media you are authorized to
    install. The checksums identify one specific Archive copy. They do not
    establish publisher authenticity.
@@ -28,14 +28,14 @@ cargo run --locked --release -p eq-launcher
    existing destination is refused. Use a trusted, private local volume.
 3. Optionally choose **Include Project 1999 server files** and check the
    current package. See below for source, contents and trust details.
-4. Select **Review installation…** to see the source, destination and peak
+4. Select **Review installation** to see the source, destination and peak
    storage estimate. No downloads or writes take place during preview.
    Approve **Download and install** or **Install from media** to continue.
 5. Setup verifies and stages the full game group, including the original
    executable, then checks every file before moving the folder into place.
    No images are mounted and no programs from the media are executed.
    Choose **Continue to Play & SSO** or **Verify installed files**. For later
-   checks use **Manage files** and **Open JSON…** to open
+   checks select **Verify files** on Play. The launcher uses the local
    `Titanium.inventory.json` from the installation. It records
    the installed bytes locally and is unsigned. Protect it from changes.
 
@@ -96,9 +96,11 @@ recovery from `.eq-launcher-p99-v*-backup-*`. Do not delete backups.
 ## Returning to an installation
 
 After choosing a game folder or completing setup, the launcher opens
-directly to **Play EverQuest** on subsequent starts. **Check files…**
-opens file health for that installation. **More** lets you change the
-game folder or start another Titanium installation. Cancelling setup
+directly to **Play EverQuest** on subsequent starts. **Verify files**
+starts a read-only checksum scan using the current inventory and profile.\nIf no usable inventory is loaded,
+use **Manage files** and **Open JSON** to select one you trust.
+**More** lets you open **Files & packs**, change the game folder
+or select **Install another copy**. Cancelling setup
 keeps the previous selection.
 
 The launcher saves just the local game folder in `installation.json`
@@ -110,7 +112,7 @@ updates after resuming.
 
 ## Play and optional SSO
 
-Under **Play EverQuest**, use **Choose folder…** to open an installation.
+Under **Play EverQuest**, use **Choose folder** to open an installation.
 If a folder is already selected, Play opens directly. The original Windows
 client starts with `eqgame.exe patchme`. Linux requires system Wine.
 For an existing Rust client, choose its executable. Project 1999 is the
@@ -119,7 +121,7 @@ default mode. A current build opens its interactive login screen using
 builds may lack these modes. The launcher never supplies login credentials.
 
 1. For SSO, select **Use P99 Login Proxy for SSO**. Choose an existing
-   trusted proxy or use **Install proxy…** to review a separate portable
+   trusted proxy or use **Install proxy** to review a separate portable
    install. The installer accepts the pinned [GitHub v2.0.1 release](https://github.com/eq-p99-tools/p99-login-proxy/releases/tag/v2.0.1)
    or matching local Windows ZIP or Linux AppImage on x86-64. It downloads
    only after approval and never runs the installed program automatically.
@@ -153,7 +155,7 @@ whether a real EQ installation is complete. Follow the
    additions, peak space needed on each drive and unresolved items. If there
    is too little space, free space or change the destination and preview again.
    A partial donor is fine.
-4. Choose **Review repair…** to check the source, destination, file count,
+4. Choose **Review repair** to check the source, destination, file count,
    bytes and unresolved issues. **Cancel** or Escape returns to the preview
    without writing. Only **Add verified files** starts the copy. The app
    checks each staged file and scans the destination again. Repeat the preview
@@ -182,7 +184,7 @@ support in the client. The original client uses one pack at a time.
    source folder's matching pack directory or from loose files. The launcher
    checks the active files, backups, pack contents and available space.
 3. Close the game. Inspect the proposed replacements, then choose
-   **Review graphics change…** and **Apply graphics change**. The launcher
+   **Review graphics change** and **Apply graphics change**. The launcher
    preserves stock under `.eq-launcher-graphics/original/`, saves pack
    files in the same directories used by the Rust client and copies verified
    textures into place. Keep both directories for offline switching.

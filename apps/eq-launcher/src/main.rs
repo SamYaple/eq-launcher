@@ -177,7 +177,7 @@ impl Catalog {
         ui.horizontal_wrapped(|ui| -> Result<()> {
             field_name(ui, "Inventory");
             ui.colored_label(MUTED, &self.name);
-            if ui.button("Open JSON…").clicked()
+            if ui.button("Open JSON").clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Manifest", &["json"])
                     .pick_file()
@@ -297,7 +297,7 @@ fn entry(
     let mut clicked = false;
     card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.set_min_height(62.);
+            ui.set_min_height((ui.ctx().content_rect().height() / 3. - 100.).clamp(58., 100.));
             brand::icon(ui, icon);
             ui.add_space(6.);
             let info_width = ui.available_width() - 150.;
@@ -381,6 +381,7 @@ impl Launcher {
                     selection.clone(),
                 ));
                 self.job = Some(Job::start(request, target, selection));
+                self.reveal_results = true;
             }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
@@ -542,16 +543,25 @@ impl Launcher {
 
     fn results(&mut self, ui: &mut Ui) {
         if let Some(job) = &self.job {
+            let (done, total) = job.progress();
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.strong(job.label);
-                if ui.button("Cancel").clicked() {
-                    job.cancel();
+                if total > 0 {
+                    ui.colored_label(MUTED, format!("{done} of {total} files"));
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        job.cancel();
+                    }
+                });
             });
-            let (done, total) = job.progress();
             if total > 0 {
-                ui.add(egui::ProgressBar::new(done as f32 / total as f32).show_percentage());
+                ui.add(
+                    egui::ProgressBar::new(done as f32 / total as f32)
+                        .desired_height(20.)
+                        .show_percentage(),
+                );
             }
             ui.ctx().request_repaint_after(Duration::from_millis(80));
         } else if let Some(error) = &self.error {
@@ -586,7 +596,7 @@ impl Launcher {
                         storage(ui, plan.budgets(), None);
                         if primary(
                             ui,
-                            "Review graphics change…",
+                            "Review graphics change",
                             self.ready_graphics().is_some(),
                         ) {
                             self.request_confirmation();
@@ -595,7 +605,7 @@ impl Launcher {
                 }
                 Some(Outcome::Preview(plan)) => {
                     repair_issues(ui, plan);
-                    if primary(ui, "Review repair…", self.ready_plan().is_some()) {
+                    if primary(ui, "Review repair", self.ready_plan().is_some()) {
                         self.request_confirmation();
                     }
                 }
@@ -705,6 +715,9 @@ impl Launcher {
                 };
                 format!("Last scan   {verified} verified  ·  {differences} {unit}")
             }
+            _ if self.catalog.name != titanium::INVENTORY => {
+                format!("{}  ·  {}", self.catalog.name, self.catalog.profile)
+            }
             _ => "Not checked this session".into(),
         }
     }
@@ -716,7 +729,7 @@ impl Launcher {
             Icon::Play,
             "Play EverQuest",
             "Choose your EQ folder to set up Play and SSO.",
-            "Choose folder…",
+            "Choose folder",
             true,
         ) {
             self.choose_game();
@@ -727,7 +740,7 @@ impl Launcher {
             Icon::Disc,
             "Install Titanium",
             "Use Internet Archive, a ZIP or five local ISOs.",
-            "New install…",
+            "New install",
             false,
         ) {
             self.install = Some(install::Wizard::default());
@@ -797,7 +810,7 @@ impl Launcher {
                 return;
             }
             let health = self.health();
-            let action = self.session.draw(ui, &health);
+            let action = self.session.draw(ui, &health, self.can_verify_game());
             if self.session.take_inventory_change() {
                 let root = self.session.root().to_owned();
                 self.set_inventory(&root);
@@ -805,6 +818,14 @@ impl Launcher {
             match action {
                 session::Action::Stay => (),
                 session::Action::Files => self.files = true,
+                session::Action::Verify => {
+                    // The updater can replace the inventory in this same frame.
+                    if self.can_verify_game() {
+                        self.start(Request::Scan);
+                    } else {
+                        self.files = true;
+                    }
+                }
                 session::Action::Change => self.choose_game(),
                 session::Action::Install => self.install = Some(install::Wizard::default()),
             }
@@ -843,13 +864,29 @@ impl Launcher {
                 }
             });
         });
+        if self.job.is_some() {
+            // Keep progress and Cancel above the options even on small windows.
+            if std::mem::take(&mut self.reveal_results) {
+                ui.scroll_to_cursor(Some(egui::Align::Min));
+            }
+            card(ui, |ui| self.results(ui));
+        }
         ui.add_enabled_ui(idle, |ui| self.settings(ui));
-        if self.job.is_some() || self.output.is_some() || self.error.is_some() {
+        if self.output.is_some() || self.error.is_some() {
             if std::mem::take(&mut self.reveal_results) {
                 ui.scroll_to_cursor(Some(egui::Align::Min));
             }
             ui.add_enabled_ui(!self.confirming, |ui| card(ui, |ui| self.results(ui)));
         }
+    }
+
+    fn can_verify_game(&self) -> bool {
+        self.target.as_deref() == Some(self.session.root())
+            && self.catalog.name != DEMO_NAME
+            && self.catalog.conflict.is_none()
+            && self.error.is_none()
+            && self.job.is_none()
+            && !self.confirming
     }
 
     fn draw(&mut self, ui: &mut Ui) {
@@ -863,15 +900,38 @@ impl Launcher {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(INK))
             .show(ui, |ui| {
-                brand::banner(ui, home);
-                egui::ScrollArea::vertical().id_salt(page).show(ui, |ui| {
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(18, if home { 14 } else { 6 }))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            self.page(ui);
-                        });
-                });
+                // Measure the actual controls, independent of the banner and
+                // outer margins. Expanded details get the compact header.
+                let height = ui.available_height();
+                let layout_id = ui.id().with(("page height", page));
+                let previous = ui.data(|d| d.get_temp::<f32>(layout_id));
+                let gap = ui.spacing().item_spacing.y;
+                let layout = |body: f32| {
+                    let room = height - body - gap;
+                    let scenic = room >= brand::SCENIC_HEIGHT + 12.;
+                    let inset = ((room - brand::height(scenic)) / 2.).clamp(6., 64.) as i8;
+                    (scenic, inset)
+                };
+                let (scenic, inset) = layout(previous.unwrap_or(if home { 300. } else { height }));
+                brand::banner(ui, scenic);
+                let body = egui::ScrollArea::vertical()
+                    .id_salt(page)
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(18, inset))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                self.page(ui);
+                                ui.min_rect().height()
+                            })
+                            .inner
+                    })
+                    .inner;
+                ui.data_mut(|d| d.insert_temp(layout_id, body));
+                if (scenic, inset) != layout(body) {
+                    ui.ctx()
+                        .request_discard("Fit the banner and margins to the current controls");
+                }
             });
         if page != (self.session.visible, self.install.is_some(), self.files) {
             ui.ctx().request_repaint();

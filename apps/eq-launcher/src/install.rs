@@ -215,7 +215,7 @@ impl Wizard {
                     self.message = None;
                 }
                 if ui
-                    .selectable_label(matches!(self.source, Source::Zip(_)), "Local ZIP…")
+                    .selectable_label(matches!(self.source, Source::Zip(_)), "Local ZIP")
                     .clicked()
                     && let Some(path) = rfd::FileDialog::new()
                         .add_filter("Titanium ZIP", &["zip"])
@@ -225,7 +225,7 @@ impl Wizard {
                     self.message = None;
                 }
                 if ui
-                    .selectable_label(matches!(self.source, Source::Isos(_)), "Five local ISOs…")
+                    .selectable_label(matches!(self.source, Source::Isos(_)), "Five local ISOs")
                     .clicked()
                     && let Some(paths) = rfd::FileDialog::new()
                         .add_filter("Titanium discs", &["iso"])
@@ -339,7 +339,7 @@ impl Wizard {
             None
         };
         ui.horizontal_wrapped(|ui| {
-            if primary(ui, "Review installation…", needed.is_none()) {
+            if primary(ui, "Review installation", needed.is_none()) {
                 self.message = None;
                 match self.preview() {
                     Ok(plan) => self.plan = Some(plan),

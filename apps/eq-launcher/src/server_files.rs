@@ -344,7 +344,7 @@ impl Updates {
                         }
                     });
                 storage(ui, plan.budgets(), None);
-                if primary(ui, "Review update…", proxy_closed && !self.confirm) {
+                if primary(ui, "Review update", proxy_closed && !self.confirm) {
                     self.confirm = true;
                 }
                 if !self.confirm && ui.button("Discard update").clicked() {
