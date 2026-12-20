@@ -5,6 +5,47 @@ use crate::{Entry, Kind, manifest, play::NativeMode, repair::Root};
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
+/// Local receipts can identify the installed server overlay or veto a
+/// conflicting write. They never add a path to a download selection.
+#[derive(Default)]
+pub(crate) struct ServerFiles(std::collections::HashMap<String, Entry>);
+
+impl ServerFiles {
+    pub(crate) fn load(root: &Path) -> Result<Self> {
+        let Some(bytes) = read_inventory(root)? else {
+            return Ok(Self::default());
+        };
+        let selected = manifest::resolve(&bytes, "titanium", &[])?;
+        if !selected.revision.starts_with("titanium-p99-") {
+            return Ok(Self::default());
+        }
+        let Profile::Project1999(version) = inspect(&bytes)? else {
+            anyhow::bail!("Cannot verify P99 file ownership");
+        };
+        let component = format!("p99-v{version}");
+        Ok(Self(
+            selected
+                .files
+                .into_iter()
+                .filter(|f| f.component == component)
+                .map(|entry| (entry.path.to_ascii_lowercase(), entry))
+                .collect(),
+        ))
+    }
+
+    pub(crate) fn get(&self, path: &str) -> Option<&Entry> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(&path.to_ascii_lowercase())
+    }
+
+    pub(crate) fn conflicts(&self, entry: &Entry) -> bool {
+        self.get(&entry.path)
+            .is_some_and(|server| server.size != entry.size || server.sha256 != entry.sha256)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Profile {
     Stock,

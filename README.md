@@ -264,6 +264,12 @@ Cancelling during the copy keeps files already added.
 
 ### GitHub file lists
 
+For a managed Project 1999 installation, the server files take priority
+over stock and graphics packs at the same path. A pack may keep its own
+copy in its separate folder. Scans expect the server version, and ordinary
+repair and graphics restoration leave that version in place. If a server
+file is missing or damaged, a conflicting stock copy cannot repair it.
+
 The launcher fetches the [stable index and signature](https://github.com/eq-p99-tools/eq-launcher-data/tree/main/stable)
 on startup and before planning pack scans, downloads and torrent repairs.
 It verifies the signed version, expiry and SHA-256 digests. An unchanged

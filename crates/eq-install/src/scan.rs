@@ -190,7 +190,13 @@ fn inspect_tree(
     #[cfg(not(target_os = "macos"))]
     let ignore_case = cfg!(windows);
     let mut pending = BTreeMap::new();
+    let server = if !staged && selected.generation == "titanium" {
+        crate::titanium::profile::ServerFiles::load(&root)?
+    } else {
+        Default::default()
+    };
     for entry in &selected.files {
+        let entry = server.get(&entry.path).unwrap_or(entry);
         ensure!(
             pending
                 .insert(checked_key(&entry.path, ignore_case)?, entry)

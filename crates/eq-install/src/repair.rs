@@ -418,10 +418,24 @@ fn target_candidate(
     control: &Control<'_>,
     rules: Option<&Rules>,
     replace: Replacements<'_>,
+    server: &crate::titanium::profile::ServerFiles,
 ) -> (Action, Option<Fingerprint>) {
     let skip = |reason| (Action::Skip(reason), None);
     if crate::scan::local_setting(&entry.path) {
         return (Action::Keep, None);
+    }
+    if let Some(owner) = server.get(&entry.path)
+        && (owner.sha256 != entry.sha256 || owner.size != entry.size)
+    {
+        // A valid server patch is healthy, even if the selected zone layer
+        // contains a different file. A missing patch must never fall back to stock.
+        if matches!(target.size(owner,false),Ok(Some(size)) if size==owner.size)
+            && crate::fingerprint(&target.path.join(&owner.path), control)
+                .is_ok_and(|f| f.sha256 == owner.sha256 && f.size == owner.size)
+        {
+            return (Action::Keep, None);
+        }
+        return skip("P99 file required, check the server files");
     }
     let installed = match target.size(entry, false) {
         Ok(size) => size,
@@ -461,6 +475,9 @@ fn target_candidate(
             && replace.packs.is_some_and(|known| {
                 known.contains(&(entry.path.as_str(), actual.size, actual.sha256.as_str()))
             });
+        if replace.damaged && replaceable(entry) && graphics::has_original(target, entry) {
+            return skip("managed texture preserved, use the graphics controls");
+        }
         if update || (replace.damaged && replaceable(entry)) {
             return (Action::Add, Some(actual));
         }
@@ -603,6 +620,7 @@ fn preview_impl(
     };
     // A directly supplied selection must not authorize an excluded path,
     // including through an alternate spelling on a case-insensitive share.
+    let server = crate::titanium::profile::ServerFiles::load(&plan.target.path)?;
     let mut paths = HashSet::new();
     for excluded in &selected.excluded {
         check_cancel(control)?;
@@ -616,8 +634,14 @@ fn preview_impl(
             paths.insert(entry.path.to_ascii_lowercase()),
             "duplicate or excluded selection path"
         );
-        let (action, before) =
-            target_candidate(&plan.target, entry, control, rules.as_ref(), replace);
+        let (action, before) = target_candidate(
+            &plan.target,
+            entry,
+            control,
+            rules.as_ref(),
+            replace,
+            &server,
+        );
         let decision = match action {
             Action::Add => donor_action(&plan, entry, control),
             other => other,

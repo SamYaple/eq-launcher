@@ -338,6 +338,14 @@ pub(super) fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
         return Ok(0);
     }
     plan.donor.check()?;
+    let server = crate::titanium::profile::ServerFiles::load(&plan.target.path)?;
+    ensure!(
+        plan.additions
+            .iter()
+            .chain(&plan.replacements)
+            .all(|entry| !server.conflicts(entry)),
+        "P99 server files changed. Preview repair again."
+    );
     budget(plan)?;
     crate::play::check_idle(&plan.target.path)?;
     // Recheck before staging and publication during large batches without

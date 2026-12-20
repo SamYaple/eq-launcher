@@ -24,6 +24,13 @@ mod tests;
 
 const CACHE: &str = ".eq-launcher-graphics";
 
+// Once a switch has saved a texture, only the graphics workflow can tell
+// a deliberate override from a damaged copy. Never let generic repair undo it.
+pub(super) fn has_original(target: &Root, entry: &Entry) -> bool {
+    validate_destination(&entry.path).is_ok()
+        && !matches!(target.size(&cache_file(entry, entry), false), Ok(None))
+}
+
 #[derive(Clone, Debug)]
 enum Source {
     Cached,
@@ -322,6 +329,7 @@ pub fn preview(
     check_cancel(control)?;
     let target = Root::open(target)?;
     let prior = Journal::read(&target)?;
+    let server = crate::titanium::profile::ServerFiles::load(&target.path)?;
     let mut interrupted: BTreeMap<_, _> = prior
         .iter()
         .flat_map(|j| j.files.iter())
@@ -345,6 +353,10 @@ pub fn preview(
             seen.insert(change.original.path.to_ascii_lowercase()),
             "Duplicate graphics path"
         );
+        if server.get(&change.original.path).is_some() {
+            (control.progress)(i + 1, files.len());
+            continue;
+        }
         let previous = interrupted.remove(change.original.path.as_str());
         preview_one(&mut plan, donor, change, previous, control).map_err(|error| {
             anyhow::anyhow!("Cannot switch {}: {error:#}", change.original.path)
@@ -509,6 +521,13 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
     lock.try_lock()
         .context("Another graphics switch is running")?;
     Journal::check(target, plan.prior.as_ref())?;
+    let server = crate::titanium::profile::ServerFiles::load(&target.path)?;
+    ensure!(
+        plan.switches
+            .iter()
+            .all(|s| server.get(&s.stock.path).is_none()),
+        "P99 now owns a selected texture. Preview the graphics change again."
+    );
     populate_cache(plan, control)?;
     plan.remaining_budget(false)?;
     crate::play::check_idle(&target.path)?;

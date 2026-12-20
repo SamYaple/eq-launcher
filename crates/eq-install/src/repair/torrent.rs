@@ -143,7 +143,12 @@ impl Plan {
         }
         self.target.check()?;
         self.base.check()?;
+        let server = crate::titanium::profile::ServerFiles::load(&self.target.path)?;
         for entry in self.additions() {
+            ensure!(
+                !server.conflicts(entry),
+                "P99 server files changed. Preview repair again."
+            );
             check_mounts(&self.target, entry)?;
             ensure!(
                 self.target.size(entry, false)? == self.before.get(&entry.path).map(|fp| fp.size),
@@ -467,6 +472,7 @@ fn preview_impl(
         "Cannot stage inside the game folder"
     );
     let rules = load_rules(config, &target.path, selected, replace.enabled())?;
+    let server = crate::titanium::profile::ServerFiles::load(&target.path)?;
     let mut replacements = Vec::new();
     let mut before = HashMap::new();
     let mut backup_bytes = 0u64;
@@ -484,7 +490,8 @@ fn preview_impl(
             !excluded.contains(&file.path.to_ascii_lowercase()),
             "Excluded repair path"
         );
-        let (action, previous) = target_candidate(&target, file, control, rules.as_ref(), replace);
+        let (action, previous) =
+            target_candidate(&target, file, control, rules.as_ref(), replace, &server);
         let decision = match action {
             Action::Add if !eligible(file) => Action::Skip("missing, excluded from torrent repair"),
             Action::Add

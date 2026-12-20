@@ -833,6 +833,62 @@ fn damaged_stock_preview(f: &Fixture, paths: &[&str]) -> Result<torrent::Plan> {
 }
 
 #[test]
+fn p99_wins_scans_switches_restores_and_stale_graphics_approvals() -> Result<()> {
+    let f = Fixture::new();
+    let zone = f.target.join("zone.s3d");
+    let mut stock = selection(&["zone.s3d"]);
+    stock.generation = "titanium".into();
+    let original = stock.files[0].clone();
+    let mut variant = original.clone();
+    variant.component = "legacy-bright".into();
+    fs::write(f.donor.join("zone.s3d"), b"new")?;
+    variant.sha256 = hash_file(&f.donor.join("zone.s3d"), &control())?;
+    let mut switch = crate::manifest::TextureChange {
+        original: original.clone(),
+        desired: variant.clone(),
+        variants: vec![variant],
+    };
+    write_profile(&f, false)?;
+    fs::write(&zone, b"abc")?;
+    let preview = |file| graphics::preview(&f.target, Some(&f.donor), &[file], &control());
+    let old = preview(switch.clone())?;
+    assert_eq!(old.changes().len(), 1);
+    write_profile(&f, true)?;
+    assert!(graphics::apply(&old, &control()).is_err());
+    assert_eq!(fs::read(&zone)?, b"abc");
+    fs::write(&zone, b"p99")?;
+    let report = crate::scan::inspect(&f.target, &stock, &control())?;
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.path == "zone.s3d" && f.state == crate::State::Verified)
+    );
+    assert!(
+        damaged_stock_preview(&f, &["zone.s3d"])?
+            .unresolved()
+            .is_empty()
+    );
+    assert!(preview(switch.clone())?.changes().is_empty());
+    switch.desired = original;
+    assert!(preview(switch)?.changes().is_empty());
+    assert_eq!(fs::read(zone)?, b"p99");
+    Ok(())
+}
+
+#[test]
+fn repair_preserves_active_titanium_graphics_with_cached_original() -> Result<()> {
+    let f = Fixture::new();
+    let saved = f.target.join(".eq-launcher-graphics/original");
+    fs::create_dir_all(&saved)?;
+    fs::write(saved.join("zone.s3d"), b"abc")?;
+    fs::write(f.target.join("zone.s3d"), b"new")?;
+    let plan = damaged_stock_preview(&f, &["zone.s3d"])?;
+    assert!(plan.additions().is_empty() && plan.replacements().is_empty());
+    Ok(())
+}
+
+#[test]
 fn p99_owned_zone_is_excluded_from_stock_repairs_even_when_missing() -> Result<()> {
     let f = Fixture::new();
     write_profile(&f, true)?;
