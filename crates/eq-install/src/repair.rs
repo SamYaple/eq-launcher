@@ -8,6 +8,12 @@
 //! Use trusted, quiescent local target directories. Path checks reject links
 //! and ordinary concurrent changes, but cannot sandbox a hostile process
 //! racing to rename parent directories during filesystem operations.
+//!
+//! Resolve the desired profile and extras with [crate::manifest::resolve].
+//! Supply the resulting [Selection] and an explicit local directory or
+//! mounted share to [preview]. The donor's own inventory has no authority.
+//! Show the additions, unresolved items and disk budget before asking for
+//! approval. A new selection or a reconnected share needs a new preview.
 
 use crate::{
     Control, Entry, Finding, Selection, State, allow::Rules, hash_file, manifest::validate_path,
@@ -229,6 +235,25 @@ impl Plan {
 
 fn protected(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
+    // A donor can have valid game assets and still be configured for a
+    // different login service or player. These are not portable assets,
+    // even if a local inventory happens to list their exact checksums.
+    if matches!(
+        path.as_str(),
+        "eqhost.txt"
+            | "login-servers.txt"
+            | "eqlog.txt"
+            | "eqclient.xml"
+            | "settings.xml"
+            | "settings.dat"
+            | "credentials.xml"
+            | "credentials.dat"
+            | "accounts.xml"
+            | "accounts.dat"
+    ) || (path.starts_with("eqlog_") && path.ends_with(".txt"))
+    {
+        return true;
+    }
     if path
         .split('/')
         .any(|name| name.starts_with('.') || matches!(name, "logs" | "screenshots" | "userdata"))
@@ -399,13 +424,20 @@ pub fn preview_with_exceptions(
         space_error: None,
         budgets: Vec::new(),
     };
+    // A directly supplied selection must not authorize an excluded path,
+    // including through an alternate spelling on a case-insensitive share.
     let mut paths = HashSet::new();
+    for excluded in &selected.excluded {
+        check_cancel(control)?;
+        validate_path(excluded)?;
+        paths.insert(excluded.to_ascii_lowercase());
+    }
     for (i, entry) in selected.files.iter().enumerate() {
         check_cancel(control)?;
         validate_path(&entry.path)?;
         ensure!(
             paths.insert(entry.path.to_ascii_lowercase()),
-            "duplicate selection path"
+            "duplicate or excluded selection path"
         );
         let decision = decide(&plan, entry, control, rules.as_ref());
         check_cancel(control)?;
@@ -423,6 +455,10 @@ pub fn preview_with_exceptions(
         (control.progress)(i + 1, selected.files.len());
     }
     check_cancel(control)?;
+    plan.donor
+        .check()
+        .context("source folder unavailable or changed during preview")?;
+    plan.target.check()?;
     match crate::space::check_additions(&plan.target.path, &plan.additions) {
         Ok(budgets) => plan.budgets = budgets,
         Err(error) => plan.space_error = Some(format!("{error:#}")),
@@ -452,7 +488,9 @@ fn copy_exact(
 
 fn install(plan: &Plan, entry: &Entry, control: &Control<'_>) -> Result<()> {
     check_cancel(control)?;
-    plan.donor.check()?;
+    plan.donor
+        .check()
+        .context("source folder unavailable or changed since preview")?;
     plan.target.check()?;
     // A second process may have consumed space since the full preflight.
     crate::space::check_additions(&plan.target.path, std::slice::from_ref(entry))?;
