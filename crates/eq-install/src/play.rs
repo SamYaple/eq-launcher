@@ -348,6 +348,7 @@ pub fn launch(plan: &Plan) -> Result<Child> {
         *plan.directory == Handle::from_path(plan.root())?,
         "EQ directory changed since preview"
     );
+    let _graphics = crate::repair::graphics::launch_guard(plan.root())?;
     check_idle(plan.root())?;
     let child = plan
         .command()

@@ -296,9 +296,13 @@ synthetic **classic-original** profile in the [fixtures](fixtures/README.md).
    textures into place. Keep both directories for offline switching.
 
 The launcher stops on unknown edits, damaged backups or missing originals.
-It stages rollback copies and tries to undo changes on cancellation or error.
-Individual files are replaced atomically. A power loss can interrupt a pack
-switch between files. Recheck the installation before trying again.
+The launcher records the switch before replacing any active files and
+uses verified local backups to undo changes on cancellation or error.
+If a switch is interrupted, game launch pauses. In **Files & packs** choose
+the same pack to finish, the previous pack to revert, or clear the selection
+for stock. Preview, review and apply again, even if every texture already
+matches. This verifies the files and clears the interruption record.
+Preserve any later edits separately before recovering the approved files.
 The generated Titanium inventory describes stock files only. Testing a real
 pack requires a trusted inventory with its exact texture overrides.
 

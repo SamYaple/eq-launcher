@@ -820,7 +820,7 @@ impl Launcher {
 
     fn results(&mut self, ui: &mut Ui) {
         if !self.unfinished.is_empty() && self.output.is_some() {
-            ui.colored_label(GOLD, "An earlier repair was interrupted. Preview the remaining files again before continuing.");
+            ui.colored_label(GOLD, "An earlier repair or graphics switch was interrupted. Preview and apply the remaining changes before playing.");
             egui::CollapsingHeader::new(format!("Unfinished files ({})", self.unfinished.len()))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()

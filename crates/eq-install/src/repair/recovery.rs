@@ -92,7 +92,7 @@ pub(super) fn budget(plan: &Plan) -> Result<Vec<VolumeBudget>> {
     space::check(&cost)
 }
 
-fn sync_dir(path: &Path) -> Result<()> {
+pub(super) fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(all(unix, not(target_os = "macos")))]
     File::open(path)?.sync_all()?;
     // std::fs::File::sync_all uses Apple's F_FULLFSYNC even on directories.
@@ -136,6 +136,7 @@ pub fn pending(target: &Path) -> Result<Vec<String>> {
 pub fn pending_with_control(target: &Path, control: &Control<'_>) -> Result<Vec<String>> {
     let target = Root::open(target)?;
     let mut unresolved = std::collections::BTreeSet::new();
+    unresolved.extend(super::graphics::pending(&target.path)?);
     for item in fs::read_dir(&target.path)? {
         check_cancel(control)?;
         let item = item?;

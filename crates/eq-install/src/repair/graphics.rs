@@ -1,6 +1,7 @@
 //! Reversible, explicitly approved texture changes for the original client.
 //! As in donor repair, use trusted local directories with the game closed.
 //! Verified pack files and stock backups survive failed runs, so stock can be restored without a donor.
+use super::recovery::sync_dir;
 use super::{Root, check_cancel, check_mounts, copy_exact, protected, validate_path};
 use crate::{Control, Entry, Kind, fingerprint, manifest::TextureChange, packs, space};
 use anyhow::{Context, Result, ensure};
@@ -12,6 +13,12 @@ use std::{
 };
 use tempfile::TempPath;
 
+mod journal;
+use journal::Journal;
+pub(crate) use journal::launch_guard;
+pub use journal::pending;
+#[cfg(test)]
+mod crash_tests;
 #[cfg(test)]
 mod tests;
 
@@ -30,7 +37,8 @@ struct CacheItem {
     source: Source,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Switch {
     stock: Entry,
     before: Entry,
@@ -45,6 +53,8 @@ pub struct Plan {
     cache: BTreeMap<String, CacheItem>,
     switches: Vec<Switch>,
     changes: Vec<String>,
+    prior: Option<Journal>,
+    retained: Vec<Entry>,
     budgets: Vec<space::VolumeBudget>,
 }
 
@@ -66,7 +76,7 @@ impl Plan {
     }
 
     fn remaining_budget(&self, include_cache: bool) -> Result<Vec<space::VolumeBudget>> {
-        if self.switches.is_empty() {
+        if self.changes.is_empty() {
             return Ok(Vec::new());
         }
         let allocation = |bytes| space::Allocation {
@@ -78,7 +88,11 @@ impl Plan {
         let mut dirs = HashSet::new();
         // Directory and lock, one copy of each new file, plus complete
         // replacement and rollback files while the installed bytes remain.
-        costs.scratch.extend([allocation(0), allocation(0)]);
+        costs.scratch.extend([
+            allocation(0),
+            allocation(0),
+            allocation(Journal::new(self).encode()?.len() as u64),
+        ]);
         for item in self.cache.values() {
             if include_cache && !matches!(item.source, Source::Cached) {
                 costs.backups.push(allocation(item.file.size));
@@ -108,8 +122,7 @@ fn cache_file(entry: &Entry, stock: &Entry) -> Entry {
     }
 }
 
-fn validate(change: &TextureChange) -> Result<()> {
-    let path = &change.original.path;
+fn validate_destination(path: &str) -> Result<()> {
     validate_path(path)?;
     let key = path.to_ascii_lowercase();
     ensure!(
@@ -123,6 +136,12 @@ fn validate(change: &TextureChange) -> Result<()> {
             ),
         "Expected an original-client texture at {path}"
     );
+    Ok(())
+}
+
+fn validate(change: &TextureChange) -> Result<()> {
+    let path = &change.original.path;
+    validate_destination(path)?;
     for entry in std::iter::once(&change.original).chain(&change.variants) {
         ensure!(
             entry.path == *path
@@ -207,6 +226,7 @@ fn preview_one(
     plan: &mut Plan,
     donor: Option<&Path>,
     change: &TextureChange,
+    previous: Option<&Switch>,
     control: &Control<'_>,
 ) -> Result<()> {
     let stock = &change.original;
@@ -221,9 +241,23 @@ fn preview_one(
     let before = known()
         .find(|entry| entry.size == current.size && entry.sha256 == current.sha256)
         .context("Custom texture preserved")?;
+    if let Some(old) = previous {
+        ensure!(
+            old.stock == *stock
+                && known().any(|v| v == &old.before)
+                && known().any(|v| v == &old.after),
+            "The interrupted switch requires the matching graphics inventory"
+        );
+        ensure!(
+            before == &old.before || before == &old.after,
+            "Active texture was edited after interruption. File preserved"
+        );
+    }
     if before.sha256 == desired.sha256 {
         ensure!(before.size == desired.size, "Inconsistent texture size");
-        return Ok(());
+        if previous.is_none() {
+            return Ok(());
+        }
     }
 
     for entry in [stock, before, desired] {
@@ -246,6 +280,14 @@ fn preview_one(
             Source::Donor(donor_source(plan, donor, desired, control)?)
         };
         plan.cache.insert(key, CacheItem { file, source });
+    }
+    if before.sha256 == desired.sha256 {
+        plan.retained.push(before.clone());
+        plan.changes.push(format!(
+            "{} — keep verified {} and clear interrupted switch",
+            stock.path, before.component
+        ));
+        return Ok(());
     }
     let original_path = cache_file(stock, stock).path;
     let desired_path = cache_file(desired, stock).path;
@@ -278,8 +320,17 @@ pub fn preview(
     control: &Control<'_>,
 ) -> Result<Plan> {
     check_cancel(control)?;
+    let target = Root::open(target)?;
+    let prior = Journal::read(&target)?;
+    let mut interrupted: BTreeMap<_, _> = prior
+        .iter()
+        .flat_map(|j| j.files.iter())
+        .map(|file| (file.stock.path.as_str(), file))
+        .collect();
     let mut plan = Plan {
-        target: Root::open(target)?,
+        target,
+        prior: None,
+        retained: Vec::new(),
         donor: None,
         cache: BTreeMap::new(),
         switches: vec![],
@@ -294,12 +345,24 @@ pub fn preview(
             seen.insert(change.original.path.to_ascii_lowercase()),
             "Duplicate graphics path"
         );
-        preview_one(&mut plan, donor, change, control).map_err(|error| {
+        let previous = interrupted.remove(change.original.path.as_str());
+        preview_one(&mut plan, donor, change, previous, control).map_err(|error| {
             anyhow::anyhow!("Cannot switch {}: {error:#}", change.original.path)
         })?;
         (control.progress)(i + 1, files.len());
     }
     check_cancel(control)?;
+    ensure!(
+        interrupted.is_empty(),
+        "Select the original graphics inventory to recover the interrupted switch"
+    );
+    if prior.is_some() {
+        plan.changes.insert(
+            0,
+            "Recover interrupted switch using the reviewed selection below".into(),
+        );
+    }
+    plan.prior = prior;
     plan.budgets = plan.budget()?;
     Ok(plan)
 }
@@ -321,6 +384,16 @@ fn stage(plan: &Plan, root: &Root, source: &Entry, control: &Control<'_>) -> Res
     tmp.as_file().sync_all()?;
     verify_path(tmp.path(), source, control)?;
     Ok(tmp.into_temp_path())
+}
+
+fn sync_parent(target: &Root, file: &Entry) -> Result<()> {
+    sync_dir(
+        target
+            .path
+            .join(&file.path)
+            .parent()
+            .context("Missing texture folder")?,
+    )
 }
 
 fn populate_cache(plan: &Plan, control: &Control<'_>) -> Result<()> {
@@ -351,6 +424,7 @@ fn populate_cache(plan: &Plan, control: &Control<'_>) -> Result<()> {
         staged
             .persist_noclobber(plan.target.path.join(&item.file.path))
             .map_err(|e| e.error)?;
+        sync_parent(&plan.target, &item.file)?;
     }
     Ok(())
 }
@@ -402,7 +476,7 @@ fn publish(
 /// switched unless it has since been edited by someone else.
 pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
     check_cancel(control)?;
-    if plan.switches.is_empty() {
+    if plan.changes.is_empty() {
         return Ok(0);
     }
     let target = &plan.target;
@@ -415,7 +489,13 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
     // Serialize switches across launcher processes, including after a crash.
     let lock = Entry {
         path: format!("{CACHE}/switch.lock"),
-        ..plan.switches[0].stock.clone()
+        ..plan
+            .switches
+            .first()
+            .map(|s| &s.stock)
+            .or(plan.retained.first())
+            .context("No approved graphics entries")?
+            .clone()
     };
     check_mounts(target, &lock)?;
     target.size(&lock, true)?;
@@ -428,32 +508,36 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
         .open(target.path.join(&lock.path))?;
     lock.try_lock()
         .context("Another graphics switch is running")?;
+    Journal::check(target, plan.prior.as_ref())?;
     populate_cache(plan, control)?;
     plan.remaining_budget(false)?;
-    let mut staged = Vec::with_capacity(plan.switches.len());
-    for switch in &plan.switches {
-        check_switch(plan, switch, control)?;
-        let next = stage(
-            plan,
-            target,
-            &cache_file(&switch.after, &switch.stock),
-            control,
-        )?;
-        let undo = stage(
-            plan,
-            target,
-            &cache_file(&switch.before, &switch.stock),
-            control,
-        )?;
-        staged.push((switch, next, undo));
-    }
     crate::play::check_idle(&target.path)?;
-    let mut committed = Vec::with_capacity(staged.len());
+    for entry in &plan.retained {
+        verify(target, entry, control)?;
+    }
+    check_cancel(control)?;
+    if plan.switches.is_empty() {
+        plan.prior
+            .as_ref()
+            .context("No interrupted graphics switch")?
+            .clear(target)?;
+        return Ok(0);
+    }
+    let record = Journal::new(plan);
+    record.write(plan)?;
+    let mut committed = Vec::with_capacity(plan.switches.len());
     let result = (|| -> Result<()> {
-        for (switch, next, undo) in staged {
+        for switch in &plan.switches {
             check_switch(plan, switch, control)?;
+            let next = stage(
+                plan,
+                target,
+                &cache_file(&switch.after, &switch.stock),
+                control,
+            )?;
             publish(plan, next, &switch.before, &switch.after, control)?;
-            committed.push((switch, undo));
+            committed.push(switch);
+            sync_parent(target, &switch.after)?;
             (control.progress)(committed.len(), plan.switches.len());
             check_cancel(control)?;
         }
@@ -463,6 +547,9 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
         for switch in &plan.switches {
             verify(target, &switch.after, control)?;
         }
+        for entry in &plan.retained {
+            verify(target, entry, control)?;
+        }
         check_cancel(control)
     })();
     if let Err(error) = result {
@@ -471,18 +558,33 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
             progress: &|_, _| {},
         };
         let mut failed = vec![];
-        for (switch, undo) in committed.into_iter().rev() {
-            if publish(plan, undo, &switch.after, &switch.before, &rollback).is_err() {
+        for switch in committed.into_iter().rev() {
+            let undo = (|| -> Result<()> {
+                let copy = stage(
+                    plan,
+                    target,
+                    &cache_file(&switch.before, &switch.stock),
+                    &rollback,
+                )?;
+                publish(plan, copy, &switch.after, &switch.before, &rollback)?;
+                sync_parent(target, &switch.before)?;
+                verify(target, &switch.before, &rollback)
+            })();
+            if undo.is_err() {
                 failed.push(switch.before.path.as_str());
             }
         }
         if !failed.is_empty() {
             return Err(error.context(format!(
-                "Rollback incomplete. Check {}. Verified backups retained in {CACHE}",
+                "Rollback incomplete. Check {}. Verified backups retained in {CACHE}. Preview graphics recovery before playing.",
                 failed.join(", ")
             )));
         }
+        if plan.prior.is_none() {
+            record.clear(target)?;
+        }
         return Err(error);
     }
+    record.clear(target)?;
     Ok(committed.len())
 }
