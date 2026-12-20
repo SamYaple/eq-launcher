@@ -440,7 +440,7 @@ fn reuse_standalone_without_relaunch_or_preference_changes() -> Result<()> {
     let ini = fs::read(&f.config)?;
     let mut standalone = f.standalone()?;
     let s = &mut f.session;
-    s.enable_proxy();
+    s.enable_proxy(|_| panic!("A standalone proxy must never trigger a download"));
     assert!(s.managed.is_none() && s.proxy.is_none());
     let path = s
         .detected
@@ -517,4 +517,51 @@ fn same_program_restarted_requires_new_confirmation() -> Result<()> {
     assert!(!f.session.ready && !f.client.with_extension("calls").exists());
     f.session.confirm_ready()?;
     Ok(())
+}
+
+/// Read the real pinned package as data only. The only process started by
+/// the fixture is its locally compiled recorder in a separate directory.
+#[test]
+#[ignore = "Requires the pinned local EQ_PROXY_PACKAGE for this platform"]
+fn pinned_proxy_cannot_borrow_a_recorders_readiness() -> Result<()> {
+    use eq_install::{Control, proxy_install};
+    let source =
+        PathBuf::from(std::env::var_os("EQ_PROXY_PACKAGE").context("Missing local package")?);
+    let mut f = Fixture::new(false)?;
+    let control = Control {
+        cancel: &false.into(),
+        progress: &|_, _| {},
+    };
+    let dest = f._temp.path().join("Pinned package");
+    let plan = proxy_install::preview(&dest, Some(&source))?;
+    let pinned = proxy_install::install(&plan, 0, &control)?;
+    assert_eq!(pinned.file_name(), f.proxy.file_name());
+    assert_ne!(pinned.parent(), f.proxy.parent());
+    assert!(sso::inspect(&pinned, &f.session.root).is_err());
+    let config = dest.join("proxyconfig.ini");
+    let ini = fs::read(&f.config)?;
+    fs::write(&config, &ini)?;
+    f.session.choose_existing(pinned.clone())?;
+    let settings = f.session.inspect()?;
+    assert_eq!(settings.local_endpoint()?.port(), f.port);
+    sso::check_route(&pinned, &f.session.root)?;
+    assert!(matches!(
+        f.session.preview_background()?,
+        Review::Background(_)
+    ));
+    assert!(f.session.confirm_ready().is_err());
+
+    // Same filename, public settings, EQ directory and UDP endpoint. Only
+    // the recorder's process is actually listening. Never approve a start.
+    let mut recorder = f.standalone()?;
+    assert!(f.session.preview_background().is_err());
+    assert!(f.session.confirm_ready().is_err());
+    assert!(!f.session.ready && f.session.confirmed.is_none());
+    assert!(f.session.proxy_child.is_none() && f.session.game.is_none());
+    f.session.choose_existing(f.proxy.clone())?;
+    f.session.confirm_ready()?;
+    assert!(f.session.ready && recorder.0.try_wait()?.is_none());
+    assert_eq!(fs::read(&config)?, ini);
+    assert_eq!(proxy_install::existing(&dest, &control)?, Some(pinned));
+    one_call(&f.proxy, f.proxy.parent().unwrap(), &[])
 }

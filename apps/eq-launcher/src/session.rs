@@ -374,7 +374,7 @@ impl Session {
         }
     }
 
-    fn enable_proxy(&mut self) {
+    fn enable_proxy(&mut self, managed: impl FnOnce(PathBuf) -> Result<Job>) {
         self.ready = false;
         self.confirmed = None;
         self.detected = None;
@@ -392,7 +392,7 @@ impl Session {
                 Ok(None) => {}
                 Err(e) => return self.proxy_failed(e),
             }
-            match Job::managed(self.root.clone()) {
+            match managed(self.root.clone()) {
                 Ok(job) => self.managed = Some(job),
                 Err(err) => self.proxy_failed(err),
             }
@@ -440,7 +440,7 @@ impl Session {
                 {
                     self.ready = false;
                     if self.use_sso {
-                        self.enable_proxy();
+                        self.enable_proxy(Job::managed);
                     }
                 }
                 if self.use_sso {
