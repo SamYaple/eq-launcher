@@ -15,7 +15,7 @@ use std::{io::Read, time::Duration};
 const HOME: &str = "https://www.project1999.com/";
 const PAGE_LIMIT: usize = 2 * 1024 * 1024;
 const ZIP_LIMIT: usize = 64 * 1024 * 1024;
-const MANUAL: &str = "Open https://www.project1999.com/ in your browser, download the official P99 files and select the local ZIP in the launcher.";
+const MANUAL: &str = "Open https://www.project1999.com/ in your browser, save the official P99 ZIP in the launcher's working directory with its original filename, then retry.";
 
 pub fn latest(control: &Control<'_>) -> Result<u32> {
     let page = request(None, None, control)?;
