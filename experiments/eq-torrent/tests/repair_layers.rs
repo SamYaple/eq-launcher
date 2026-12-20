@@ -2,18 +2,19 @@
 //! the synthetic demo manifest. Set PYTHON if Python 3 is absent from PATH.
 use anyhow::{Context, Result, ensure};
 use eq_install::{
-    Control, State, hash_file, manifest,
+    Control, State, manifest,
     repair::{self, torrent},
     scan,
+    transfers::Settings,
 };
-use eq_torrent::{Limits, download};
+use eq_torrent::layers::{Release, Source, Verified};
 use std::{
     fs,
     io::{ErrorKind, Read, Write},
     net::{Ipv4Addr, TcpListener},
     path::Path,
     process::Command,
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -124,9 +125,11 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
     };
     // For this fixture the local generator is the trusted publisher.
     let pin = std::str::from_utf8(&output.stdout)?.trim();
-    let index = release.join("catalog.json");
-    assert_eq!(hash_file(&index, &control)?, pin);
-    let catalog = torrent::catalog::parse(&fs::read(&index)?)?;
+    let index = fs::read(release.join("catalog.json"))?;
+    assert!(Release::authenticate(&index, &"0".repeat(64)).is_err());
+    assert!(Release::authenticate(&index, &format!("{pin} ")).is_err());
+    let publisher = Release::authenticate(&index, pin)?;
+    let catalog = publisher.catalog();
 
     let target = temp.path().join("target");
     let scratch = temp.path().join("scratch");
@@ -155,46 +158,141 @@ fn two_layers_from_release_to_verified_install() -> Result<()> {
         [("luclin.dat", 10), ("shared.dat", 10)]
     );
 
-    let stage = plan.create_stage()?;
-    let pieces: [&[u8]; 2] = [b"classic.datcore.dat", b"luclin.datshared.dat"];
-    for (group, piece) in groups.iter().zip(pieces) {
-        let meta = fs::read(release.join(group.layer.torrent()))?;
-        group.layer.verify(&meta)?;
-        let layer = tempfile::tempdir_in(stage.path())?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let peer = listener.local_addr()?;
-        let hash = group.layer.infohash();
-        thread::scope(|scope| -> Result<()> {
-            let server = scope.spawn(move || serve(listener, hash, piece));
-            download(
-                &meta,
-                &group.requests(),
-                &[peer],
-                layer.path(),
-                Limits {
-                    max_connections: 1,
-                    max_download_mb_per_sec: 60,
-                },
-                &cancel,
-                &|_, _| {},
-            )?;
-            server.join().unwrap()
-        })?;
-        assert!(!layer.path().join("core.dat").exists());
-        for (name, _) in group.requests() {
-            let file = tempfile::TempPath::try_from_path(layer.path().join(name))?;
-            file.persist_noclobber(stage.path().join(name))?;
-            assert!(!target.join(name).exists());
-        }
-        layer.close()?;
-        if group.layer.id() == "base" {
-            assert!(torrent::staged(&plan, stage.path(), &control).is_err());
-        }
-    }
+    let settings = Settings {
+        max_torrent_connections: 1,
+        max_download_mb_per_sec: 60,
+    };
+    let base = fs::read(release.join(groups[0].layer.torrent()))?;
+    let luclin = fs::read(release.join(groups[1].layer.torrent()))?;
+    let listen = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
 
-    let verified = torrent::staged(&plan, stage.path(), &control)?;
-    assert_eq!(verified.additions(), plan.additions());
-    assert_eq!(repair::apply(&verified, &control)?, 3);
+    // Even a bad second layer must prevent the first connection and any staging.
+    let unused = listen()?;
+    let peers = [unused.local_addr()?];
+    let bad = publisher.prepare(&plan, settings, &control, |_| {
+        Ok(Source {
+            metainfo: &base,
+            peers: &peers,
+        })
+    });
+    assert!(
+        bad.err()
+            .unwrap()
+            .to_string()
+            .contains("SHA-256 mismatch for luclin")
+    );
+    unused.set_nonblocking(true)?;
+    assert_eq!(unused.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert!(!scratch.exists());
+    let too_fast = Settings {
+        max_download_mb_per_sec: 4295,
+        ..settings
+    };
+    assert!(
+        publisher
+            .prepare(&plan, too_fast, &control, |_| unreachable!())
+            .is_err()
+    );
+
+    let transfer = |ctl: &Control<'_>, first_only: bool| -> Result<Verified> {
+        // A failed stage may have created the scratch parent. Re-preview to
+        // pin its current identity before approving each independent attempt.
+        let fresh = torrent::preview(
+            &target,
+            &scratch,
+            &selected,
+            catalog.available(),
+            &control,
+            None,
+        )?;
+        assert_eq!(fresh.additions(), plan.additions());
+        let first = listen()?;
+        let second = listen()?;
+        let base_peers = [first.local_addr()?];
+        let luclin_peers = [second.local_addr()?];
+        thread::scope(|scope| -> Result<Verified> {
+            let one =
+                scope.spawn(|| serve(first, groups[0].layer.infohash(), b"classic.datcore.dat"));
+            let two = (!first_only).then(|| {
+                scope.spawn(|| serve(second, groups[1].layer.infohash(), b"luclin.datshared.dat"))
+            });
+            let result = publisher.prepare(&fresh, settings, ctl, |layer| match layer.id() {
+                "base" => Ok(Source {
+                    metainfo: &base,
+                    peers: &base_peers,
+                }),
+                "luclin" => Ok(Source {
+                    metainfo: &luclin,
+                    peers: &luclin_peers,
+                }),
+                _ => unreachable!(),
+            });
+            one.join().unwrap()?;
+            if let Some(two) = two {
+                two.join().unwrap()?;
+            }
+            result
+        })
+    };
+    let interrupted = Control {
+        cancel: &cancel,
+        progress: &|done, total| {
+            assert_eq!(total, 31);
+            if done == 11 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    };
+    assert!(transfer(&interrupted, true).is_err());
+    assert!(cancel.swap(false, Ordering::Relaxed));
+    assert!(fs::read_dir(&scratch)?.next().is_none());
+    assert!(!target.join("classic.dat").exists());
+
+    // Piece verification alone must never yield an applicable donor. Change
+    // same-length bytes in the completed first layer during the next one.
+    let tamper = Control {
+        cancel: &cancel,
+        progress: &|done, total| {
+            if done == total {
+                let stage = fs::read_dir(&scratch)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                fs::write(stage.join("classic.dat"), "corrupt.dat").unwrap();
+            }
+        },
+    };
+    assert!(
+        transfer(&tamper, false)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Staged files")
+    );
+    assert!(fs::read_dir(&scratch)?.next().is_none());
+    assert!(!target.join("classic.dat").exists());
+
+    let bytes = std::cell::Cell::new(0);
+    let progress = Control {
+        cancel: &cancel,
+        progress: &|done, total| {
+            assert_eq!(total, 31);
+            assert!(done >= bytes.replace(done));
+        },
+    };
+    let verified = transfer(&progress, false)?;
+    assert_eq!(bytes.get(), 31);
+    assert_eq!(verified.plan().additions(), plan.additions());
+    let stage = fs::read_dir(&scratch)?.next().unwrap()?.path();
+    assert!(!stage.join("core.dat").exists());
+    for file in plan.additions() {
+        assert!(!target.join(&file.path).exists());
+    }
+    assert_eq!(repair::apply(verified.plan(), &control)?, 3);
+    drop(verified);
+    assert!(fs::read_dir(&scratch)?.next().is_none());
     let report = scan::inspect(&target, &selected, &control)?;
     assert_eq!(
         report

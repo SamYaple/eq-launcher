@@ -7,7 +7,9 @@ an unsolicited piece request, a peer-exchange referral, cancellation, a live
 one-connection cap, configuration limits and invalid input. No game data or
 credentials are necessary.
 
-From the launcher checkout, after fetching the locked crates once:
+The end-to-end test also invokes the offline release builder. Install Python
+3 and set `PYTHON` to its executable if it is missing from PATH. From the
+launcher checkout, after fetching the locked crates once
 
 ```powershell
 $env:CARGO_TARGET_DIR = Join-Path (Get-Location) 'target/torrent-engine'
@@ -18,6 +20,23 @@ cargo fmt --check
 ```
 
 ## Integration contract
+
+Use `layers::Release::authenticate` with a trusted external SHA-256 pin for
+the complete catalog, then pass `release.catalog().available()` to
+`eq_install::repair::torrent::preview`. After approval call `release.prepare`
+on a worker with the plan, transfer settings, control and a callback returning
+borrowed local metainfo and fixed loopback peers for each requested layer.
+All sources must stay in memory until the call returns. The worker checks
+every selected torrent before connecting, downloads serially to one private
+stage, then checks file hashes with the normal donor preview. Progress reports
+aggregate selected bytes. Wait for success even after reaching 100%.
+
+Keep the returned `Verified` alive through `repair::apply(verified.plan(), ...)`.
+The worker never applies on its own. Dropping the result discards the stage.
+Get a new preview after failure or cancellation because the staging parent
+may now exist. Keep the private tree free of concurrent modifications.
+
+## Single-layer transport
 
 - Call `download` on a synchronous worker, once per layer, with a new, empty,
   trusted, private staging folder on each call. Do not point it at a game

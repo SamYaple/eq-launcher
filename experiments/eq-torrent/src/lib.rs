@@ -4,6 +4,7 @@
 //! pin of the complete metainfo and the manifest's repair eligibility rules.
 //! Supply a fresh private staging directory, never the game or a donor. Discard
 //! it on error, and recheck each payload SHA-256 before publication.
+pub mod layers;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -85,12 +86,13 @@ fn component(name: &str) -> Result<()> {
 }
 
 struct Selection {
+    infohash: String,
     paths: HashMap<usize, PathBuf>,
     sizes: HashMap<usize, u64>,
     total: usize,
 }
 
-fn select(bytes: &[u8], files: &[(&str, u64)], stage: &Path) -> Result<Selection> {
+fn select(bytes: &[u8], files: &[(&str, u64)]) -> Result<Selection> {
     ensure!(
         !files.is_empty() && bytes.len() <= 16 << 20,
         "Empty selection or oversized metainfo"
@@ -160,7 +162,7 @@ fn select(bytes: &[u8], files: &[(&str, u64)], stage: &Path) -> Result<Selection
             ensure!(size == f.length, "Selected length mismatch");
             total += size;
             sizes.insert(id, size);
-            paths.insert(id, stage.join(path));
+            paths.insert(id, PathBuf::from(path));
         }
     }
     ensure!(wanted.is_empty(), "File absent from torrent");
@@ -170,6 +172,7 @@ fn select(bytes: &[u8], files: &[(&str, u64)], stage: &Path) -> Result<Selection
     );
     info.validate()?;
     Ok(Selection {
+        infohash: torrent.info_hash.as_string(),
         paths,
         sizes,
         total: total.try_into()?,
@@ -220,6 +223,14 @@ pub fn download(
     progress: &dyn Fn(usize, usize),
 ) -> Result<()> {
     active(cancel)?;
+    check_peers(peers)?;
+    options(limits)?;
+    check_stage(stage)?;
+    let selection = select(metainfo, files)?;
+    receive(metainfo, selection, peers, stage, limits, cancel, progress)
+}
+
+fn check_peers(peers: &[SocketAddr]) -> Result<()> {
     ensure!(
         tokio::runtime::Handle::try_current().is_err(),
         "Call on a dedicated worker thread"
@@ -232,14 +243,28 @@ pub fn download(
                 .all(|p| p.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) && p.port() != 0),
         "Prototype permits only explicit loopback peers"
     );
+    Ok(())
+}
+
+// Internal only. The caller owns an initially empty private stage and
+// guarantees disjoint paths across layers. Never resume or overwrite files.
+fn receive(
+    metainfo: &[u8],
+    mut selection: Selection,
+    peers: &[SocketAddr],
+    stage: &Path,
+    limits: Limits,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(usize, usize),
+) -> Result<()> {
+    active(cancel)?;
     let opts = options(limits)?;
-    check_stage(stage)?;
-    let selection = select(metainfo, files, stage)?;
     let total = selection.total;
     progress(0, total);
     active(cancel)?;
-    for path in selection.paths.values() {
+    for path in selection.paths.values_mut() {
         active(cancel)?;
+        *path = stage.join(&*path);
         fs::create_dir_all(path.parent().context("Missing stage parent")?)?;
         File::create_new(path)?;
     }

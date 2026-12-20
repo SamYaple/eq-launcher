@@ -719,6 +719,7 @@ dependencies = [
  "librqbit",
  "librqbit-core",
  "sha1",
+ "sha2",
  "tempfile",
  "tokio",
 ]
