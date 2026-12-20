@@ -167,7 +167,7 @@ impl Session {
         let settings = self.inspect()?;
         ensure!(
             !settings.launch_startup || self.native.is_none(),
-            "The proxy is configured to launch original EQ. Start it separately or change the setting in the proxy before using the Rust client."
+            "The proxy is configured to launch the Titanium Client. Start it separately or change the setting in the proxy before using the MA Client."
         );
         Ok(Review::Background(settings))
     }
@@ -261,7 +261,7 @@ impl Session {
                     }
                     ui.label("Start only if the proxy is stopped. It manages login routing and may update eqhost.txt.");
                     if s.launch_startup {
-                        ui.colored_label(GOLD,"The proxy will also attempt to start original EQ. The launcher will leave Play to the proxy.");
+                        ui.colored_label(GOLD,"The proxy will also attempt to start the Titanium Client. The launcher will leave Play to the proxy.");
                         if s.launch_admin {
                             ui.label("The proxy may request administrator access for EQ.");
                         }
@@ -287,14 +287,14 @@ impl Session {
     fn client_ui(&mut self, ui: &mut Ui) {
         field(ui, "Game client", |ui| {
             ui.horizontal_wrapped(|ui| {
-                if choice(ui, self.native.is_none(), "Original eqgame.exe").clicked() {
+                if choice(ui, self.native.is_none(), TITANIUM_CLIENT).clicked() {
                     self.native = None;
                     self.offline = false;
                     self.ready = false;
                 }
-                if choice(ui, self.native.is_some(), "Rust client").clicked()
+                if choice(ui, self.native.is_some(), MA_CLIENT).clicked()
                     && let Some(path) = rfd::FileDialog::new()
-                        .set_title("Choose a trusted Rust client")
+                        .set_title("Choose a trusted MA Client executable")
                         .pick_file()
                 {
                     self.native = Some(path);

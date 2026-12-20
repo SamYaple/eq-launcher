@@ -234,9 +234,9 @@ impl Catalog {
                 ui.colored_label(
                     MUTED,
                     if self.single_graphics {
-                        "Original eqgame.exe"
+                        TITANIUM_CLIENT
                     } else {
-                        "Rust client"
+                        MA_CLIENT
                     },
                 );
                 Ok::<_, anyhow::Error>(())

@@ -114,9 +114,9 @@ updates after resuming.
 ## Play and optional SSO
 
 Under **Play EverQuest**, use **Choose folder** to open an installation.
-If a folder is already selected, Play opens directly. The original Windows
-client starts with `eqgame.exe patchme`. Linux requires system Wine.
-For an existing Rust client, choose its executable. Project 1999 is the
+If a folder is already selected, Play opens directly. **Titanium Client**
+starts with `eqgame.exe patchme`. Linux requires system Wine.
+For **MA Client**, choose its executable. Project 1999 is the
 default mode. A current build opens its interactive login screen using
 `EQ_PROTOCOL=p99`. Choose **Offline viewer** for `--offline`. Older
 builds may lack these modes. The launcher never supplies login credentials.
@@ -134,8 +134,8 @@ builds may lack these modes. The launcher never supplies login credentials.
    account files with the proxy. The proxy keeps its standalone controls.
 3. Reuse a running proxy or start it in the tray. If the proxy launches
    the game, leave Play to the proxy. Otherwise confirm that the proxy is
-   ready in the proxy dialog. Original EQ requires a matching loopback
-   endpoint in `eqhost.txt`. Rust receives the local host and port for its
+   ready in the proxy dialog. The Titanium Client requires a matching loopback
+   endpoint in `eqhost.txt`. The MA Client receives the local host and port for its
    P99 preset. The player confirms readiness because the proxy has no
    external readiness signal. Closing the launcher leaves the game and proxy running.
 4. **Launch EQ** starts the chosen client immediately. Keep both
@@ -179,9 +179,9 @@ The demo uses Brewall's and Good's for maps, DuxaUI and Rustle/4K for UI
 skins, and EQ Classic HD and Highres 4X HD for graphics. The names illustrate
 the choices. All payloads are synthetic. No third-party artwork is included.
 
-The Rust client profile accepts multiple graphics packs under
+The MA Client profile accepts multiple graphics packs under
 `graphics/packs/<pack-id>/`. Native activation and live reload require
-support in the client. The original client uses one pack at a time.
+support in the client. The Titanium Client uses one pack at a time.
 
 1. In **classic-original**, verify the stock installation before the first
    switch. Select one graphics pack or clear the selection to restore stock.
@@ -191,7 +191,7 @@ support in the client. The original client uses one pack at a time.
 3. Close the game. Inspect the proposed replacements, then choose
    **Review graphics change** and **Apply graphics change**. The launcher
    preserves stock under `.eq-launcher-graphics/original/`, saves pack
-   files in the same directories used by the Rust client and copies verified
+   files in the same directories used by the MA Client and copies verified
    textures into place. Keep both directories for offline switching.
 
 The launcher stops on unknown edits, damaged backups or missing originals.

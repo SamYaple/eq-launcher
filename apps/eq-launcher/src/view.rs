@@ -5,6 +5,9 @@ use eq_install::{
 };
 use std::path::{Path, PathBuf};
 
+pub const TITANIUM_CLIENT: &str = "Titanium Client";
+pub const MA_CLIENT: &str = "MA Client";
+
 pub const GOLD: Color32 = Color32::from_rgb(240, 201, 130);
 pub const MINT: Color32 = Color32::from_rgb(129, 220, 191);
 pub const MUTED: Color32 = Color32::from_rgb(168, 185, 203);

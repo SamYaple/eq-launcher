@@ -28,7 +28,8 @@ fn proxy_toggle_preserves_play_layout_and_never_launches() {
         }
         [
             "Verify files",
-            "Original eqgame.exe",
+            "Titanium Client",
+            "MA Client",
             "Use P99 Login Proxy",
             "Launch EQ",
         ]
@@ -216,7 +217,7 @@ fn startup_handoff_blocks_duplicate_play_even_after_proxy_exit() -> Result<()> {
     s.native = Some(f.client.clone());
     assert!(
         s.preview_background().is_err(),
-        "Auto-start conflicts with a Rust client"
+        "Auto-start conflicts with the MA Client"
     );
     s.native = None;
     s.ask(s.preview_background());

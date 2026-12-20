@@ -31,7 +31,7 @@ $donor
 $target
 ```
 
-Select `demo.json` and profile `classic` for the Rust client. The target has
+Use the demo profile `classic` for the MA Client. The target has
 both required Classic files. The `classic-original` profile for `eqgame.exe`
 also requires the stock `demo.dds` texture. Both profiles in revision `demo-3`
 offer these optional components.
@@ -102,19 +102,19 @@ Store user edits and visibility preferences separately.
 ## Graphics packs
 
 Mark a component with `"graphics": true` to display it under **Graphics
-packs**. The Rust client allows multiple packs. The original client allows
+packs**. The MA Client allows multiple packs. The Titanium Client allows
 one pack or none. Clear the selected checkbox to choose stock textures.
 The examples are synthetic byte strings for verification only.
 
-For a native profile, use kind `skin` and put each BMP, DDS or PNG under
+For the MA Client, use kind `skin` and put each BMP, DDS or PNG under
 `graphics/packs/<component-id>/`. Preserve the original relative path,
 including the archive name when addressing a texture inside an archive.
 For example, `graphics/packs/bright/forest.s3d/tree.bmp` refers to a texture
 in one particular archive. A pack cannot replace a whole archive, geometry
-or a UI skin through this mechanism. The planned native client will resolve
+or a UI skin through this mechanism. The MA Client will resolve
 ordered pack selections at texture load time. Runtime activation is pending.
 
-For the original client, use kind `required` at the existing asset path
+For the Titanium Client, use kind `required` at the existing asset path
 and explicitly require and override its base component. In `classic-original`,
 `legacy-eq-classic-hd` and `legacy-highres-4x-hd` each override
 `stock-texture` at `demo.dds`. The selected pack determines the expected
