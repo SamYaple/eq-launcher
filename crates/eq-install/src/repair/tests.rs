@@ -777,6 +777,95 @@ fn forged_journal_is_never_an_instruction() -> Result<()> {
     Ok(())
 }
 
+fn write_profile(f: &Fixture, p99: bool) -> Result<()> {
+    use crate::titanium::{
+        INVENTORY,
+        profile::{self, Profile},
+    };
+    use serde_json::json;
+    let mut files = selection(&["eqgame.exe", "other.s3d", "zone.s3d"]).files;
+    for file in &mut files {
+        file.component = "titanium".into();
+    }
+    let mut doc = json!({
+        "schema":1,"revision":"titanium-cds-1","generation":"titanium",
+        "profiles":[{"id":"titanium","server":"eqemu","executable":"original","components":["titanium"]}],
+        "components":[{"id":"titanium"}]
+    });
+    let expected = if p99 {
+        let sample = f.donor.join("sample");
+        fs::write(&sample, b"p99")?;
+        files[2].sha256 = hash_file(&sample, &control())?;
+        files.extend(selection(&["DSETUP.DLL", "spells_us.txt"]).files);
+        for file in &mut files[2..] {
+            file.component = "p99-v62".into();
+        }
+        doc["revision"] = json!("titanium-p99-v62");
+        doc["profiles"][0]["server"] = json!("p99");
+        doc["profiles"][0]["components"] = json!(["titanium", "p99-v62"]);
+        doc["components"] = json!([{"id":"titanium"},{"id":"p99-v62"}]);
+        Profile::Project1999(62)
+    } else {
+        Profile::Stock
+    };
+    doc["files"] = json!(files);
+    let bytes = serde_json::to_vec(&doc)?;
+    assert_eq!(profile::inspect(&bytes)?, expected);
+    fs::write(f.target.join(INVENTORY), bytes)?;
+    Ok(())
+}
+
+fn damaged_stock_preview(f: &Fixture, paths: &[&str]) -> Result<torrent::Plan> {
+    let mut selected = selection(paths);
+    selected.generation = "titanium".into();
+    torrent::preview_current(
+        &f.target,
+        &f._tmp.path().join("staging"),
+        &selected,
+        &selected.files,
+        &control(),
+        None,
+        torrent::UpdateOptions {
+            previous: &[],
+            include_damaged: true,
+        },
+    )
+}
+
+#[test]
+fn p99_owned_zone_is_excluded_from_stock_repairs_even_when_missing() -> Result<()> {
+    let f = Fixture::new();
+    write_profile(&f, true)?;
+    let zone = f.target.join("zone.s3d");
+    for present in [false, true] {
+        if present {
+            fs::write(&zone, b"p99")?;
+        }
+        let plan = damaged_stock_preview(&f, &["other.s3d", "zone.s3d"])?;
+        assert_eq!(plan.additions(), selection(&["other.s3d"]).files);
+        assert!(plan.replacements().is_empty());
+        assert_eq!(fs::read(&zone).ok(), present.then(|| b"p99".to_vec()));
+    }
+    Ok(())
+}
+
+#[test]
+fn p99_ownership_change_invalidates_stock_repair_before_staging_and_apply() -> Result<()> {
+    let f = Fixture::new();
+    write_profile(&f, false)?;
+    let plan = damaged_stock_preview(&f, &["zone.s3d"])?;
+    assert_eq!(plan.additions(), selection(&["zone.s3d"]).files);
+    let stage = plan.create_stage()?;
+    fs::write(stage.path().join("zone.s3d"), b"abc")?;
+    let verified = torrent::staged(&plan, stage.path(), &control())?;
+    // The missing destination and donor are unchanged. Only ownership changed.
+    write_profile(&f, true)?;
+    assert!(torrent::staged(&plan, stage.path(), &control()).is_err());
+    assert!(apply(&verified, &control()).is_err());
+    assert!(!f.target.join("zone.s3d").exists());
+    Ok(())
+}
+
 #[test]
 fn torrent_updates_recognized_pack_files_only_after_review() -> Result<()> {
     let f = Fixture::new();
