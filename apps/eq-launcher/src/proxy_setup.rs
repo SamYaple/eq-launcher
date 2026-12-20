@@ -1,6 +1,6 @@
 //! Optional portable proxy installation. Choosing or installing a package
 //! does not start a process or change any login settings.
-use crate::view::{GOLD, MUTED, card, confirmation, folder, primary, storage};
+use crate::view::{GOLD, MUTED, card, choice, confirmation, field, folder, primary, storage};
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Ui};
 use eq_install::{Control, proxy_install, transfers};
@@ -192,38 +192,47 @@ impl Setup {
                 .size(18.)
                 .strong(),
         );
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(self.local.is_none(), "GitHub release")
-                .clicked()
-            {
-                self.local = None;
-                self.error = None;
-            }
-            let (label, ext) = if cfg!(windows) {
-                ("Local ZIP", "zip")
-            } else {
-                ("Local AppImage", "AppImage")
-            };
-            if ui.selectable_label(self.local.is_some(), label).clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("P99 Login Proxy v2.0.1", &[ext])
-                    .pick_file()
-            {
-                self.local = Some(path);
-                self.error = None;
+        field(ui, "Source", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if choice(ui, self.local.is_none(), "GitHub release").clicked() {
+                    self.local = None;
+                    self.error = None;
+                }
+                let (label, ext) = if cfg!(windows) {
+                    ("Local ZIP", "zip")
+                } else {
+                    ("Local AppImage", "AppImage")
+                };
+                if choice(ui, self.local.is_some(), label).clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("P99 Login Proxy v2.0.1", &[ext])
+                        .pick_file()
+                {
+                    self.local = Some(path);
+                    self.error = None;
+                }
+            });
+            if let Some(local) = &self.local {
+                let path = local.display().to_string();
+                ui.add(egui::Label::new(&path).truncate())
+                    .on_hover_text(path);
             }
         });
-        if let Some(local) = &self.local {
-            ui.label(local.display().to_string());
-        }
         if folder(ui, "Parent folder", &mut self.parent) {
             self.error = None;
         }
-        ui.colored_label(
-            MUTED,
-            "Setup creates a new “P99 Login Proxy” folder outside EQ. It won’t start the proxy.",
-        );
+        field(ui, "New folder", |ui| {
+            let path = self.parent.as_ref().map_or_else(
+                || FOLDER.to_owned(),
+                |parent| parent.join(FOLDER).display().to_string(),
+            );
+            ui.add(egui::Label::new(&path).truncate())
+                .on_hover_text(path);
+            ui.colored_label(
+                MUTED,
+                "Choose a location outside EQ. Setup won’t start the proxy.",
+            );
+        });
         if primary(ui, "Review proxy installation", self.parent.is_some()) {
             self.error = None;
             match self.preview(game_root, eq_install::transfer_settings_path) {

@@ -98,6 +98,7 @@ pub struct Wizard {
     message: Option<String>,
     worker: Option<Worker>,
     installed: Option<PathBuf>,
+    edit_limits: bool,
     limits: Settings,
     saved: Option<Settings>,
     settings_error: Option<String>,
@@ -113,6 +114,7 @@ impl Default for Wizard {
         Self {
             p99: false,
             patch: Default::default(),
+            edit_limits: false,
             limits: saved.unwrap_or_default(),
             saved,
             settings_error,
@@ -160,111 +162,133 @@ impl Wizard {
     }
 
     fn limits_ui(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Download limit");
-            let rate = &mut self.limits.max_download_mb_per_sec;
-            ui.add(
-                egui::DragValue::new(rate)
-                    .range(0..=transfers::MAX_MB_PER_SEC)
-                    .suffix(" MB/s"),
-            )
-            .on_hover_text("Click to enter a speed in megabytes per second. Zero means unlimited.");
-            ui.colored_label(MUTED, "0 means unlimited");
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Max torrent connections");
-            ui.add(
-                egui::DragValue::new(&mut self.limits.max_torrent_connections)
-                    .range(1..=transfers::MAX_CONNECTIONS),
-            );
-            ui.colored_label(MUTED, "Saved for future torrent support");
-        });
-        let dirty = self.saved != Some(self.limits);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(dirty, egui::Button::new("Save limits"))
-                .clicked()
-            {
-                match eq_install::transfer_settings_path()
-                    .and_then(|p| transfers::save(&p, self.limits))
-                {
-                    Ok(()) => {
-                        self.saved = Some(self.limits);
-                        self.settings_error = None;
-                    }
-                    Err(e) => self.settings_error = Some(format!("Could not save limits. {e:#}")),
-                }
-            }
-            if self.saved == Some(self.limits) {
-                ui.colored_label(MUTED, "Applies to future downloads on this computer");
-            } else if self.saved.is_some() {
-                ui.colored_label(MUTED, "Unsaved changes apply to this download only");
-            }
-        });
-    }
-
-    fn settings(&mut self, ui: &mut Ui) {
-        card(ui, |ui| {
-            ui.strong("Installation media");
+        field(ui, "Transfer limits", |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .selectable_label(matches!(self.source, Source::Archive), "Internet Archive")
+                    .button(if self.edit_limits { "Done" } else { "Edit" })
                     .clicked()
                 {
-                    self.source = Source::Archive;
-                    self.message = None;
+                    self.edit_limits = !self.edit_limits;
                 }
-                if ui
-                    .selectable_label(matches!(self.source, Source::Zip(_)), "Local ZIP")
-                    .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Titanium ZIP", &["zip"])
-                        .pick_file()
-                {
-                    self.source = Source::Zip(path);
-                    self.message = None;
-                }
-                if ui
-                    .selectable_label(matches!(self.source, Source::Isos(_)), "Five local ISOs")
-                    .clicked()
-                    && let Some(paths) = rfd::FileDialog::new()
-                        .add_filter("Titanium discs", &["iso"])
-                        .pick_files()
-                {
-                    self.source = Source::Isos(paths);
-                    self.message = None;
-                }
-            });
-            match &self.source {
-                Source::Archive => {
-                    ui.label("3.38 GiB from archive.org  ·  Download starts after confirmation.")
-                        .on_hover_text(titanium::URL);
+                if !self.edit_limits {
                     let speed = match self.limits.max_download_mb_per_sec {
                         0 => "Unlimited".to_owned(),
                         n => format!("{n} MB/s"),
                     };
-                    egui::CollapsingHeader::new(format!("Transfer limits  ·  {speed}"))
-                        .id_salt("titanium transfer limits")
-                        .show(ui, |ui| self.limits_ui(ui));
-                    if let Some(error) = &self.settings_error {
-                        ui.colored_label(GOLD, error);
-                    }
+                    ui.colored_label(MUTED, speed);
                 }
-                Source::Zip(path) => {
-                    let path = path.display().to_string();
-                    ui.add(egui::Label::new(&path).truncate())
-                        .on_hover_text(path);
-                }
-                Source::Isos(paths) => {
-                    if paths.len() != 5 {
-                        ui.colored_label(GOLD, "Select all five disc images together.");
-                    }
-                    ui.collapsing(format!("Selected disc images ({})", paths.len()), |ui| {
-                        for path in paths {
-                            ui.label(path.display().to_string());
+            });
+        });
+        if self.edit_limits {
+            field(ui, "Download speed", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.limits.max_download_mb_per_sec)
+                            .range(0..=transfers::MAX_MB_PER_SEC)
+                            .suffix(" MB/s"),
+                    )
+                    .on_hover_text("Click to enter a speed in megabytes per second.");
+                    ui.colored_label(MUTED, "0 means unlimited");
+                });
+            });
+            field(ui, "Torrent peers", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.limits.max_torrent_connections)
+                            .range(1..=transfers::MAX_CONNECTIONS),
+                    );
+                    ui.colored_label(MUTED, "Connection limit for future torrent support");
+                });
+            });
+            field(ui, "Preferences", |ui| {
+                let dirty = self.saved != Some(self.limits);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(dirty, egui::Button::new("Save limits"))
+                        .clicked()
+                    {
+                        match eq_install::transfer_settings_path()
+                            .and_then(|p| transfers::save(&p, self.limits))
+                        {
+                            Ok(()) => {
+                                self.saved = Some(self.limits);
+                                self.settings_error = None;
+                            }
+                            Err(e) => {
+                                self.settings_error = Some(format!("Could not save limits. {e:#}"))
+                            }
                         }
-                    });
+                    }
+                    if self.saved == Some(self.limits) {
+                        ui.colored_label(MUTED, "Applies to future downloads");
+                    } else if self.saved.is_some() {
+                        ui.colored_label(MUTED, "Unsaved changes apply once");
+                    }
+                });
+            });
+        }
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(GOLD, error);
+        }
+    }
+
+    fn settings(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            field(ui, "Media", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if choice(
+                        ui,
+                        matches!(self.source, Source::Archive),
+                        "Internet Archive",
+                    )
+                    .clicked()
+                    {
+                        self.source = Source::Archive;
+                        self.message = None;
+                    }
+                    if choice(ui, matches!(self.source, Source::Zip(_)), "Local ZIP").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Titanium ZIP", &["zip"])
+                            .pick_file()
+                    {
+                        self.source = Source::Zip(path);
+                        self.message = None;
+                    }
+                    if choice(
+                        ui,
+                        matches!(self.source, Source::Isos(_)),
+                        "Five local ISOs",
+                    )
+                    .clicked()
+                        && let Some(paths) = rfd::FileDialog::new()
+                            .add_filter("Titanium discs", &["iso"])
+                            .pick_files()
+                    {
+                        self.source = Source::Isos(paths);
+                        self.message = None;
+                    }
+                });
+                match &self.source {
+                    Source::Archive => {
+                        ui.colored_label(MUTED, "3.38 GiB download after confirmation")
+                            .on_hover_text(titanium::URL);
+                    }
+                    Source::Zip(path) => {
+                        let path = path.display().to_string();
+                        ui.add(egui::Label::new(&path).truncate())
+                            .on_hover_text(path);
+                    }
+                    Source::Isos(paths) => {
+                        ui.collapsing(format!("Selected disc images ({})", paths.len()), |ui| {
+                            for path in paths {
+                                ui.label(path.display().to_string());
+                            }
+                        });
+                    }
                 }
+            });
+            if matches!(self.source, Source::Archive) {
+                self.limits_ui(ui);
             }
             ui.colored_label(
                 MUTED,
@@ -272,18 +296,10 @@ impl Wizard {
             );
         });
         card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("Destination");
-                ui.colored_label(
-                    MUTED,
-                    "Setup creates a new folder and stops if it already exists.",
-                );
-            });
             if folder(ui, "Parent folder", &mut self.parent) {
                 self.message = None;
             }
-            ui.horizontal(|ui| {
-                crate::view::field_name(ui, "Folder name");
+            field(ui, "Folder name", |ui| {
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut self.name)
@@ -294,36 +310,41 @@ impl Wizard {
                 {
                     self.message = None;
                 }
-            });
-            if let Some(parent) = &self.parent {
-                let path = parent.join(&self.name).display().to_string();
-                ui.add(egui::Label::new(egui::RichText::new(&path).color(MUTED)).truncate())
-                    .on_hover_text(path);
-            }
-            ui.separator();
-            if ui
-                .checkbox(&mut self.p99, "Include Project 1999 server files")
-                .changed()
-            {
-                self.patch = Default::default();
-                self.message = None;
-            }
-            if self.p99 {
-                ui.colored_label(MUTED, "Check project1999.com and reuse a matching ZIP in the working directory, or download it for review.");
-                if ui
-                    .add_enabled(
-                        self.parent.is_some() && !self.patch.busy(),
-                        egui::Button::new("Check P99 files and download if needed"),
-                    )
-                    .clicked()
-                    && let Some(parent) = self.parent.clone()
-                {
-                    let settings = self
-                        .saved
-                        .map(|_| self.limits)
-                        .ok_or_else(|| anyhow::anyhow!("Invalid transfer settings"));
-                    self.patch.check(parent, None, settings);
+                if let Some(parent) = &self.parent {
+                    let path = parent.join(&self.name).display().to_string();
+                    ui.add(egui::Label::new(egui::RichText::new(&path).color(MUTED)).truncate())
+                        .on_hover_text(path);
                 }
+                ui.colored_label(MUTED, "Setup stops if this folder already exists.");
+            });
+            ui.separator();
+            field(ui, "Server files", |ui| {
+                if ui
+                    .checkbox(&mut self.p99, "Include Project 1999 files")
+                    .changed()
+                {
+                    self.patch = Default::default();
+                    self.message = None;
+                }
+                if self.p99 {
+                    ui.colored_label(MUTED, "Use a matching ZIP from the working directory or download it from project1999.com for review.");
+                    if ui
+                        .add_enabled(
+                            self.parent.is_some() && !self.patch.busy(),
+                            egui::Button::new("Check P99 files and download if needed"),
+                        )
+                        .clicked()
+                        && let Some(parent) = self.parent.clone()
+                    {
+                        let settings = self
+                            .saved
+                            .map(|_| self.limits)
+                            .ok_or_else(|| anyhow::anyhow!("Invalid transfer settings"));
+                        self.patch.check(parent, None, settings);
+                    }
+                }
+            });
+            if self.p99 {
                 self.patch.draw(ui);
             }
         });
