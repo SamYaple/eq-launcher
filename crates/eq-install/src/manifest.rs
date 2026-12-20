@@ -8,7 +8,9 @@ use serde::Deserialize;
 
 #[cfg(test)]
 mod graphics_choice_tests;
+mod p99;
 mod publisher;
+pub use p99::{P99Release, bundled_p99, p99_release};
 pub use publisher::{Archive, Publisher};
 
 #[derive(Deserialize)]
@@ -21,6 +23,8 @@ struct Manifest {
     components: Vec<Component>,
     #[serde(default)]
     publisher_domains: Vec<String>,
+    #[serde(default)]
+    p99: Option<P99Release>,
     files: Vec<Entry>,
 }
 
@@ -523,6 +527,9 @@ impl Manifest {
         doc.validate_files(&ids)?;
         doc.validate_map_layers()?;
         publisher::validate(&doc)?;
+        if let Some(release) = &doc.p99 {
+            release.validate()?;
+        }
         Ok(doc)
     }
 
