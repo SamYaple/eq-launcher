@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -262,6 +264,61 @@ class ReleaseTests(unittest.TestCase):
             data = (tracked / b["torrent"]).read_bytes()
             self.assertIn(b"https://tracker.p99loginproxy.net/announce", data)
             self.assertTrue(data.endswith((self.out / a["torrent"]).read_bytes()[1:]))
+
+    def test_public_demo_layers_have_stable_distinct_swarms(self):
+        self.demo()
+        self.layers()
+        tracked, public, again = (self.base / n for n in ("tracked", "public", "again"))
+        inputs = (self.manifest, self.source, self.allow)
+        private_pin = release.build_layers(*inputs, tracked, tracker=True)
+        with self.assertRaisesRegex(ValueError, "--public requires --tracker"):
+            release.build_layers(*inputs, public, public=True)
+        self.assertFalse(public.exists())
+
+        pin = release.build_layers(*inputs, public, tracker=True, public=True)
+        self.assertEqual(pin, release.build_layers(*inputs, again, tracker=True, public=True))
+        self.assertNotEqual(pin, private_pin)
+        self.assertEqual(release.verify_release(self.source, public, pin, tracker=True,
+                                                public=True), pin)
+        with self.assertRaisesRegex(ValueError, "--public requires --tracker"):
+            release.verify_release(self.source, public, pin, public=True)
+        with self.assertRaises(ValueError):
+            release.verify_release(self.source, public, pin, tracker=True)
+        with self.assertRaises(ValueError):
+            release.verify_release(self.source, tracked, private_pin, tracker=True, public=True)
+
+        prefix = b"d8:announce42:https://tracker.p99loginproxy.net/announce4:info"
+        private_layers = json.loads((tracked / "catalog.json").read_bytes())["layers"]
+        public_layers = json.loads((public / "catalog.json").read_bytes())["layers"]
+        for old, new in zip(private_layers, public_layers, strict=True):
+            self.assertEqual(old["files"], new["files"])
+            name = new["torrent"]
+            private_data = (tracked / name).read_bytes()
+            self.assertTrue(private_data.endswith(b"7:privatei1eee"))
+            data = (public / name).read_bytes()
+            self.assertEqual(data, private_data.removesuffix(b"7:privatei1eee") + b"ee")
+            self.assertTrue(data.startswith(prefix))
+            self.assertNotIn(b"7:private", data)
+            self.assertNotIn(b"13:announce-list", data)
+            self.assertEqual(data, (again / name).read_bytes())
+            self.assertEqual(hashlib.sha256(data).hexdigest(), new["sha256"])
+            info = data[len(prefix):-1]
+            self.assertEqual(hashlib.sha1(info, usedforsecurity=False).hexdigest(), new["infohash"])
+            self.assertNotEqual(new["infohash"], old["infohash"])
+
+    def test_public_cli_requires_tracker_for_build_and_verify(self):
+        self.demo()
+        self.layers()
+        public = self.base / "public"
+        command = [sys.executable, "-I", "-B", release.__file__, "--public", "--source", self.source]
+        build = ["--manifest", self.manifest, "--layers", self.allow, "--output", public]
+        pin = subprocess.check_output(command + build + ["--tracker"], text=True).strip()
+        verify = ["--verify", public, "--pin", pin]
+        subprocess.run(command + verify + ["--tracker"], check=True, capture_output=True)
+        for args in (build, verify):
+            result = subprocess.run(command + args, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"--public requires --tracker", result.stderr)
 
     def test_zone_metadata_stays_root_only(self):
         for path in ("bazaar_EnvironmentEmitters.txt", "acrylia_chr.txt", "bazaar_assets.txt"):

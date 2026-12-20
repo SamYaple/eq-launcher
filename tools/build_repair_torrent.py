@@ -1,4 +1,4 @@
-"""Build and verify private BitTorrent v1 repair layers offline (Python 3.10+).
+"""Build and verify BitTorrent v1 repair layers offline (Python 3.10+).
 
 See tools/REPAIR_TORRENTS.md for the layout and synthetic example. Use trusted,
 quiescent local directories. This tool never announces, seeds or uploads.
@@ -225,18 +225,20 @@ def locations(source, output):
     return root, destination
 
 
-def metainfo(root, files, tracker=False):
+def metainfo(root, files, tracker=False, *, public=False):
+    require(not public or tracker, "--public requires --tracker")
     total = sum(f["size"] for f in files)
     count = (total + PIECE - 1) // PIECE
     require(0 < count <= LIMIT // 20, "Empty or oversized torrent")
     info = {
         b"name": NAME,
-        b"private": 1,
         b"piece length": PIECE,
         b"files": [{b"length": f["size"], b"path": f["path"].encode("ascii").split(b"/")}
                    for f in files],
         b"pieces": b"",
     }
+    if not public:
+        info[b"private"] = 1
     metadata = {b"info": info}
     if tracker:
         metadata[b"announce"] = TRACKER
@@ -289,12 +291,12 @@ def layers_from(doc, spec):
         yield name, layer["version"], [index[path] for path in sorted(layer["files"])]
 
 
-def generate(root, doc, spec, stage=None, *, tracker=False):
+def generate(root, doc, spec, stage=None, *, tracker=False, public=False):
     catalog = {"schema": 1, "layers": []}
     for name, version, files in layers_from(doc, spec):
         # Versions and release IDs belong in the catalog. Torrent bytes depend
-        # only on the selected paths, their sizes, and their contents.
-        data, infohash = metainfo(root, files, tracker)
+        # on the discovery mode, selected paths, sizes and contents.
+        data, infohash = metainfo(root, files, tracker, public=public)
         filename = name + ".torrent"
         catalog["layers"].append({
             "id": name, "version": version, "torrent": filename, "files": files,
@@ -306,13 +308,14 @@ def generate(root, doc, spec, stage=None, *, tracker=False):
     return catalog
 
 
-def build_layers(manifest, source, layers, output, *, tracker=False):
+def build_layers(manifest, source, layers, output, *, tracker=False, public=False):
     root, destination = locations(source, output)
     # Bound memory to one layer at a time. Never publish a catalog for a
     # partial release. Exclusive creation prevents overwriting older outputs.
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         stage = Path(tmp)
-        catalog = generate(root, read_json(manifest), read_json(layers), stage, tracker=tracker)
+        catalog = generate(root, read_json(manifest), read_json(layers), stage,
+                           tracker=tracker, public=public)
         encoded = (json.dumps(catalog, sort_keys=True, separators=(",", ":")) + "\n").encode()
         require(len(encoded) <= LIMIT, "Catalog exceeds 16 MiB")
         destination.mkdir(mode=0o700)
@@ -323,7 +326,7 @@ def build_layers(manifest, source, layers, output, *, tracker=False):
         return write_pinned(destination, "catalog.json", encoded)
 
 
-def verify_release(source, release, pin, *, tracker=False):
+def verify_release(source, release, pin, *, tracker=False, public=False):
     root, release = local(source), local(release)
     require(root.name == NAME.decode(), "Point --source to the seed directory named eq-repair")
     directory(root)
@@ -345,7 +348,7 @@ def verify_release(source, release, pin, *, tracker=False):
                                "files": [f.get("path") for f in layer["files"]]})
     doc = {"schema": 1, "files": files,
            "components": [{"id": owner} for owner in {f["component"] for f in files}]}
-    rebuilt = generate(root, doc, spec, tracker=tracker)
+    rebuilt = generate(root, doc, spec, tracker=tracker, public=public)
     require(catalog == rebuilt, "Seed data and catalog disagree")
     for layer in rebuilt["layers"]:
         data = read_bytes(release / layer["torrent"])
@@ -366,21 +369,26 @@ def main():
     parser.add_argument("--pin", help="Trusted SHA-256 of catalog.json for verification")
     parser.add_argument("--tracker", action="store_true",
                         help="Include the project HTTPS announce URL in each layer (offline)")
+    parser.add_argument("--public", action="store_true",
+                        help="Omit the private flag to allow DHT and peer exchange (requires --tracker)")
     args = parser.parse_args()
+    if args.public and not args.tracker:
+        parser.error("--public requires --tracker")
     if args.tracker and args.allowlist:
         parser.error("--tracker requires --layers or --verify")
     try:
         if args.verify:
             if not args.pin or args.manifest or args.output:
                 parser.error("--verify requires --pin and accepts no --manifest or --output")
-            verify_release(args.source, args.verify, args.pin, tracker=args.tracker)
+            verify_release(args.source, args.verify, args.pin, tracker=args.tracker,
+                           public=args.public)
             print("Verified all listed seed files and torrents.")
         else:
             if not args.manifest or not args.output or args.pin:
                 parser.error("A build requires --manifest and --output, and accepts no --pin")
             if args.layers:
                 print(build_layers(args.manifest, args.source, args.layers, args.output,
-                                   tracker=args.tracker))
+                                   tracker=args.tracker, public=args.public))
             else:
                 print(build(args.manifest, args.source, args.allowlist, args.output))
     except (OSError, ValueError, RecursionError) as exc:

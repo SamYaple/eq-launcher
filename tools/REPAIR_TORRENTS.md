@@ -1,4 +1,4 @@
-# Private repair layers
+# Repair torrent layers
 
 Build and check offline with Python 3.10 or newer. Use a trusted, idle local
 tree containing only approved assets you have permission to distribute.
@@ -26,19 +26,41 @@ The tool checks paths and hashes, but cannot classify arbitrary file contents.
 Use a fresh output directory each time. Bump only changed layer versions.
 Each `<id>.torrent` contains only that layer's files. The name inside each
 torrent stays `eq-repair`. Independent layers retain identical torrent bytes
-and infohashes across global revision changes. The private v1 torrents have
-256 KiB pieces and no web seeds. Offline builds omit trackers by default.
+and infohashes across global revision changes in the same discovery mode.
+The v1 torrents have 256 KiB pieces and no web seeds. By default they are
+private and trackerless.
 
 The synthetic example covers base, Luclin, Brewall's, Good's, DuxaUI,
 Rustle/4K, EQ Classic HD and Highres 4X HD. Only the alternate graphics
 tree goes into each pack. Keep stock originals and backups separate.
 
-For project builds append `--tracker` to **both** build and verify commands.
+For private tracked builds append `--tracker` to **both** build and verify commands.
 It writes the single HTTPS announce URL `https://tracker.p99loginproxy.net/announce`
-outside the info dictionary. Switching modes preserves each swarm's infohash
+outside the info dictionary. Adding the tracker preserves each swarm's infohash
 but changes torrent hashes and the catalog pin. Verify the endpoint before
 distribution. The generator and verifier make no network calls. The embedded
-experiment recognizes this URL while keeping tracker requests disabled.
+experiment supports private torrents only and keeps tracker requests disabled.
+
+### Public peer discovery
+
+For approved public distribution, use `--tracker --public` on both commands.
+
+```sh
+python -B tools/build_repair_torrent.py --manifest manifests/demo.json \
+  --source /seed/eq-repair --layers tools/demo-repair-layers.json \
+  --output /private/release-public --tracker --public
+python -B tools/build_repair_torrent.py --source /seed/eq-repair \
+  --verify /private/release-public --pin "$TRUSTED_PUBLIC_CATALOG_SHA256" \
+  --tracker --public
+```
+
+The public format keeps the same single HTTPS announce URL, has no
+`announce-list` and omits `info.private` entirely. Compatible clients can
+use DHT and peer exchange when enabled. These peers can find one another
+without consulting the tracker, so its allowlist cannot restrict discovery.
+Switching from private to public changes every affected infohash, torrent
+SHA-256 and the catalog pin. Keep the previous release separate. Update the
+tracker allowlist and trusted pin for the new release before rollout.
 
 `catalog.json` records each version, filename, SHA-256, v1 infohash and full
 manifest entries. Keep the printed catalog SHA-256 in a separate trusted
@@ -74,4 +96,7 @@ For a manual client check, load the verified torrents paused. Use the same
 save directory `/seed` for all and preserve the torrent's `eq-repair` root.
 Confirm the resulting paths match the files above and force a local recheck.
 Each layer must reach 100% before enabling any seeding. Peer provisioning and
-the decision to start uploads remain separate manual steps.
+the decision to start uploads remain separate manual steps. When replacing
+private torrents, stop the old client jobs first and keep the seed files.
+Load the new public torrents paused, check DHT and peer exchange settings,
+then recheck as above before starting the new jobs.
