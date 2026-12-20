@@ -17,6 +17,7 @@ use std::{
 };
 
 pub mod catalog;
+pub mod remote;
 
 #[derive(Clone, Debug)]
 pub struct Plan {
