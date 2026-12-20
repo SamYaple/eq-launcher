@@ -17,6 +17,7 @@ mod preferences;
 pub mod proxy_install;
 pub mod repair;
 pub mod scan;
+pub mod seeding;
 pub mod space;
 pub mod sso;
 pub mod titanium;
