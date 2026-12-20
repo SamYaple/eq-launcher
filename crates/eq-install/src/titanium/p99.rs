@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, fmt::Write, sync::Arc};
 
 const LIMIT: u64 = 64 * 1024 * 1024;
 pub(super) const REQUIRED: [&str; 2] = ["dsetup.dll", "spells_us.txt"];
-const EXCLUDE: [&str; 5] = [
+pub(super) const EXCLUDE: [&str; 5] = [
     "arena.eqg",
     "arena_environmentemitters.txt",
     "lavastorm.eqg",

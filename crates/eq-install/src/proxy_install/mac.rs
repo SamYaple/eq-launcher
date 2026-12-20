@@ -10,7 +10,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const APP: &str = "P99 Login Proxy.app";
+pub(super) const APP: &str = "P99 Login Proxy.app";
 const EXE: &str = "Contents/MacOS/P99LoginProxy";
 const DIRS: [&str; 4] = [
     "Contents",
@@ -291,6 +291,9 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
         let pin = fixture(&root)?;
+        for member in FILES {
+            assert!(crate::scan::local_setting(&format!("{APP}/{member}")));
+        }
         fs::write(root.join("Applications"), b"unrelated")?;
         let work = root.join("stage");
         fs::create_dir(&work)?;

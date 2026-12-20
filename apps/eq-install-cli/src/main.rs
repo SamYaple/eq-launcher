@@ -258,9 +258,9 @@ fn run(command: Command) -> Result<(String, bool)> {
     if profile == "titanium" && extra.is_empty() {
         eq_install::resources::apply_p99_scope(&mut selected);
     }
-    let report = scan::inspect(
+    let (report, selected) = scan::inspect_for_review(
         &target,
-        &selected,
+        selected,
         &Control {
             cancel: &AtomicBool::new(false),
             progress: &|_, _| {},

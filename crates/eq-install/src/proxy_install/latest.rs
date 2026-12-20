@@ -139,7 +139,12 @@ fn check_with(
 ) -> Result<Option<(String, Option<String>)>> {
     active(control)?;
     space::existing_directory(root)?;
-    match fs::symlink_metadata(executable(root)) {
+    // A partial app is an invalid installation, not an absent program.
+    #[cfg(target_os = "macos")]
+    let installed_path = root.join(super::mac::APP);
+    #[cfg(not(target_os = "macos"))]
+    let installed_path = executable(root);
+    match fs::symlink_metadata(installed_path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         entry => {
             entry?;
@@ -147,6 +152,9 @@ fn check_with(
     }
     let local = observed(root, control)?;
     let installed = verified_receipt(&config()?, &local)?.version;
+    // The receipt covers the inner binary only. Check the signed bundle too.
+    #[cfg(target_os = "macos")]
+    super::mac::verify(root, &local.sha256, control)?;
     active(control)?;
     // A failed metadata lookup must never turn a recognized installation
     // into an unknown one. Only trust the canonical platform assets.
@@ -163,6 +171,41 @@ fn check_with(
         "Proxy changed during the version check. Verify again."
     );
     Ok(Some((installed, remote.map(|package| package.version))))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn partial_mac_bundle_cannot_report_a_verified_version() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let game = tmp.path().canonicalize()?;
+    let config = game.join("config");
+    let control = Control {
+        cancel: &std::sync::atomic::AtomicBool::new(false),
+        progress: &|_, _| {},
+    };
+    let check = || {
+        check_with(
+            &game,
+            &control,
+            || Ok(config.clone()),
+            || panic!("invalid app must not request metadata"),
+        )
+    };
+    assert_eq!(check()?, None);
+    let exe = executable(&game);
+    fs::create_dir_all(exe.parent().unwrap())?;
+    assert!(check().is_err());
+    fs::write(&exe, b"synthetic")?;
+    let fingerprint = observed(&game, &control)?;
+    preferences::save(
+        &receipt_path(&config, &fingerprint),
+        &Receipt {
+            version: "2.1.0-rc.2".into(),
+            executable: fingerprint,
+        },
+    )?;
+    assert!(check().is_err());
+    Ok(())
 }
 
 fn budget(parent: &Path, package: u64, executable: u64, config: Option<&Path>) -> Result<()> {

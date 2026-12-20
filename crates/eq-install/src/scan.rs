@@ -116,14 +116,20 @@ fn classify(
     Ok((state, Some(actual)))
 }
 
-/// Login routing and player preferences change after installation. Limit
-/// exclusions to the root. Stock backups and resource INIs stay verifiable.
+/// Exclude root settings and the exact proxy files verified separately.
+/// Never skip entire folders or hide extra files in the signed Mac app.
 pub fn local_setting(path: &str) -> bool {
     if path.contains('/') {
-        return false;
+        return cfg!(target_os = "macos")
+            && matches!(
+                path,
+                "P99 Login Proxy.app/Contents/MacOS/P99LoginProxy"
+                    | "P99 Login Proxy.app/Contents/Info.plist"
+                    | "P99 Login Proxy.app/Contents/Resources/icon.icns"
+                    | "P99 Login Proxy.app/Contents/_CodeSignature/CodeResources"
+            );
     }
-    // The portable proxy is verified by its own installer. Keep the exact
-    // program and its private files out of game repair, never whole folders.
+    #[cfg(not(target_os = "macos"))]
     if path.eq_ignore_ascii_case(crate::proxy_install::executable_name()) {
         return true;
     }
@@ -154,6 +160,16 @@ pub fn local_setting(path: &str) -> bool {
 /// Only paths present on disk appear as excluded or unexpected. A selected file
 /// below an inaccessible directory is unreadable, never a repairable absence.
 pub fn inspect(root: &Path, selected: &Selection, control: &Control<'_>) -> Result<Report> {
+    inspect_for_review(root, selected.clone(), control).map(|(report, _)| report)
+}
+
+/// Return the precise expectations used to classify each finding. Use this
+/// snapshot for display and allowances only, never as a download authorization.
+pub fn inspect_for_review(
+    root: &Path,
+    selected: Selection,
+    control: &Control<'_>,
+) -> Result<(Report, Selection)> {
     inspect_tree(root, selected, control, false)
 }
 
@@ -163,15 +179,15 @@ pub(crate) fn inspect_staged(
     selected: &Selection,
     control: &Control<'_>,
 ) -> Result<Report> {
-    inspect_tree(root, selected, control, true)
+    inspect_tree(root, selected.clone(), control, true).map(|(report, _)| report)
 }
 
 fn inspect_tree(
     root: &Path,
-    selected: &Selection,
+    mut selected: Selection,
     control: &Control<'_>,
     staged: bool,
-) -> Result<Report> {
+) -> Result<(Report, Selection)> {
     check(control)?;
     ensure!(
         !selected.revision.trim().is_empty()
@@ -190,13 +206,20 @@ fn inspect_tree(
     #[cfg(not(target_os = "macos"))]
     let ignore_case = cfg!(windows);
     let mut pending = BTreeMap::new();
-    let server = if !staged && selected.generation == "titanium" {
-        crate::titanium::profile::ServerFiles::load(&root)?
-    } else {
-        Default::default()
-    };
+    if !staged && selected.generation == "titanium" {
+        let server = crate::titanium::profile::ServerFiles::load(&root)?;
+        selected.files.retain_mut(|entry| {
+            if server.disabled(&entry.path) {
+                selected.excluded.push(entry.path.clone());
+                return false;
+            }
+            if let Some(owner) = server.get(&entry.path) {
+                entry.clone_from(owner);
+            }
+            true
+        });
+    }
     for entry in &selected.files {
-        let entry = server.get(&entry.path).unwrap_or(entry);
         ensure!(
             pending
                 .insert(checked_key(&entry.path, ignore_case)?, entry)
@@ -297,10 +320,11 @@ fn inspect_tree(
     }
     check(control)?;
     findings.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Report {
+    let report = Report {
         revision: selected.revision.clone(),
         findings,
-    })
+    };
+    Ok((report, selected))
 }
 
 #[cfg(test)]
@@ -379,6 +403,43 @@ mod tests {
     }
 
     #[test]
+    fn only_the_exact_mac_proxy_members_are_excluded_on_mac() -> Result<()> {
+        let tmp = tempdir()?;
+        let files = [
+            "P99 Login Proxy.app/Contents/MacOS/P99LoginProxy",
+            "P99 Login Proxy.app/Contents/Info.plist",
+            "P99 Login Proxy.app/Contents/Resources/icon.icns",
+            "P99 Login Proxy.app/Contents/_CodeSignature/CodeResources",
+        ];
+        let extra = [
+            "P99LoginProxy",
+            "P99 Login Proxy.app/Contents/MacOS/other",
+            "P99 Login Proxy.app/Contents/Resources/icon.icns.bak",
+            "elsewhere/P99 Login Proxy.app/Contents/Info.plist",
+            "Other.app/Contents/MacOS/P99LoginProxy",
+        ];
+        for name in files.into_iter().chain(extra) {
+            let path = tmp.path().join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, b"abc")?;
+        }
+        fs::write(tmp.path().join("zone.s3d"), b"abc")?;
+        let report = scan(tmp.path(), &["zone.s3d"])?;
+        assert_eq!(report.findings.len(), files.len() + extra.len() + 1);
+        for item in report.findings {
+            let expected = if item.path == "zone.s3d" {
+                State::Verified
+            } else if cfg!(target_os = "macos") && files.contains(&item.path.as_str()) {
+                State::Excluded
+            } else {
+                State::Unexpected
+            };
+            assert_eq!(item.state, expected, "{}", item.path);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn played_settings_are_excluded_but_staged_settings_and_stock_files_are_verified() -> Result<()>
     {
         let tmp = tempdir()?;
@@ -391,6 +452,7 @@ mod tests {
             "eqlsClient.ini",
             "UI_Player_Blue.ini",
             "Player_Blue.ini",
+            #[cfg(not(target_os = "macos"))]
             crate::proxy_install::executable_name(),
             "ProxyConfig.ini",
             "local_accounts.csv",

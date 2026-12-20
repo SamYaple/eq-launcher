@@ -421,11 +421,11 @@ fn target_candidate(
     server: &crate::titanium::profile::ServerFiles,
 ) -> (Action, Option<Fingerprint>) {
     let skip = |reason| (Action::Skip(reason), None);
-    if crate::scan::local_setting(&entry.path) {
+    if crate::scan::local_setting(&entry.path) || server.disabled(&entry.path) {
         return (Action::Keep, None);
     }
     if let Some(owner) = server.get(&entry.path)
-        && (owner.sha256 != entry.sha256 || owner.size != entry.size)
+        && server.conflicts(entry)
     {
         // A valid server patch is healthy, even if the selected zone layer
         // contains a different file. A missing patch must never fall back to stock.

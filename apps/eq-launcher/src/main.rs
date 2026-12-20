@@ -554,11 +554,6 @@ impl Launcher {
                 {
                     sharing.refresh();
                 }
-                self.review = Some(review::Review::load(
-                    review::config_path(),
-                    &target,
-                    selection.clone(),
-                ));
                 let pin = if self.catalog.name == torrents::NAME {
                     self.bundle.clone()
                 } else {
@@ -687,7 +682,14 @@ impl Launcher {
             return;
         }
         match job.result.try_recv() {
-            Ok(Ok((result, pending))) => {
+            Ok(Ok((result, pending, expected))) => {
+                self.review = self
+                    .target
+                    .as_deref()
+                    .zip(expected)
+                    .map(|(target, selection)| {
+                        review::Review::load(review::config_path(), target, selection)
+                    });
                 self.unfinished = pending;
                 self.output = Some(result);
             }

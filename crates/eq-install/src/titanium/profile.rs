@@ -40,9 +40,22 @@ impl ServerFiles {
         self.0.get(&path.to_ascii_lowercase())
     }
 
+    // The P99 installer deliberately moves these stock assets out of the
+    // active tree. They have no replacement entry in the server package.
+    pub(crate) fn disabled(&self, path: &str) -> bool {
+        !self.0.is_empty()
+            && super::p99::EXCLUDE
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(path))
+    }
+
     pub(crate) fn conflicts(&self, entry: &Entry) -> bool {
-        self.get(&entry.path)
-            .is_some_and(|server| server.size != entry.size || server.sha256 != entry.sha256)
+        self.disabled(&entry.path)
+            || self.get(&entry.path).is_some_and(|server| {
+                server.path != entry.path
+                    || server.size != entry.size
+                    || server.sha256 != entry.sha256
+            })
     }
 }
 

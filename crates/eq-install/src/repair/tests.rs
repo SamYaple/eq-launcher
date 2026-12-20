@@ -915,6 +915,81 @@ fn repair_preserves_active_titanium_graphics_with_cached_original() -> Result<()
 }
 
 #[test]
+fn p99_disabled_stock_is_never_required_or_restored() -> Result<()> {
+    let f = Fixture::new();
+    let paths = [
+        "ARENA.eqg",
+        "arena_environmentemitters.txt",
+        "lavastorm.eqg",
+        "nektulos.eqg",
+        "nektulos_environmentemitters.txt",
+    ];
+    for path in paths {
+        fs::write(f.donor.join(path), b"abc")?;
+    }
+    write_profile(&f, false)?;
+    let before = damaged_stock_preview(&f, &paths)?;
+    assert_eq!(before.additions().len(), paths.len());
+    let donor = f.plan(&paths);
+    assert_eq!(donor.additions().len(), paths.len());
+
+    write_profile(&f, true)?;
+    assert!(before.recheck().is_err());
+    assert!(apply(&donor, &control()).is_err());
+    assert!(f.plan(&paths).additions().is_empty());
+    for path in paths {
+        assert!(!f.target.join(path).exists());
+    }
+    let mut selected = selection(&paths);
+    selected.generation = "titanium".into();
+    let path = f.target.join(paths[0]);
+    fs::write(&path, b"edited")?;
+    let (report, effective) = crate::scan::inspect_for_review(&f.target, selected, &control())?;
+    assert!(effective.files.is_empty());
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|x| x.state == crate::State::Missing)
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|x| x.path == paths[0] && x.state == crate::State::Excluded)
+    );
+    let plan = damaged_stock_preview(&f, &paths)?;
+    assert!(plan.additions().is_empty() && plan.replacements().is_empty());
+    assert_eq!(fs::read(path)?, b"edited");
+    Ok(())
+}
+
+#[test]
+fn p99_scan_expectations_use_the_same_case_and_digest_as_findings() -> Result<()> {
+    let f = Fixture::new();
+    write_profile(&f, true)?;
+    fs::write(f.target.join("zone.s3d"), b"abc")?;
+    let mut selected = selection(&["ZONE.S3D"]);
+    selected.generation = "titanium".into();
+    let (report, effective) = crate::scan::inspect_for_review(&f.target, selected, &control())?;
+    let entry = &effective.files[0];
+    assert_eq!(entry.component, "p99-v62");
+    assert_eq!(entry.path, "zone.s3d");
+    assert_eq!(
+        entry.sha256,
+        hash_file(&f.donor.join("sample"), &control())?
+    );
+    let finding = report
+        .findings
+        .iter()
+        .find(|x| x.path == entry.path)
+        .unwrap();
+    assert_eq!(finding.state, crate::State::HashMismatch);
+    assert_eq!(finding.actual.as_ref().unwrap().sha256, SHA_ABC);
+    Ok(())
+}
+
+#[test]
 fn p99_owned_zone_is_excluded_from_stock_repairs_even_when_missing() -> Result<()> {
     let f = Fixture::new();
     write_profile(&f, true)?;

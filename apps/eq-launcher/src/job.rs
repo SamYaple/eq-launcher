@@ -54,53 +54,48 @@ impl Request {
         selection: Selection,
         control: &Control<'_>,
         include_damaged: bool,
-    ) -> Result<Outcome> {
+    ) -> Result<(Outcome, Option<Selection>)> {
+        let graphics_changed = matches!(&self, Self::ApplyGraphics(_));
         let added = match self {
             Self::PreviewTorrent(bundle) => {
                 let staging = eq_install::config_dir()?.join("staging");
-                return Ok(Outcome::Torrent(Box::new(bundle.preview(
-                    &root,
-                    &staging,
-                    &selection,
-                    control,
-                    include_damaged,
-                )?)));
+                let preview =
+                    bundle.preview(&root, &staging, &selection, control, include_damaged)?;
+                return Ok((Outcome::Torrent(Box::new(preview)), None));
             }
             Self::ApplyTorrent(preview) => preview.apply(control)?,
             Self::PreviewGraphics(files) => {
-                return Ok(Outcome::Graphics(graphics::preview(
-                    &root, None, &files, control,
-                )?));
+                let plan = graphics::preview(&root, None, &files, control)?;
+                return Ok((Outcome::Graphics(plan), None));
             }
-            Self::ApplyGraphics(plan) => {
-                let count = graphics::apply(&plan, control)?;
-                return Ok(Outcome::GraphicsApplied(
-                    scan::inspect(&root, &selection, control)?,
-                    count,
-                ));
-            }
+            Self::ApplyGraphics(plan) => graphics::apply(&plan, control)?,
             Self::PreviewPacks(bundle) => {
                 let staging = eq_install::config_dir()?.join("staging");
-                return Ok(Outcome::Packs(Box::new(crate::https_packs::preview(
-                    bundle, &root, &staging, &selection, control,
-                )?)));
+                let preview =
+                    crate::https_packs::preview(bundle, &root, &staging, &selection, control)?;
+                return Ok((Outcome::Packs(Box::new(preview)), None));
             }
             Self::ApplyPacks(preview) => preview.apply(control)?,
             Self::Scan => 0,
         };
-        Ok(Outcome::Scanned(
-            scan::inspect(&root, &selection, control)?,
-            added,
-        ))
+        let (report, expected) = scan::inspect_for_review(&root, selection, control)?;
+        let outcome = if graphics_changed {
+            Outcome::GraphicsApplied(report, added)
+        } else {
+            Outcome::Scanned(report, added)
+        };
+        Ok((outcome, Some(expected)))
     }
 }
+
+type Completion = (Outcome, Vec<String>, Option<Selection>);
 
 pub struct Job {
     pub label: &'static str,
     pub download_bytes: Option<usize>,
     cancel: Arc<AtomicBool>,
     progress: Arc<std::sync::Mutex<(usize, usize)>>,
-    pub result: mpsc::Receiver<Result<(Outcome, Vec<String>)>>,
+    pub result: mpsc::Receiver<Result<Completion>>,
 }
 
 impl Job {
@@ -113,6 +108,7 @@ impl Job {
             Ok((
                 Outcome::Inventory(Box::new(crate::torrents::Bundle::signed(release))),
                 Vec::new(),
+                None,
             ))
         })
     }
@@ -134,16 +130,17 @@ impl Job {
             if let Some(bundle) = approved {
                 bundle.recheck(control)?;
             }
-            let outcome = request.run(root.clone(), selection, control, include_damaged)?;
+            let (outcome, expected) =
+                request.run(root.clone(), selection, control, include_damaged)?;
             let unfinished = repair::pending_with_control(&root, control)?;
-            Ok((outcome, unfinished))
+            Ok((outcome, unfinished, expected))
         })
     }
 
     fn spawn(
         label: &'static str,
         download_bytes: Option<usize>,
-        task: impl FnOnce(&Control<'_>) -> Result<(Outcome, Vec<String>)> + Send + 'static,
+        task: impl FnOnce(&Control<'_>) -> Result<Completion> + Send + 'static,
     ) -> Self {
         let (tx, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));

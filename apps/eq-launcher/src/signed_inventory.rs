@@ -30,7 +30,7 @@ impl Launcher {
     pub(super) fn poll_inventory(&mut self) {
         let result = match self.job.as_ref().unwrap().result.try_recv() {
             Err(TryRecvError::Empty) => return,
-            Ok(Ok((Outcome::Inventory(bundle), _))) => Ok(*bundle),
+            Ok(Ok((Outcome::Inventory(bundle), _, _))) => Ok(*bundle),
             Ok(Err(e)) => Err(e),
             _ => Err(anyhow::anyhow!("File list check stopped")),
         };
