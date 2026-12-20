@@ -14,6 +14,18 @@ use std::{
 };
 
 use super::{FILE_COUNT as FILES, GAME_BYTES as EXPANDED};
+mod physical;
+
+/// Read mounted CDs into the caller's empty private payload. The callback
+/// selects one disc at a time and may recheck space against bytes written.
+pub(super) fn extract_cds(
+    payload: &Path,
+    control: &Control<'_>,
+    next: &mut physical::NextDisc<'_>,
+) -> Result<Vec<Entry>> {
+    physical::extract(payload, control, next)
+}
+
 const EMPTY_MD5: [u8; 16] = [
     0xd4, 0x1d, 0x8c, 0xd9, 0x8f, 0x00, 0xb2, 0x04, 0xe9, 0x80, 0x09, 0x98, 0xec, 0xf8, 0x42, 0x7e,
 ];
@@ -108,10 +120,10 @@ fn stage(iso: &Path, expected: &[(&str, u32)], work: &Path, control: &Control<'_
     Ok(())
 }
 
-fn check_links(
-    file: &InstallShieldFile,
-    by_id: &BTreeMap<usize, &InstallShieldFile>,
-) -> Result<()> {
+fn check_links<'a>(
+    file: &'a InstallShieldFile,
+    by_id: &BTreeMap<usize, &'a InstallShieldFile>,
+) -> Result<&'a InstallShieldFile> {
     let mut src = file;
     // Bound the recursive link traversal in cabriolet to the measured maximum.
     for _ in 0..12 {
@@ -129,7 +141,7 @@ fn check_links(
         );
     }
     ensure!(!src.is_linked(), "invalid cabinet link chain");
-    Ok(())
+    Ok(src)
 }
 
 fn game_files(cab: &InstallShieldCabinet) -> Result<BTreeMap<String, &InstallShieldFile>> {
@@ -199,6 +211,18 @@ fn register(names: &mut BTreeMap<String, Option<String>>, path: &str) -> Result<
     Ok(())
 }
 
+fn kind(path: &str) -> Kind {
+    match path
+        .split_once('/')
+        .map(|(dir, _)| dir.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("maps") => Kind::Map,
+        Some("uifiles") => Kind::Skin,
+        _ => Kind::Required,
+    }
+}
+
 fn empty_root(dir: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     #[cfg(windows)]
@@ -259,21 +283,12 @@ pub(super) fn extract(
         let actual = fingerprint(&temp, control)?;
         ensure!(actual.size == file.expanded_size, "staged length mismatch");
         temp.persist_noclobber(target)?;
-        let kind = match path
-            .split_once('/')
-            .map(|(dir, _)| dir.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("maps") => Kind::Map,
-            Some("uifiles") => Kind::Skin,
-            _ => Kind::Required,
-        };
         entries.push(Entry {
+            kind: kind(&path),
             path,
             size: actual.size,
             sha256: actual.sha256,
             component: "titanium".to_owned(),
-            kind,
         });
         (control.progress)(entries.len(), FILES);
     }
