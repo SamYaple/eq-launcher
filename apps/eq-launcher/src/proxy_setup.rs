@@ -1,6 +1,8 @@
 //! Optional portable proxy installation. Choosing or installing a package
 //! does not start a process or change any login settings.
-use crate::view::{GOLD, MUTED, card, choice, confirmation, field, folder, primary, storage};
+use crate::view::{
+    GOLD, MUTED, card, choice, confirmation, field, folder, form_card, primary, storage,
+};
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Ui};
 use eq_install::{Control, proxy_install, transfers};
@@ -214,11 +216,13 @@ impl Setup {
     }
 
     fn choices(&mut self, ui: &mut Ui, game_root: &Path) {
-        ui.label(
-            egui::RichText::new("Install P99 Login Proxy · v2.0.1")
-                .size(18.)
-                .strong(),
-        );
+        field(ui, "Version", |ui| {
+            ui.label(
+                egui::RichText::new("Install P99 Login Proxy · v2.0.1")
+                    .size(18.)
+                    .strong(),
+            )
+        });
         field(ui, "Source", |ui| {
             ui.horizontal_wrapped(|ui| {
                 if choice(ui, self.local.is_none(), "GitHub release").clicked() {
@@ -260,7 +264,9 @@ impl Setup {
                 "Choose a location outside EQ. Setup won’t start the proxy.",
             );
         });
-        if primary(ui, "Review proxy installation", self.parent.is_some()) {
+        if field(ui, "", |ui| {
+            primary(ui, "Review proxy installation", self.parent.is_some())
+        }) {
             self.error = None;
             match self.preview(game_root, eq_install::transfer_settings_path) {
                 Ok(review) => self.review = Some(review),
@@ -281,10 +287,10 @@ impl Setup {
                 Err(error) => self.error = Some(format!("{error:#}")),
             }
         }
-        card(ui, |ui| {
+        form_card(ui, |ui| {
             ui.add_enabled_ui(self.review.is_none(), |ui| self.choices(ui, game_root));
             if let Some(error) = &self.error {
-                ui.colored_label(GOLD, error);
+                field(ui, "", |ui| ui.colored_label(GOLD, error));
             }
         });
         let approved = self.review.as_ref()?.confirm(ui.ctx())?;

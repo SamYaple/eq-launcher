@@ -268,7 +268,7 @@ impl Session {
                     }
                 }
             }
-            ui.strong("Selected installation:");
+            ui.strong("Selected installation");
             ui.label(self.root.display().to_string());
         });
         if let Some(yes) = answer
@@ -507,7 +507,7 @@ impl Session {
             }
             return Action::Stay;
         }
-        card(ui, |ui| {
+        form_card(ui, |ui| {
             field(ui, "Installation health", |ui| {
                 ui.horizontal(|ui| {
                     let label = if can_verify {
@@ -533,6 +533,7 @@ impl Session {
         // The header reflects the last frame. Check this frame's exclusive
         // update state before navigating or enabling launch controls.
         self.updating = enabled
+            && self.updates.visible()
             && ui
                 .add_enabled_ui(!self.proxy_dialog, |ui| {
                     self.updates
@@ -547,8 +548,8 @@ impl Session {
             return action;
         }
         ui.add_enabled_ui(enabled && !self.proxy_dialog, |ui| {
-            card(ui, |ui| self.client_ui(ui));
-            card(ui, |ui| self.proxy_ui(ui));
+            form_card(ui, |ui| self.client_ui(ui));
+            form_card(ui, |ui| self.proxy_ui(ui));
             if self.setup.is_none() && !self.active() && self.review.is_none() {
                 self.launch_ui(ui);
             }

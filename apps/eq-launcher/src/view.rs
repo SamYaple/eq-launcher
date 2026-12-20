@@ -9,6 +9,10 @@ pub const GOLD: Color32 = Color32::from_rgb(240, 201, 130);
 pub const MINT: Color32 = Color32::from_rgb(129, 220, 191);
 pub const MUTED: Color32 = Color32::from_rgb(168, 185, 203);
 pub const PANEL: Color32 = Color32::from_rgb(26, 36, 49);
+const LABEL_PANEL: Color32 = Color32::from_rgb(20, 29, 41);
+const PANEL_EDGE: Color32 = Color32::from_rgb(44, 61, 79);
+const LABEL_WIDTH: f32 = 120.;
+const COLUMN_PADDING: f32 = 12.;
 pub const INK: Color32 = Color32::from_rgb(15, 23, 34);
 
 pub fn theme(ctx: &egui::Context) {
@@ -252,16 +256,48 @@ fn unc_volume_keeps_its_network_prefix() {
     assert_eq!(display_path(r"\\?\C:\EQ"), r"C:\EQ");
 }
 
-pub fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+fn panel() -> egui::Frame {
     egui::Frame::new()
         .fill(PANEL)
-        .stroke((1., Color32::from_rgb(44, 61, 79)))
+        .stroke((1., PANEL_EDGE))
         .corner_radius(9)
         .inner_margin(14)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            contents(ui);
-        });
+}
+
+pub fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    panel().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        contents(ui);
+    });
+}
+
+/// Paint behind the labels once the actual height of all wrapped rows is known.
+pub fn form_card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    let frame = panel();
+    frame.show(ui, |ui| {
+        let backdrop = ui.painter().add(egui::Shape::Noop);
+        ui.set_min_width(ui.available_width());
+        contents(ui);
+        let content = ui.min_rect();
+        let mut labels = frame.widget_rect(content).shrink(frame.stroke.width);
+        labels.max.x = content.left() + LABEL_WIDTH + COLUMN_PADDING;
+        let radius = egui::CornerRadius {
+            nw: 8,
+            sw: 8,
+            ne: 0,
+            se: 0,
+        };
+        ui.painter().set(
+            backdrop,
+            egui::Shape::Vec(vec![
+                egui::Shape::rect_filled(labels, radius, LABEL_PANEL),
+                egui::Shape::line_segment(
+                    [labels.right_top(), labels.right_bottom()],
+                    (1., PANEL_EDGE),
+                ),
+            ]),
+        );
+    });
 }
 
 pub fn primary(ui: &mut Ui, label: &str, enabled: bool) -> bool {
@@ -286,16 +322,20 @@ pub fn choice(ui: &mut Ui, selected: bool, label: impl Into<egui::WidgetText>) -
 
 /// Start every value at the same offset, including wrapped option rows.
 pub fn field<R>(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    const WIDTH: f32 = 136.;
     ui.horizontal_top(|ui| {
+        let spacing = ui.spacing().item_spacing.x;
+        ui.spacing_mut().item_spacing.x = COLUMN_PADDING * 2.;
         ui.allocate_ui_with_layout(
-            egui::vec2(WIDTH, ui.spacing().interact_size.y),
-            egui::Layout::left_to_right(egui::Align::Center),
+            egui::vec2(LABEL_WIDTH, ui.spacing().interact_size.y),
+            egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                ui.set_min_width(WIDTH);
-                ui.strong(format!("{label}:"));
+                ui.set_min_width(LABEL_WIDTH);
+                if !label.is_empty() {
+                    ui.strong(label);
+                }
             },
         );
+        ui.spacing_mut().item_spacing.x = spacing;
         ui.vertical(contents).inner
     })
     .inner
@@ -330,6 +370,54 @@ pub fn folder(ui: &mut Ui, label: &str, path: &mut Option<PathBuf>) -> bool {
         })
     });
     changed
+}
+
+#[test]
+fn split_panel_keeps_labels_and_values_aligned_across_row_heights() {
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    for width in [545., 640.] {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(width);
+            form_card(ui, |ui| {
+                field(ui, "Installation health", |ui| {
+                    ui.label("Verified");
+                    ui.label("Details");
+                });
+                field(ui, "Media", |ui| ui.label("Archive"));
+            });
+        });
+        out.textures_delta.clear();
+        let text = |name: &str| {
+            out.shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing {name}"))
+        };
+        let long = text("Installation health");
+        let short = text("Media");
+        assert!((long.right() - short.right()).abs() < 2.);
+        assert!(long.height() < 24.);
+        assert!((text("Verified").left() - text("Archive").left()).abs() < 2.);
+        let panel = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Vec(v) => v.iter().find_map(|item| match item {
+                    egui::Shape::Rect(r) if r.fill == LABEL_PANEL => Some(r.rect),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("label background");
+        assert!(panel.contains_rect(long) && panel.contains_rect(short));
+        assert!(panel.right() < text("Details").left());
+    }
 }
 
 pub fn state(s: State) -> (&'static str, Color32) {

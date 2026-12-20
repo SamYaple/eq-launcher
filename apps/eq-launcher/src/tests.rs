@@ -211,6 +211,10 @@ fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
     visible(&out, "Back to launcher");
     visible(&out, "Verify files");
     visible(&out, "Preview repair");
+    let small = frame(&mut app, egui::vec2(585., 450.));
+    for label in ["Highres 4X HD", "Verify files", "Preview repair"] {
+        visible(&small, label);
+    }
     app.files = false;
     app.install = Some(install::Wizard::default());
     let out = frame(&mut app, default);

@@ -228,12 +228,12 @@ impl Wizard {
             });
         }
         if let Some(error) = &self.settings_error {
-            ui.colored_label(GOLD, error);
+            field(ui, "Preferences", |ui| ui.colored_label(GOLD, error));
         }
     }
 
     fn settings(&mut self, ui: &mut Ui) {
-        card(ui, |ui| {
+        form_card(ui, |ui| {
             field(ui, "Media", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if choice(
@@ -290,12 +290,14 @@ impl Wizard {
             if matches!(self.source, Source::Archive) {
                 self.limits_ui(ui);
             }
-            ui.colored_label(
-                MUTED,
-                "Use a matching five-disc set you’re authorized to install.",
-            );
+            field(ui, "", |ui| {
+                ui.colored_label(
+                    MUTED,
+                    "Use a matching five-disc set you’re authorized to install.",
+                )
+            });
         });
-        card(ui, |ui| {
+        form_card(ui, |ui| {
             if folder(ui, "Parent folder", &mut self.parent) {
                 self.message = None;
             }
@@ -345,7 +347,7 @@ impl Wizard {
                 }
             });
             if self.p99 {
-                self.patch.draw(ui);
+                field(ui, "", |ui| self.patch.draw(ui));
             }
         });
         let needed = if matches!(&self.source, Source::Isos(paths) if paths.len() != 5) {

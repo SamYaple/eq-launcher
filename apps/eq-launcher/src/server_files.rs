@@ -273,6 +273,10 @@ fn browser_fallback_requires_click_and_uses_only_the_fixed_homepage() {
 }
 
 impl Updates {
+    pub fn visible(&self) -> bool {
+        self.version.is_some()
+    }
+
     pub fn resume(&mut self, root: &Path) {
         *self = Self {
             version: installed(root),

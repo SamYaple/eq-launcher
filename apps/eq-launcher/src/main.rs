@@ -196,14 +196,18 @@ impl Catalog {
     fn controls(&mut self, ui: &mut Ui) -> Result<bool> {
         let mut changed = false;
         if self.profiles.is_empty() {
-            ui.colored_label(
-                GOLD,
-                "No matching file list is available for this installation.",
-            );
+            field(ui, "Profile", |ui| {
+                ui.colored_label(
+                    GOLD,
+                    "No matching file list is available for this installation.",
+                );
+            });
             return Ok(false);
         }
         if self.name == DEMO_NAME {
-            ui.colored_label(GOLD, "Demo options use sample files only.");
+            field(ui, "Demo", |ui| {
+                ui.colored_label(GOLD, "Options use sample files only.")
+            });
         }
         field(ui, "Profile", |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -266,8 +270,12 @@ impl Catalog {
                         let mut enabled = self.extras.contains(&item.id);
                         if ui
                             .push_id(&item.id, |ui| {
-                                ui.checkbox(&mut enabled, &item.label)
-                                    .on_hover_text(&item.id)
+                                let name = if self.name == DEMO_NAME {
+                                    item.label.trim_end_matches(" (demo)")
+                                } else {
+                                    &item.label
+                                };
+                                ui.checkbox(&mut enabled, name).on_hover_text(&item.id)
                             })
                             .inner
                             .changed()
@@ -299,7 +307,7 @@ impl Catalog {
             self.conflict = self.selection().err().map(|e| e.to_string());
         }
         if let Some(conflict) = &self.conflict {
-            ui.colored_label(GOLD, conflict);
+            field(ui, "Conflict", |ui| ui.colored_label(GOLD, conflict));
         }
         Ok(changed)
     }
@@ -485,7 +493,7 @@ impl Launcher {
     }
 
     fn settings(&mut self, ui: &mut Ui) {
-        card(ui, |ui| {
+        form_card(ui, |ui| {
             let mut selected = self.target.clone();
             if folder(ui, "Installation", &mut selected)
                 && let Some(root) = selected
@@ -533,7 +541,7 @@ impl Launcher {
                             changed = true;
                         }
                         if !self.local_repair {
-                            ui.colored_label(MUTED, "No torrent published for this version yet.");
+                            ui.colored_label(MUTED, "No torrent published yet.");
                         }
                     })
                 });
