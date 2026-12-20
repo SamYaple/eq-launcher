@@ -776,3 +776,57 @@ fn forged_journal_is_never_an_instruction() -> Result<()> {
     assert!(folder.join("journal.json").is_file());
     Ok(())
 }
+
+#[test]
+fn torrent_replacement_requires_matching_original_review_and_verified_stage() -> Result<()> {
+    let f = Fixture::new();
+    let scratch = f._tmp.path().join("staging");
+    let selected = selection(&["damaged.s3d", "missing.dat", "maps/custom.dat"]);
+    let target = f.target.join("damaged.s3d");
+    fs::write(&target, b"old")?;
+    fs::create_dir(f.target.join("maps"))?;
+    fs::write(f.target.join("maps/custom.dat"), b"map")?;
+    let ordinary = torrent::preview(
+        &f.target,
+        &scratch,
+        &selected,
+        &selected.files,
+        &control(),
+        None,
+    )?;
+    assert_eq!(ordinary.additions(), &selected.files[1..2]);
+    assert!(ordinary.replacements().is_empty());
+    let plan = torrent::preview_with_replacements(
+        &f.target,
+        &scratch,
+        &selected,
+        &selected.files,
+        &control(),
+        None,
+    )?;
+    assert_eq!(plan.additions(), &selected.files[..2]);
+    assert_eq!(plan.replacements(), &selected.files[..1]);
+    assert_eq!((plan.bytes(), plan.backup_bytes()), (6, 3));
+    assert!(!scratch.exists());
+    assert!(plan.budgets()[0].required > ordinary.budgets()[0].required);
+    let stage = plan.create_stage()?;
+    fs::write(stage.path().join("damaged.s3d"), b"bad")?;
+    fs::write(stage.path().join("missing.dat"), b"abc")?;
+    assert!(torrent::staged(&plan, stage.path(), &control()).is_err());
+    fs::write(stage.path().join("damaged.s3d"), b"abc")?;
+    fs::write(&target, b"own")?;
+    assert!(torrent::staged(&plan, stage.path(), &control()).is_err());
+    assert_eq!(fs::read(&target)?, b"own");
+    fs::write(&target, b"old")?;
+    let verified = torrent::staged(&plan, stage.path(), &control())?;
+    assert_eq!(verified.additions(), &selected.files[1..2]);
+    assert_eq!(verified.replacements(), &selected.files[..1]);
+    assert_eq!(apply(&verified, &control())?, 2);
+    assert_eq!(fs::read(target)?, b"abc");
+    assert_eq!(fs::read(f.target.join("maps/custom.dat"))?, b"map");
+    assert_eq!(
+        fs::read(repair_folder(&f.target).join("1.original"))?,
+        b"old"
+    );
+    Ok(())
+}

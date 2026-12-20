@@ -314,17 +314,6 @@ enum Action {
     Skip(&'static str),
 }
 
-// An Add here means the target is eligible. Each provider must still check
-// the source, mount boundaries and storage before proposing an addition.
-fn target_action(
-    target: &Root,
-    entry: &Entry,
-    control: &Control<'_>,
-    rules: Option<&Rules>,
-) -> Action {
-    target_candidate(target, entry, control, rules, false).0
-}
-
 // A custom map, skin, settings file or executable is never a replacement
 // candidate, even under a misclassified local manifest.
 fn replaceable(entry: &Entry) -> bool {

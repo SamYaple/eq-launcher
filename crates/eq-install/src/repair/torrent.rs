@@ -6,8 +6,8 @@
 //! After downloading, [staged] verifies the complete approved set through
 //! the ordinary donor preview. Keep the temporary directory alive through
 //! [super::apply]. As with donors, use trusted, quiescent local directories.
-use super::{Action, Root, check_cancel, check_mounts, linked, target_action};
-use crate::{Control, Entry, Kind, Selection, allow::Rules, manifest::validate_path, space};
+use super::{Action, Root, check_cancel, check_mounts, linked, load_rules, target_candidate};
+use crate::{Control, Entry, Fingerprint, Kind, Selection, manifest::validate_path, space};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{HashMap, HashSet},
@@ -27,6 +27,9 @@ pub struct Plan {
     base: Root,
     parent: PathBuf,
     approved: Selection,
+    replacements: Vec<Entry>,
+    before: HashMap<String, Fingerprint>,
+    backup_bytes: u64,
     bytes: u64,
     unresolved: Vec<String>,
     budgets: Vec<space::VolumeBudget>,
@@ -34,8 +37,20 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Entire requested download set. Includes reviewed replacements only on
+    /// a plan explicitly made by [preview_with_replacements].
     pub fn additions(&self) -> &[Entry] {
         &self.approved.files
+    }
+
+    /// Subset of [Self::additions] that replaces existing managed data.
+    pub fn replacements(&self) -> &[Entry] {
+        &self.replacements
+    }
+
+    /// Original bytes retained after publication.
+    pub fn backup_bytes(&self) -> u64 {
+        self.backup_bytes
     }
 
     pub fn bytes(&self) -> u64 {
@@ -107,6 +122,12 @@ impl Plan {
         for _ in 0..=missing {
             cost.scratch.push(allocation(&self.base, 0));
         }
+        super::recovery::reserve(
+            &mut cost,
+            &self.target,
+            self.additions().iter().cloned(),
+            &self.before,
+        )?;
         space::check(&cost)
     }
 
@@ -123,7 +144,7 @@ impl Plan {
         for entry in self.additions() {
             check_mounts(&self.target, entry)?;
             ensure!(
-                self.target.size(entry, false)?.is_none(),
+                self.target.size(entry, false)? == self.before.get(&entry.path).map(|fp| fp.size),
                 "Installation changed since preview. Check files again."
             );
         }
@@ -340,6 +361,47 @@ pub fn preview(
     control: &Control<'_>,
     config: Option<&Path>,
 ) -> Result<Plan> {
+    preview_impl(
+        target,
+        staging_parent,
+        selected,
+        available,
+        control,
+        config,
+        false,
+    )
+}
+
+/// Propose downloads for missing and damaged managed files. Obtain explicit
+/// approval for all replacements before starting a transfer.
+pub fn preview_with_replacements(
+    target: &Path,
+    staging_parent: &Path,
+    selected: &Selection,
+    available: &[Entry],
+    control: &Control<'_>,
+    config: Option<&Path>,
+) -> Result<Plan> {
+    preview_impl(
+        target,
+        staging_parent,
+        selected,
+        available,
+        control,
+        config,
+        true,
+    )
+}
+
+fn preview_impl(
+    target: &Path,
+    staging_parent: &Path,
+    selected: &Selection,
+    available: &[Entry],
+    control: &Control<'_>,
+    config: Option<&Path>,
+    replace: bool,
+) -> Result<Plan> {
     check_cancel(control)?;
     ensure!(
         !selected.revision.trim().is_empty()
@@ -359,13 +421,26 @@ pub fn preview(
         !target.contains(&base)?,
         "Cannot stage inside the game folder"
     );
-    let rules = config.and_then(|path| Rules::load(path, &target.path, selected).ok());
+    let rules = load_rules(config, &target.path, selected, replace)?;
+    let mut replacements = Vec::new();
+    let mut before = HashMap::new();
+    let mut backup_bytes = 0u64;
+    let excluded: HashSet<_> = selected
+        .excluded
+        .iter()
+        .map(|path| path.to_ascii_lowercase())
+        .collect();
     let mut additions = Vec::new();
     let mut unresolved = Vec::new();
     let mut bytes = 0_u64;
     for (i, file) in selected.files.iter().enumerate() {
         check_cancel(control)?;
-        let decision = match target_action(&target, file, control, rules.as_ref()) {
+        ensure!(
+            !excluded.contains(&file.path.to_ascii_lowercase()),
+            "Excluded repair path"
+        );
+        let (action, previous) = target_candidate(&target, file, control, rules.as_ref(), replace);
+        let decision = match action {
             Action::Add if !eligible(file) => Action::Skip("missing, excluded from torrent repair"),
             Action::Add
                 if !catalog.get(file.path.as_str()).is_some_and(|item| {
@@ -383,8 +458,20 @@ pub fn preview(
         match decision {
             Action::Add => {
                 bytes = bytes.checked_add(file.size).context("plan size overflow")?;
+                if let Some(original) = previous {
+                    backup_bytes = backup_bytes
+                        .checked_add(original.size)
+                        .context("backup size overflow")?;
+                    before.insert(file.path.clone(), original);
+                    replacements.push(file.clone());
+                }
                 additions.push(file.clone());
             }
+            Action::Skip(reason) if previous.is_some() => unresolved.push(format!(
+                "{}: original preserved, {}",
+                file.path,
+                reason.strip_prefix("missing, ").unwrap_or(reason)
+            )),
             Action::Skip(reason) => unresolved.push(format!("{}: {reason}", file.path)),
             Action::Keep => {}
         }
@@ -402,6 +489,9 @@ pub fn preview(
             excluded: vec![],
         },
         bytes,
+        before,
+        replacements,
+        backup_bytes,
         unresolved,
         budgets: Vec::new(),
         space_error: None,
@@ -431,11 +521,26 @@ pub fn staged(plan: &Plan, staged_root: &Path, control: &Control<'_>) -> Result<
         check_cancel(control)?;
         check_mounts(&stage, entry)?;
     }
-    let verified = super::preview(&plan.target.path, &stage.path, &plan.approved, control)?;
+    let verified = super::preview_impl(
+        &plan.target.path,
+        &stage.path,
+        &plan.approved,
+        control,
+        None,
+        !plan.before.is_empty(),
+    )?;
+    // A same-length edit, or an addition becoming a replacement, changes
+    // what was approved even if the downloaded bytes are entirely valid.
+    let missing = plan
+        .additions()
+        .iter()
+        .filter(|f| !plan.before.contains_key(&f.path));
     ensure!(
         verified.target.identity == plan.target.identity
             && verified.donor.identity == stage.identity
-            && verified.additions() == plan.additions(),
+            && verified.before == plan.before
+            && verified.replacements() == plan.replacements()
+            && verified.additions().iter().eq(missing),
         "Staged files or installation differ from the approved repair. Preview again."
     );
     Ok(verified)
