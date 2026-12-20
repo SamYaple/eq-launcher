@@ -2,6 +2,14 @@ use super::*;
 use eq_install::State;
 use std::fs;
 
+// Proxy discovery rejects multiple recorders. On Windows, a short-lived
+// eqgame.exe recorder can also exit between process snapshots, leaving the
+// idle check unable to distinguish its folder from a graphics test's folder.
+pub(super) fn session_process_guard() -> std::sync::MutexGuard<'static, ()> {
+    static PROCESSES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    PROCESSES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn managed_folder(root: &Path) -> Result<()> {
     fs::create_dir(root)?;
     fs::write(root.join("eqgame.exe"), b"fixture only")?;
@@ -983,6 +991,8 @@ fn invalid_component_cannot_start_installation() -> Result<()> {
 
 #[test]
 fn graphics_review_needs_approval_and_can_restore_offline() -> Result<()> {
+    #[cfg(windows)]
+    let _guard = session_process_guard();
     let target = tempfile::tempdir()?;
     let texture = target.path().join("demo.dds");
     let pack = "graphics/packs/eq-classic-hd/demo.dds";

@@ -203,9 +203,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(startup: bool) -> Result<Self> {
-        // Running process discovery intentionally rejects multiple proxies.
-        static PROXY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let guard = PROXY.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::tests::session_process_guard();
         let port = std::net::UdpSocket::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
