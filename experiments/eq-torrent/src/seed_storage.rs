@@ -311,3 +311,184 @@ impl TorrentStorage for Storage {
         bail!("Seed is read-only")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eq_install::Kind;
+    use std::fs;
+
+    fn entry(path: &str, data: &[u8]) -> Entry {
+        Entry {
+            path: path.into(),
+            size: data.len() as u64,
+            sha256: hex(&Sha256::digest(data)),
+            component: "sample".into(),
+            kind: Kind::Required,
+        }
+    }
+
+    fn seed(root: &Path, files: &[Entry]) -> Result<Option<ReadOnly>> {
+        validate(
+            root,
+            files,
+            &Control {
+                cancel: &AtomicBool::new(false),
+                progress: &|_, _| {},
+            },
+        )
+    }
+
+    #[test]
+    fn complete_layer_checks_all_entries_and_ignores_unrelated_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let entries = [
+            entry("foo.dat", b"abc"),
+            entry("bar.dat", b"xyz"),
+            entry("empty.dat", b""),
+        ];
+        fs::write(root.join("foo.dat"), b"abc")?;
+        fs::write(root.join("unrelated.dat"), b"unrelated")?;
+        fs::write(root.join("empty.dat"), b"")?;
+        assert!(seed(root, &entries)?.is_none());
+        for invalid in [b"".as_slice(), b"xy", b"xyZ", b"xyzz"] {
+            fs::write(root.join("bar.dat"), invalid)?;
+            assert!(seed(root, &entries)?.is_none());
+        }
+        fs::write(root.join("bar.dat"), b"xyz")?;
+        let source = seed(root, &entries)?.context("Expected valid seed")?;
+        let storage = Storage(Mutex::new(Some(source)));
+        let moved = storage.take()?;
+        assert!(storage.pread_exact(0, 0, &mut [0; 1]).is_err());
+        let mut output = [0; 3];
+        moved.pread_exact(1, 0, &mut output)?;
+        assert_eq!(&output, b"xyz");
+        moved.pread_exact(2, 0, &mut [])?;
+        assert!(moved.pread_exact(2, 0, &mut [0; 1]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn arbitrary_ranges_checked_against_initial_data_before_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir(root.join("assets"))?;
+        let path = root.join("assets/data.dat");
+        let mut bytes = (0..2 * BLOCK + 37)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        fs::write(&path, &bytes)?;
+        let original = entry("assets/data.dat", &bytes);
+        let source = seed(root, &[original])?.context("Expected valid seed")?;
+        let storage = Storage(Mutex::new(Some(source.clone())));
+        for part in [
+            0..1,
+            10..BLOCK + 3,
+            BLOCK..2 * BLOCK,
+            BLOCK - 1..bytes.len(),
+            bytes.len()..bytes.len(),
+        ] {
+            let mut output = vec![0; part.len()];
+            storage.pread_exact(0, part.start as u64, &mut output)?;
+            assert_eq!(output, bytes[part]);
+        }
+        // Even a change outside the requested subrange invalidates its block.
+        bytes[BLOCK + 99] ^= 1;
+        fs::write(&path, &bytes)?;
+        let mut output = [1; 4];
+        assert!(
+            storage
+                .pread_exact(0, (BLOCK - 2) as u64, &mut output)
+                .is_err()
+        );
+        assert_eq!(output, [0; 4]);
+        assert!(source.failed());
+        assert!(storage.pread_exact(0, 0, &mut output).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_links_before_and_after_validation_and_disallows_traversal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let path = root.join("data.dat");
+        fs::write(&path, b"abc")?;
+        for name in [
+            "../data.dat",
+            "C:/data.dat",
+            "bad\\data.dat",
+            "data.dat:secret",
+            "a/../data.dat",
+        ] {
+            assert!(seed(root, &[entry(name, b"abc")]).is_err());
+        }
+        let entries = [entry("data.dat", b"abc")];
+        let source = seed(root, &entries)?.context("Expected valid seed")?;
+        fs::hard_link(&path, root.join("alias.dat"))?;
+        assert!(seed(root, &entries)?.is_none());
+        let storage = Storage(Mutex::new(Some(source)));
+        assert!(storage.pread_exact(0, 0, &mut [0; 3]).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_parent_and_leaf_symlinks_even_with_matching_bytes() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir(root.join("data"))?;
+        fs::write(root.join("data/content.dat"), b"xyz")?;
+        symlink("data", root.join("alias"))?;
+        symlink("data/content.dat", root.join("leaf.dat"))?;
+        for path in ["alias/content.dat", "leaf.dat"] {
+            assert!(seed(root, &[entry(path, b"xyz")])?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cannot_create_overwrite_truncate_or_delete() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let path = root.join("data.dat");
+        fs::write(&path, b"abc")?;
+        let source = seed(root, &[entry("data.dat", b"abc")])?.context("Expected valid seed")?;
+        let storage = Storage(Mutex::new(Some(source.clone())));
+        storage.ensure_file_length(0, 3)?;
+        assert!(storage.ensure_file_length(0, 4).is_err());
+        assert!(storage.remove_file(0, &path).is_err());
+        assert!(storage.remove_directory_if_empty(root).is_err());
+        assert!(storage.pwrite_all(0, 0, b"new").is_err());
+        assert!(source.failed());
+        assert_eq!(fs::read(&path)?, b"abc");
+        let source = seed(root, &[entry("data.dat", b"abc")])?.context("Expected valid seed")?;
+        fs::remove_file(&path)?;
+        let storage = Storage(Mutex::new(Some(source)));
+        assert!(storage.ensure_file_length(0, 3).is_err());
+        assert!(storage.pread_exact(0, 0, &mut [0; 3]).is_err());
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_before_and_after_hashing_prevents_activation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("data.dat"), b"abc")?;
+        let cancel = AtomicBool::new(false);
+        let control = Control {
+            cancel: &cancel,
+            progress: &|done, total| {
+                assert_eq!((done, total), (1, 1));
+                cancel.store(true, Ordering::Relaxed);
+            },
+        };
+        let files = [entry("data.dat", b"abc")];
+        assert!(validate(root, &files, &control).is_err());
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(validate(root, &files, &control).is_err());
+        Ok(())
+    }
+}
