@@ -6,9 +6,11 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 pub mod allow;
+pub mod installation;
 pub mod manifest;
 pub mod packs;
 pub mod play;
+mod preferences;
 pub mod proxy_install;
 pub mod repair;
 pub mod scan;

@@ -1,14 +1,10 @@
 //! Shared transfer limits for the launcher and CLI. Use a private per-user
 //! config directory. Reads never create files and invalid data is preserved.
 
-use anyhow::{Context, Result, ensure};
+use crate::preferences;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::{self, File},
-    io::{ErrorKind, Read, Write},
-    path::{Component, Path, PathBuf},
-};
-use tempfile::NamedTempFile;
+use std::path::Path;
 
 pub const MAX_MB_PER_SEC: u32 = 10_000;
 pub const MAX_CONNECTIONS: u16 = 1_000;
@@ -52,101 +48,27 @@ impl Settings {
     }
 }
 
-fn absolute(path: &Path) -> Result<PathBuf> {
-    ensure!(
-        !path.components().any(|part| part == Component::ParentDir),
-        "Invalid transfer settings path"
-    );
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("Missing transfer settings filename")?;
-    crate::manifest::validate_path(name)?;
-    Ok(std::path::absolute(path)?)
-}
-
-// Inspect ancestors first, including dangling symlinks and Windows junctions.
-// Limit the actual read even if the file changes after the metadata check.
-fn read(path: &Path) -> Result<Option<Settings>> {
-    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        let meta = match fs::symlink_metadata(part) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            ensure!(
-                meta.file_attributes() & 0x400 == 0,
-                "Transfer settings path contains a reparse point"
-            );
-        }
-        ensure!(!meta.is_symlink(), "Transfer settings path contains a link");
-        if part == path {
-            ensure!(meta.is_file(), "Expected a regular transfer settings file");
-            ensure!(
-                meta.len() <= MAX_JSON_BYTES,
-                "Transfer settings file is too large"
-            );
-        } else {
-            ensure!(meta.is_dir(), "Expected a transfer settings directory");
-        }
+impl preferences::Preference for Settings {
+    const MAX_BYTES: u64 = MAX_JSON_BYTES;
+    fn validate(&self) -> Result<()> {
+        Settings::validate(self)
     }
-    let file = File::open(path)?;
-    #[cfg(windows)]
-    let links = winapi_util::file::information(&file)?.number_of_links();
-    #[cfg(unix)]
-    let links = std::os::unix::fs::MetadataExt::nlink(&file.metadata()?);
-    #[cfg(any(windows, unix))]
-    ensure!(links == 1, "Transfer settings file has multiple hard links");
-    let mut bytes = Vec::new();
-    file.take(MAX_JSON_BYTES + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_JSON_BYTES,
-        "Transfer settings file is too large"
-    );
-    let settings: Settings =
-        serde_json::from_slice(&bytes).context("Invalid transfer settings file")?;
-    settings.validate()?;
-    Ok(Some(settings))
 }
 
 /// Return defaults only when no settings file exists.
 pub fn load(path: &Path) -> Result<Settings> {
-    Ok(read(&absolute(path)?)?.unwrap_or_default())
+    Ok(preferences::load(path)?.unwrap_or_default())
 }
 
 /// Atomically publish validated settings through a sibling temporary file.
-/// Refuse to replace malformed settings or a file changed while staging.
 pub fn save(path: &Path, settings: Settings) -> Result<()> {
-    settings.validate()?;
-    let path = absolute(path)?;
-    let previous = read(&path)?;
-    let parent = path
-        .parent()
-        .context("Missing transfer settings directory")?;
-    fs::create_dir_all(parent)?;
-    crate::space::existing_directory(parent)?;
-    let mut temp = NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temp, &settings)?;
-    temp.write_all(b"\n")?;
-    temp.as_file().sync_all()?;
-    ensure!(
-        read(&path)? == previous,
-        "Transfer settings changed while saving"
-    );
-    if previous.is_some() {
-        temp.persist(&path)?;
-    } else {
-        temp.persist_noclobber(&path)?;
-    }
-    Ok(())
+    preferences::save(path, &settings)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn decimal_rates_and_connection_bounds() {
