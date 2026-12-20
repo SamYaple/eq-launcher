@@ -13,7 +13,7 @@ use std::{
     io::{BufRead, BufReader, Read},
     net::{Ipv4Addr, SocketAddrV4},
     path::{Component, Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
 };
 
 #[cfg(test)]
@@ -406,16 +406,8 @@ pub fn inspect(exe: &Path, target: &Path) -> Result<Settings> {
 }
 
 fn command(exe: &Executable) -> Result<Command> {
-    let mut cmd = Command::new(exe.path());
-    cmd.current_dir(exe.path().parent().context("Missing proxy directory.")?)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    let mut cmd = crate::independent_command(exe.path());
+    cmd.current_dir(exe.path().parent().context("Missing proxy directory.")?);
     Ok(cmd)
 }
 

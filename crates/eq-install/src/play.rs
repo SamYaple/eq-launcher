@@ -137,7 +137,7 @@ impl Plan {
         self.native
     }
     fn command(&self) -> Command {
-        let mut cmd = Command::new(self.executable());
+        let mut cmd = crate::independent_command(self.executable());
         cmd.args(self.args()).current_dir(self.root());
         for key in [
             "EQ_ACCOUNT",

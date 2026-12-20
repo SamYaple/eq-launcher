@@ -137,7 +137,7 @@ builds may lack these modes. The launcher never supplies login credentials.
    ready in the proxy dialog. Original EQ requires a matching loopback
    endpoint in `eqhost.txt`. Rust receives the local host and port for its
    P99 preset. The player confirms readiness because the proxy has no
-   external readiness signal. Closing the launcher leaves the proxy running.
+   external readiness signal. Closing the launcher leaves the game and proxy running.
 4. **Launch EQ** starts the chosen client immediately. Keep both
    directories trusted and free from concurrent changes. Never patch an
    active game. The launcher tracks its own child processes only.

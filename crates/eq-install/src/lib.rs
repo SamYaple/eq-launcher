@@ -19,6 +19,29 @@ pub mod sso;
 pub mod titanium;
 pub mod transfers;
 
+/// Child handles are for observing exit while the launcher is open. Closing
+/// the launcher must leave the game and proxy running independently.
+fn independent_command(exe: &Path) -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
 /// Per-user settings shared by the desktop and command-line tools.
 pub fn config_dir() -> Result<std::path::PathBuf> {
     use std::path::PathBuf;
