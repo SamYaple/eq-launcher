@@ -1,0 +1,327 @@
+//! Download-only prototype for trusted private v1 repair torrents.
+//!
+//! Call from a dedicated synchronous worker. Before calling, verify the SHA-256
+//! pin of the complete metainfo and the manifest's repair eligibility rules.
+//! Supply a fresh private staging directory, never the game or a donor. Discard
+//! it on error, and recheck each payload SHA-256 before publication.
+mod storage;
+#[cfg(test)]
+mod tests;
+
+use anyhow::{Context, Result, ensure};
+use librqbit::{
+    AddTorrent, AddTorrentOptions, Session, SessionOptions, limits::LimitsConfig,
+    storage::StorageFactoryExt, torrent_from_bytes,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU32,
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_connections: u16,
+    pub max_download_mb_per_sec: u32,
+}
+
+fn options(limits: Limits) -> Result<SessionOptions> {
+    ensure!(
+        (1..=1000).contains(&limits.max_connections),
+        "Invalid peer limit"
+    );
+    let bps = limits
+        .max_download_mb_per_sec
+        .checked_mul(1_000_000)
+        .context("Torrent download limit exceeds 4294 MB/s")?;
+    Ok(SessionOptions {
+        dht: None,
+        listen: None,
+        disable_local_service_discovery: true,
+        disable_trackers: true,
+        disable_upload: true,
+        ipv4_only: true,
+        peer_limit: Some(limits.max_connections.into()),
+        ratelimits: LimitsConfig {
+            download_bps: NonZeroU32::new(bps),
+            upload_bps: None,
+        },
+        ..Default::default()
+    })
+}
+
+fn component(name: &str) -> Result<()> {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_lowercase();
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 255
+            && !name.ends_with(['.', ' '])
+            && !name.starts_with('.')
+            && name
+                .bytes()
+                .all(|b| (b' '..=b'~').contains(&b) && !b"<>:\"/\\|?*~".contains(&b))
+            && !matches!(
+                stem.as_str(),
+                "con" | "prn" | "nul" | "aux" | "conin$" | "conout$"
+            )
+            && !["com", "lpt"].iter().any(|p| stem
+                .strip_prefix(p)
+                .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())),
+        "Unsupported repair path"
+    );
+    Ok(())
+}
+
+struct Selection {
+    paths: HashMap<usize, PathBuf>,
+    sizes: HashMap<usize, u64>,
+    total: usize,
+}
+
+fn select(bytes: &[u8], files: &[(&str, u64)], stage: &Path) -> Result<Selection> {
+    ensure!(
+        !files.is_empty() && bytes.len() <= 16 << 20,
+        "Empty selection or oversized metainfo"
+    );
+    let torrent = torrent_from_bytes(bytes).context("Invalid metainfo")?;
+    let info = torrent.info.data;
+    ensure!(
+        torrent.announce.is_none()
+            && torrent.announce_list.is_empty()
+            && info.private
+            && info.name.as_ref().map(|v| v.0) == Some(&b"eq-repair"[..])
+            && info.attr.is_none()
+            && info.symlink_path.is_none()
+            && info.length.is_none(),
+        "Expected a trackerless, private eq-repair torrent"
+    );
+    ensure!(
+        info.piece_length.is_power_of_two() && (16384..=4194304).contains(&info.piece_length),
+        "Unsupported piece length"
+    );
+    let entries = info
+        .files
+        .as_ref()
+        .context("Expected multiple-file torrent")?;
+    ensure!(
+        entries.len() <= 100_000 && files.len() <= entries.len(),
+        "Unexpected file count"
+    );
+    let mut wanted: HashMap<_, _> = files.iter().copied().collect();
+    ensure!(wanted.len() == files.len(), "Repeated file selection");
+    let mut paths = HashMap::new();
+    let mut sizes = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut directories = HashMap::new();
+    let mut length = 0u64;
+    let mut total = 0u64;
+    for (id, f) in entries.iter().enumerate() {
+        ensure!(
+            f.attr.is_none() && f.symlink_path.is_none() && (1..=32).contains(&f.path.len()),
+            "Unsupported file attributes"
+        );
+        length = length
+            .checked_add(f.length)
+            .context("Torrent length overflow")?;
+        let mut path = String::new();
+        for part in &f.path {
+            let value = std::str::from_utf8(part.0)?;
+            component(value)?;
+            if !path.is_empty() {
+                let key = path.to_ascii_lowercase();
+                ensure!(
+                    !seen.contains(&key)
+                        && directories.entry(key).or_insert_with(|| path.clone()) == &path,
+                    "Directory collision"
+                );
+                path.push('/');
+            }
+            path.push_str(value);
+            ensure!(path.len() <= 4096, "Excessive path length");
+        }
+        let key = path.to_ascii_lowercase();
+        ensure!(
+            !directories.contains_key(&key) && seen.insert(key),
+            "Path collision"
+        );
+        if let Some(size) = wanted.remove(path.as_str()) {
+            ensure!(size == f.length, "Selected length mismatch");
+            total += size;
+            sizes.insert(id, size);
+            paths.insert(id, stage.join(path));
+        }
+    }
+    ensure!(wanted.is_empty(), "File absent from torrent");
+    ensure!(
+        length > 0 && length.div_ceil(info.piece_length.into()) * 20 == info.pieces.0.len() as u64,
+        "Unexpected piece count"
+    );
+    info.validate()?;
+    Ok(Selection {
+        paths,
+        sizes,
+        total: total.try_into()?,
+    })
+}
+
+fn check_stage(stage: &Path) -> Result<()> {
+    ensure!(
+        stage.is_absolute() && !stage.components().any(|c| c == Component::ParentDir),
+        "Choose an absolute staging directory"
+    );
+    for dir in stage.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let meta = fs::symlink_metadata(dir)?;
+        ensure!(
+            meta.is_dir() && !meta.is_symlink(),
+            "Linked staging directory"
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                meta.file_attributes() & 0x400 == 0,
+                "Redirected staging directory"
+            );
+        }
+    }
+    ensure!(
+        fs::read_dir(stage)?.next().is_none(),
+        "Staging directory must be empty"
+    );
+    Ok(())
+}
+
+fn active(cancel: &AtomicBool) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Torrent cancelled");
+    Ok(())
+}
+
+/// Stages only explicitly selected files, reporting verified selected bytes.
+/// Synthetic prototype restricted to fixed IPv4 loopback seeds. No seeding.
+pub fn download(
+    metainfo: &[u8],
+    files: &[(&str, u64)],
+    peers: &[SocketAddr],
+    stage: &Path,
+    limits: Limits,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(usize, usize),
+) -> Result<()> {
+    active(cancel)?;
+    ensure!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "Call on a dedicated worker thread"
+    );
+    ensure!(
+        !peers.is_empty()
+            && peers.len() <= 1000
+            && peers
+                .iter()
+                .all(|p| p.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) && p.port() != 0),
+        "Prototype permits only explicit loopback peers"
+    );
+    let opts = options(limits)?;
+    check_stage(stage)?;
+    let selection = select(metainfo, files, stage)?;
+    let total = selection.total;
+    progress(0, total);
+    active(cancel)?;
+    for path in selection.paths.values() {
+        active(cancel)?;
+        fs::create_dir_all(path.parent().context("Missing stage parent")?)?;
+        File::create_new(path)?;
+    }
+    if total == 0 {
+        return Ok(());
+    }
+    let paths = Arc::new(selection.paths);
+    let mut ids = selection
+        .sizes
+        .iter()
+        .filter_map(|(&i, &len)| (len != 0).then_some(i))
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    let add = AddTorrentOptions {
+        only_files: Some(ids),
+        initial_peers: Some(peers.to_vec()),
+        disable_trackers: true,
+        storage_factory: Some(storage::Selected(paths.clone()).boxed()),
+        ..Default::default()
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let session = Session::new_with_opts(stage.to_owned(), opts).await?;
+        let result = async {
+            active(cancel)?;
+            let handle = session
+                .add_torrent(AddTorrent::from_bytes(metainfo.to_vec()), Some(add))
+                .await?
+                .into_handle()
+                .context("Missing torrent handle")?;
+            let mut last = 0;
+            let mut changed = Instant::now();
+            loop {
+                active(cancel)?;
+                let stats = handle.stats();
+                ensure!(stats.uploaded_bytes == 0, "Unexpected upload");
+                if let Some(e) = stats.error {
+                    anyhow::bail!("Torrent failed: {e}");
+                }
+                let verified: u64 = selection
+                    .sizes
+                    .iter()
+                    .map(|(&i, &len)| stats.file_progress.get(i).copied().unwrap_or(0).min(len))
+                    .sum();
+                // The last piece can finish before the library has updated
+                // per-file counters. Completion covers selected pieces only.
+                let done = if stats.finished {
+                    total
+                } else {
+                    usize::try_from(verified)?
+                };
+                if done > last {
+                    progress(done, total);
+                    active(cancel)?;
+                    last = done;
+                    changed = Instant::now();
+                }
+                if stats.finished {
+                    return Ok(());
+                }
+                ensure!(
+                    changed.elapsed() < Duration::from_secs(45),
+                    "No verified progress from approved peers"
+                );
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+        }
+        .await;
+        session.stop().await;
+        result
+    })?;
+    drop(runtime);
+    active(cancel)?;
+    for (id, path) in paths.iter() {
+        let meta = fs::symlink_metadata(path)?;
+        ensure!(
+            meta.is_file() && meta.len() == selection.sizes[id],
+            "Staged size mismatch"
+        );
+    }
+    Ok(())
+}

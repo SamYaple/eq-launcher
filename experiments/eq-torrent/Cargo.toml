@@ -1,0 +1,20 @@
+[package]
+name = "eq-torrent"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls", "disable-upload"] }
+librqbit-core = { version = "=9.1.0", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+[dev-dependencies]
+sha1 = "0.10"
+tempfile = "3"
+
+[profile.dev]
+debug = 0

@@ -1,0 +1,363 @@
+use super::*;
+use sha1::{Digest, Sha1};
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    thread,
+};
+
+const PIECE: usize = 16 * 1024;
+const LIMITS: Limits = Limits {
+    max_connections: 50,
+    max_download_mb_per_sec: 60,
+};
+const TARGET: &str = "maps/example.dds";
+
+fn fixture() -> (Vec<u8>, Vec<u8>) {
+    // Piece 0 belongs entirely to the first file. Pieces 1 and 2 overlap
+    // the wanted file. Piece 3 belongs entirely to the final file.
+    let data: Vec<u8> = (0..PIECE * 4).map(|i| (i % 239) as u8).collect();
+    let mut b=format!("d4:infod5:filesld6:lengthi{}e4:pathl5:a.dateed6:lengthi{}e4:pathl4:maps11:example.ddseed6:lengthi{}e4:pathl5:z.dateee4:name9:eq-repair12:piece lengthi{PIECE}e6:pieces80:",PIECE+5,PIECE,2*PIECE-5).into_bytes();
+    for piece in data.chunks(PIECE) {
+        b.extend_from_slice(&Sha1::digest(piece));
+    }
+    b.extend_from_slice(b"7:privatei1eee");
+    (b, data)
+}
+
+fn accept(listener: &TcpListener) -> Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    let start = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(false)?;
+                return Ok(socket);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && start.elapsed() < Duration::from_secs(5) =>
+            {
+                thread::sleep(Duration::from_millis(15))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn exchange(socket: &mut TcpStream, hash: [u8; 20], pex: Option<u16>) -> Result<()> {
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut hs = [0u8; 68];
+    socket.read_exact(&mut hs)?;
+    assert_eq!(&hs[..20], b"\x13BitTorrent protocol");
+    assert_eq!(&hs[28..48], &hash);
+    hs[20..28].fill(0);
+    if pex.is_some() {
+        hs[25] = 16;
+    }
+    hs[48..].fill(12);
+    socket.write_all(&hs)?;
+    socket.write_all(&[0, 0, 0, 2, 5, 0xf0, 0, 0, 0, 1, 1])?;
+    if let Some(port) = pex {
+        // Advise a second (synthetic, also loopback) peer through BEP 11.
+        // A private torrent must not contact it, even when slots are free.
+        let hello = b"\x14\x00d1:md6:ut_pexi1eee";
+        let mut referral = b"\x14\x01d5:added6:\x7f\x00\x00\x01".to_vec();
+        referral.extend_from_slice(&port.to_be_bytes());
+        referral.push(b'e');
+        for body in [hello.as_slice(), &referral] {
+            socket.write_all(&(body.len() as u32).to_be_bytes())?;
+            socket.write_all(body)?;
+        }
+    }
+    Ok(())
+}
+
+fn message(socket: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut len = [0; 4];
+    socket.read_exact(&mut len)?;
+    let n = u32::from_be_bytes(len) as usize;
+    ensure!(n <= PIECE + 32, "oversized frame");
+    let mut msg = vec![0; n];
+    socket.read_exact(&mut msg)?;
+    ensure!(
+        !matches!(msg.first(), Some(4 | 5 | 7)),
+        "client advertised or sent a piece"
+    );
+    ensure!(!msg.starts_with(&[20, 1]), "client sent peer exchange data");
+    Ok(msg)
+}
+
+fn send_piece(socket: &mut TcpStream, request: &[u8], data: &[u8]) -> Result<usize> {
+    assert_eq!(request.len(), 13);
+    let word = |i| u32::from_be_bytes(request[i..i + 4].try_into().unwrap()) as usize;
+    let (id, start, len) = (word(1), word(5), word(9));
+    assert!([1, 2].contains(&id), "unselected piece requested: {id}");
+    assert_eq!((start, len), (0, PIECE));
+    let mut response = ((len + 9) as u32).to_be_bytes().to_vec();
+    response.push(7);
+    response.extend_from_slice(&request[1..9]);
+    response.extend_from_slice(&data[id * PIECE..(id + 1) * PIECE]);
+    socket.write_all(&response)?;
+    Ok(id)
+}
+
+fn local_seed() -> Result<(TcpListener, SocketAddr)> {
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let peer = socket.local_addr()?;
+    Ok((socket, peer))
+}
+
+#[test]
+fn selected_cross_file_pieces_only() -> Result<()> {
+    let (torrent, data) = fixture();
+    let hash = Sha1::digest(&torrent[7..torrent.len() - 1]).into();
+    let (listener, peer) = local_seed()?;
+    let temp = tempfile::tempdir()?;
+    let dest = temp.path().canonicalize()?;
+    let stop = AtomicBool::new(false);
+    let events = std::cell::RefCell::new(Vec::new());
+    let (referred, address) = local_seed()?;
+    thread::scope(|s| -> Result<()> {
+        let server = s.spawn(|| -> Result<()> {
+            let mut socket = accept(&listener)?;
+            exchange(&mut socket, hash, Some(address.port()))?;
+            let mut requested = HashSet::new();
+            while requested.len() < 2 {
+                let msg = message(&mut socket)?;
+                if msg.first() == Some(&6) {
+                    requested.insert(send_piece(&mut socket, &msg, &data)?);
+                }
+            }
+            Ok(())
+        });
+        let outcome = download(
+            &torrent,
+            &[(TARGET, PIECE as u64)],
+            &[peer],
+            &dest,
+            LIMITS,
+            &stop,
+            &|a, b| events.borrow_mut().push((a, b)),
+        );
+        outcome?;
+        server.join().unwrap()
+    })?;
+    referred.set_nonblocking(true)?;
+    assert_eq!(
+        referred.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        fs::read(dest.join(TARGET))?,
+        &data[PIECE + 5..2 * PIECE + 5]
+    );
+    assert_eq!(fs::read_dir(&dest)?.count(), 1);
+    assert!(!dest.join("a.dat").exists() && !dest.join("z.dat").exists());
+    assert_eq!(events.borrow().first(), Some(&(0, PIECE)));
+    assert_eq!(events.borrow().last(), Some(&(PIECE, PIECE)));
+    Ok(())
+}
+
+#[test]
+fn reject_piece_request_during_download_and_cancel() -> Result<()> {
+    let (torrent, data) = fixture();
+    let hash = Sha1::digest(&torrent[7..torrent.len() - 1]).into();
+    let (listener, peer) = local_seed()?;
+    let temp = tempfile::tempdir()?;
+    let dest = temp.path().canonicalize()?;
+    let stop = AtomicBool::new(false);
+    let partial = AtomicBool::new(false);
+    thread::scope(|s| -> Result<()> {
+        let server = s.spawn(|| -> Result<()> {
+            struct Stop<'a>(&'a AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed)
+                }
+            }
+            let _cancel = Stop(&stop);
+            let mut socket = accept(&listener)?;
+            exchange(&mut socket, hash, None)?;
+            let request = loop {
+                let msg = message(&mut socket)?;
+                if msg.first() == Some(&6) {
+                    break msg;
+                }
+            };
+            send_piece(&mut socket, &request, &data)?;
+            let start = Instant::now();
+            while !partial.load(Ordering::Relaxed) {
+                ensure!(
+                    start.elapsed() < Duration::from_secs(6),
+                    "First piece was not verified"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            // Ask for the verified piece while the other is still outstanding.
+            socket.write_all(&[0, 0, 0, 1, 2, 0, 0, 0, 13])?;
+            socket.write_all(&request)?;
+            loop {
+                match message(&mut socket) {
+                    Ok(_) => continue,
+                    Err(e)
+                        if e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                            matches!(
+                                io.kind(),
+                                std::io::ErrorKind::UnexpectedEof
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                            )
+                        }) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        });
+        let outcome = download(
+            &torrent,
+            &[(TARGET, PIECE as u64)],
+            &[peer],
+            &dest,
+            LIMITS,
+            &stop,
+            &|done, total| {
+                if done > 0 && done < total {
+                    partial.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        server.join().unwrap()?;
+        assert!(outcome.unwrap_err().to_string().contains("cancelled"));
+        Ok(())
+    })
+}
+
+#[test]
+fn restrictive_transport_and_checked_rate_limits() -> Result<()> {
+    let opts = options(LIMITS)?;
+    assert!(opts.disable_upload && opts.disable_trackers && opts.disable_local_service_discovery);
+    assert!(opts.listen.is_none() && opts.dht.is_none() && opts.persistence.is_none());
+    assert_eq!(opts.peer_limit, Some(50));
+    assert_eq!(opts.ratelimits.download_bps, NonZeroU32::new(60_000_000));
+    assert!(
+        options(Limits {
+            max_connections: 0,
+            ..LIMITS
+        })
+        .is_err()
+    );
+    assert!(
+        options(Limits {
+            max_download_mb_per_sec: 4295,
+            ..LIMITS
+        })
+        .is_err()
+    );
+    assert!(
+        options(Limits {
+            max_download_mb_per_sec: 0,
+            ..LIMITS
+        })?
+        .ratelimits
+        .download_bps
+        .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn reject_invalid_input_before_writing_or_connecting() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dest = temp.path().canonicalize()?;
+    let (torrent, _) = fixture();
+    let mut public = torrent.clone();
+    let flag = public.len() - 4;
+    public[flag] = b'0';
+    let mut bad = torrent.clone();
+    let index = bad.windows(4).position(|s| s == b"maps").unwrap();
+    bad[index..index + 4].copy_from_slice(b"../x");
+    let wanted = (TARGET, PIECE as u64);
+    let stop = AtomicBool::new(false);
+    let (listener, peer) = local_seed()?;
+    let fetch = |meta: &[u8], files: &[(&str, u64)], addr| {
+        download(meta, files, &[addr], &dest, LIMITS, &stop, &|_, _| {})
+    };
+    assert!(fetch(&public, &[wanted], peer).is_err());
+    assert!(fetch(&bad, &[wanted], peer).is_err());
+    assert!(fetch(&torrent, &[wanted, wanted], peer).is_err());
+    assert!(fetch(&torrent, &[("absent", 1)], peer).is_err());
+    assert!(fetch(&torrent, &[(TARGET, 0)], peer).is_err());
+    assert!(fetch(&torrent, &[wanted], SocketAddr::from(([0, 0, 0, 0], 42))).is_err());
+    stop.store(true, Ordering::Relaxed);
+    assert!(fetch(&torrent, &[wanted], peer).is_err());
+    assert_eq!(fs::read_dir(&dest)?.count(), 0);
+    stop.store(false, Ordering::Relaxed);
+    fs::write(dest.join("existing"), b"unchanged")?;
+    assert!(fetch(&torrent, &[wanted], peer).is_err());
+    assert_eq!(fs::read(dest.join("existing"))?, b"unchanged");
+    listener.set_nonblocking(true)?;
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[test]
+fn one_connection_limit_holds_while_peer_is_busy() -> Result<()> {
+    let (torrent, _) = fixture();
+    let temp = tempfile::tempdir()?;
+    let stage = temp.path().canonicalize()?;
+    let (first, a) = local_seed()?;
+    let (second, b) = local_seed()?;
+    first.set_nonblocking(true)?;
+    second.set_nonblocking(true)?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|s| -> Result<()> {
+        let transfer = s.spawn(|| {
+            download(
+                &torrent,
+                &[(TARGET, PIECE as u64)],
+                &[a, b],
+                &stage,
+                Limits {
+                    max_connections: 1,
+                    ..LIMITS
+                },
+                &stop,
+                &|_, _| {},
+            )
+        });
+        let start = Instant::now();
+        let mut held = Vec::new();
+        while start.elapsed() < Duration::from_secs(5) && held.is_empty() {
+            for listener in [&first, &second] {
+                if let Ok((socket, _)) = listener.accept() {
+                    held.push(socket);
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(300));
+        for listener in [&first, &second] {
+            if let Ok((socket, _)) = listener.accept() {
+                held.push(socket);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(
+            transfer
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        assert_eq!(held.len(), 1);
+        Ok(())
+    })
+}
