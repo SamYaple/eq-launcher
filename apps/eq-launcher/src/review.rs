@@ -1,5 +1,5 @@
 //! Local overrides change the review list, never the scanner's evidence.
-use crate::view::{GOLD, MINT, MUTED, state};
+use crate::view::{GOLD, MINT, MUTED, choice, state};
 use anyhow::Result;
 use eframe::egui::{self, RichText, Ui};
 use eq_install::{Entry, Finding, Report, Selection, State, allow::Rules};
@@ -110,15 +110,14 @@ impl Review {
                 (Tab::Allowed, "Allowed", allowed.len()),
                 (Tab::Verified, "Verified", verified.len()),
             ] {
-                if ui
-                    .selectable_value(&mut self.tab, tab, format!("{name}  {count}"))
-                    .changed()
-                {
+                let selected = self.tab == tab;
+                if choice(ui, selected, format!("{name}  {count}")).clicked() && !selected {
+                    self.tab = tab;
                     self.indices.clear();
                     self.message = None;
                 }
             }
-            ui.colored_label(MUTED, format!("{outside} outside selection"));
+            ui.colored_label(MUTED, format!("Outside selection: {outside}"));
         });
         if let Err(e) = &self.rules {
             ui.colored_label(GOLD, format!("Local allowances unavailable. {e:#}"));
@@ -220,13 +219,13 @@ impl Review {
                                 ui.strong(&f.path);
                                 if let Some(e) = details {
                                     ui.label(format!(
-                                        "Expected · {} bytes · {}",
+                                        "Expected: {} bytes · {}",
                                         e.size, e.component
                                     ));
                                     ui.monospace(&e.sha256);
                                 }
                                 if let Some(a) = &f.actual {
-                                    ui.label(format!("Installed · {} bytes", a.size));
+                                    ui.label(format!("Installed: {} bytes", a.size));
                                     ui.monospace(&a.sha256);
                                 }
                             });
