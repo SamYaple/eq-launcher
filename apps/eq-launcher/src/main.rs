@@ -112,6 +112,7 @@ struct Catalog {
     bytes: Vec<u8>,
     name: String,
     profiles: Vec<String>,
+    profile_labels: std::collections::BTreeMap<String, String>,
     profile: String,
     single_graphics: bool,
     installed_profile: Option<titanium::profile::Profile>,
@@ -153,6 +154,7 @@ impl Catalog {
         let (options, extras) = Self::profile_options(&bytes, &profile)?;
         let single_graphics = manifest::single_graphics(&bytes, &profile)?;
         let mut catalog = Self {
+            profile_labels: manifest::profile_labels(&bytes)?,
             bytes,
             name,
             profiles,
@@ -189,6 +191,7 @@ impl Catalog {
             bytes: Vec::new(),
             name: String::new(),
             profiles: vec![],
+            profile_labels: Default::default(),
             profile: String::new(),
             single_graphics: false,
             installed_profile: None,
@@ -219,12 +222,53 @@ impl Catalog {
         let extras = self.extras.iter().cloned().collect::<Vec<_>>();
         let mut selection = self.selection()?;
         let originals = manifest::texture_changes(&self.bytes, &self.profile, &extras)?;
+        let mut cache = std::collections::BTreeMap::new();
+        // The first (native) profile owns downloadable pack files. Titanium
+        // switches use those same bytes and must never stage them over stock.
+        if self.name == torrents::NAME
+            && let Some(id) = self
+                .options
+                .iter()
+                .find(|o| o.graphics && self.extras.contains(&o.id))
+                .and_then(|o| o.id.strip_prefix("legacy-"))
+        {
+            let native = manifest::resolve(&self.bytes, &self.profiles[0], &[id.into()])?;
+            for file in native
+                .files
+                .into_iter()
+                .filter(|entry| entry.component == id)
+            {
+                ensure!(
+                    file.kind == Kind::Skin
+                        && file.path.starts_with(&format!("graphics/packs/{id}/")),
+                    "Expected a separate graphics pack"
+                );
+                cache.insert(file.path.clone(), file);
+            }
+            for change in &originals {
+                let active = &change.desired;
+                if *active != change.original {
+                    let path = format!("graphics/packs/{id}/{}", active.path);
+                    ensure!(
+                        cache
+                            .get(&path)
+                            .is_some_and(|f| f.size == active.size && f.sha256 == active.sha256),
+                        "The graphics pack does not match the selected Titanium files"
+                    );
+                }
+            }
+        }
         for change in originals {
             let index = selection
                 .files
                 .binary_search_by(|f| f.path.cmp(&change.original.path))
                 .map_err(|_| anyhow::anyhow!("Missing original texture in selection"))?;
             selection.files[index] = change.original;
+        }
+        if !cache.is_empty() {
+            selection.excluded.retain(|p| !cache.contains_key(p));
+            selection.files.extend(cache.into_values());
+            selection.files.sort_by(|a, b| a.path.cmp(&b.path));
         }
         Ok(selection)
     }
@@ -290,7 +334,8 @@ impl Catalog {
                     });
                 } else {
                     for name in &self.profiles {
-                        if choice(ui, profile == *name, name.as_str()).clicked() {
+                        let label = self.profile_labels.get(name).unwrap_or(name);
+                        if choice(ui, profile == *name, label.as_str()).clicked() {
                             profile = name.clone();
                         }
                     }
@@ -785,7 +830,7 @@ impl Launcher {
         let original =
             self.catalog.single_graphics && self.catalog.options.iter().any(|item| item.graphics);
         if original {
-            ui.label("Repair adds missing stock files. Clear graphics to restore originals.");
+            ui.label("Install the pack, then preview the switch. Clear the selection to restore originals.");
         }
         ui.horizontal_wrapped(|ui| {
             let ready = self.target.is_some() && self.catalog.conflict.is_none();
@@ -795,7 +840,7 @@ impl Launcher {
             let packs = self.catalog.name == torrents::NAME
                 && self.catalog.options.iter().any(|o| {
                     self.catalog.extras.contains(&o.id)
-                        && o.publisher.as_ref().is_some_and(|p| !p.archives.is_empty())
+                        && o.publisher.as_ref().is_some_and(|p| p.downloadable())
                 });
             if let Some(bundle) = &self.bundle {
                 let bundle = bundle.clone();

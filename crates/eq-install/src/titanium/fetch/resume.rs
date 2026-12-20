@@ -114,6 +114,66 @@ pub(in crate::titanium) fn review(parent: &Path) -> Result<Option<Record>> {
     })
 }
 
+// Keep identity handles only while the separate discard dialog is open.
+// Normal transfers need to be free to replace their own checkpoint.
+#[derive(Debug)]
+pub(in crate::titanium) struct Discard {
+    root: Root,
+    part: same_file::Handle,
+    marker: same_file::Handle,
+    record: Record,
+    modified: std::time::SystemTime,
+    pub(in crate::titanium) bytes: u64,
+}
+
+impl Discard {
+    pub(in crate::titanium) fn review(parent: &Path) -> Result<Self> {
+        let record = review(parent)?.context("No saved Titanium download in this folder")?;
+        let root = directory(parent)?;
+        let part = root.path.join(PART);
+        let meta = fs::symlink_metadata(&part)?;
+        let snapshot = Self {
+            part: same_file::Handle::from_path(part)?,
+            marker: same_file::Handle::from_path(root.path.join(RECEIPT))?,
+            root,
+            record,
+            modified: meta.modified()?,
+            bytes: meta.len(),
+        };
+        snapshot.check()?;
+        Ok(snapshot)
+    }
+
+    pub(in crate::titanium) fn path(&self) -> &Path {
+        &self.root.path
+    }
+
+    fn check(&self) -> Result<()> {
+        self.root.check()?;
+        let part = self.root.path.join(PART);
+        let marker = self.root.path.join(RECEIPT);
+        regular(&part)?;
+        let meta = fs::symlink_metadata(&part)?;
+        ensure!(
+            self.part == same_file::Handle::from_path(&part)?
+                && self.marker == same_file::Handle::from_path(&marker)?
+                && meta.len() == self.bytes
+                && meta.modified()? == self.modified
+                && preferences::load::<Record>(&marker)?.as_ref() == Some(&self.record),
+            "Saved download changed. Review it again."
+        );
+        Ok(())
+    }
+
+    pub(in crate::titanium) fn discard(self, parent: &Path) -> Result<()> {
+        // Check once more under the transfer lock. Never create a new cache.
+        let cache = Cache::open(parent, Some(&self.record))?;
+        self.check()?;
+        drop(self);
+        cache.finish(None)
+    }
+}
+
 struct Cache {
     root: Root,
     file: File,

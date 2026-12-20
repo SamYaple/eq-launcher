@@ -407,7 +407,11 @@ fn run_helper() -> Result<()> {
         );
     }
     drop(system);
-    let result = activate(&paths, &pins, restart);
+    activate_and_restart(&paths, &pins)
+}
+
+fn activate_and_restart(paths: &Layout, pins: &Pins) -> Result<()> {
+    let result = activate(paths, pins, restart);
     if result.is_err() && digest(&paths.current)? == pins.old {
         drop(command(&paths.current).spawn()?);
     }
@@ -433,6 +437,9 @@ pub(super) fn ready() {
         let _ = send_ack();
     }
 }
+
+#[cfg(test)]
+mod detached;
 
 #[cfg(test)]
 mod tests {

@@ -95,6 +95,39 @@ fn original_switches_graphics_and_can_return_to_stock_without_losing_maps() -> R
 }
 
 #[test]
+fn titanium_pack_download_selects_the_verified_cache_and_preserves_stock() -> Result<()> {
+    let mut doc: serde_json::Value = serde_json::from_slice(DEMO)?;
+    doc["profiles"][1]["label"] = "Titanium graphics".into();
+    let select = |doc: &serde_json::Value| -> Result<Selection> {
+        let mut catalog = Catalog::load(serde_json::to_vec(doc)?, torrents::NAME.into())?;
+        catalog.switch_profile("legacy".into())?;
+        catalog.extras.insert("legacy-bright".into());
+        catalog.repair_selection()
+    };
+    let plan = select(&doc)?;
+    assert_eq!(
+        plan.files
+            .iter()
+            .filter(|f| f.component == "bright")
+            .count(),
+        2
+    );
+    assert!(
+        plan.files
+            .iter()
+            .any(|f| f.path == "example.dds" && f.component == "base")
+    );
+    assert!(
+        plan.files
+            .iter()
+            .all(|f| !plan.excluded.contains(&f.path) && f.component != "dark")
+    );
+    doc["files"][3]["sha256"] = "b".repeat(64).into();
+    assert!(select(&doc).is_err());
+    Ok(())
+}
+
+#[test]
 fn native_accepts_multiple_packs_and_profile_switches_refresh_the_rule() -> Result<()> {
     let mut catalog = Catalog::load(DEMO.to_vec(), "demo".into())?;
     assert_eq!(catalog.profile, "native");

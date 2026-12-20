@@ -180,6 +180,70 @@ fn locked_and_changed_downloads_block_cleanup_and_network() -> Result<()> {
 }
 
 #[test]
+fn no_space_blocks_install_but_allows_reviewed_discard_only() -> Result<()> {
+    use crate::titanium::{Source, preview, review_archive_discard};
+    let tmp = tempfile::tempdir()?;
+    let parent = tmp.path().canonicalize()?;
+    let target = parent.join("new");
+    assert!(review_archive_discard(&target).is_err());
+    assert_eq!(parent.read_dir()?.count(), 0);
+    let saved = interrupted(&parent, b"abc")?;
+    let cache = parent.join(DIR);
+    fs::write(cache.join(PART), b"abcTAIL")?;
+    fs::write(cache.join("keep"), b"keep")?;
+    let marker = fs::read(cache.join(RECEIPT))?;
+    let token = crate::space::with_available(&[0], || {
+        let error = preview(&target, Source::Archive).unwrap_err();
+        assert!(error.to_string().contains("Insufficient disk space"));
+        review_archive_discard(&target)
+    })?;
+    assert_eq!(token.destination(), target);
+    assert_eq!(token.cache_directory(), cache.canonicalize()?);
+    assert_eq!(token.bytes(), 7);
+    assert_eq!(review(&parent)?, Some(saved));
+    assert_eq!(fs::read(cache.join(RECEIPT))?, marker);
+    assert_eq!(fs::read(cache.join(PART))?, b"abcTAIL");
+    token.discard()?;
+    assert!(review_archive_discard(&target).is_err());
+    assert!(!cache.join(PART).exists() && !cache.join(RECEIPT).exists());
+    assert_eq!(fs::read(cache.join("keep"))?, b"keep");
+    assert!(!target.exists());
+    Ok(())
+}
+
+#[test]
+fn discard_refuses_changed_target_cache_file_and_locked_transfer() -> Result<()> {
+    use crate::titanium::review_archive_discard;
+    let tmp = tempfile::tempdir()?;
+    let parent = tmp.path().canonicalize()?;
+    let target = parent.join("new");
+    let saved = interrupted(&parent, b"abc")?;
+    let part = parent.join(DIR).join(PART);
+    let review = || review_archive_discard(&target);
+    let stale = review()?;
+    fs::create_dir(&target)?;
+    assert!(stale.discard().is_err());
+    fs::remove_dir(&target)?;
+    let stale = review()?;
+    let owner = Cache::open(&parent, Some(&saved))?;
+    assert!(stale.discard().is_err());
+    drop(owner);
+    for file in [part.clone(), parent.join(DIR).join(RECEIPT)] {
+        let stale = review()?;
+        let original = file.with_extension("old");
+        fs::rename(&file, &original)?;
+        fs::copy(&original, &file)?;
+        assert!(stale.discard().is_err());
+        assert_eq!(fs::read(&file)?, fs::read(original)?);
+    }
+    let stale = review()?;
+    fs::write(&part, b"longer")?;
+    assert!(stale.discard().is_err());
+    assert_eq!(fs::read(&part)?, b"longer");
+    Ok(())
+}
+
+#[test]
 fn linked_files_and_broken_metadata_are_never_replaced() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let parent = tmp.path().canonicalize()?;

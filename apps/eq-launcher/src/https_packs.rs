@@ -1,4 +1,4 @@
-//! Missing-only publisher ZIPs. Use the same target checks, private staging,
+//! Missing-only publisher ZIPs and loose graphics files. Use the same target checks, private staging,
 //! and per-file integrity verification as the layered repair path.
 use crate::torrents::Bundle;
 use anyhow::{Context, Result, ensure};
@@ -10,7 +10,7 @@ use eq_install::{
     transfers::{self, Settings},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
 };
@@ -21,6 +21,7 @@ pub struct Preview {
     pub downloads: Vec<(String, u64)>,
     bundle: Bundle,
     batches: Vec<Batch>,
+    download_bytes: u64,
     settings: Settings,
     base: PathBuf,
     budgets: Vec<VolumeBudget>,
@@ -29,9 +30,37 @@ pub struct Preview {
 }
 
 #[derive(Debug)]
-struct Batch {
-    archive: Archive,
-    entries: Vec<Entry>,
+enum Batch {
+    Zip(Archive, Vec<Entry>),
+    File(String, Entry),
+}
+
+impl Batch {
+    fn entries(&self) -> &[Entry] {
+        match self {
+            Self::Zip(_, entries) => entries,
+            Self::File(_, entry) => std::slice::from_ref(entry),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            Self::Zip(archive, _) => archive.size,
+            Self::File(_, entry) => entry.size,
+        }
+    }
+
+    fn stage(&self, stage: &Path, settings: Settings, control: &Control<'_>) -> Result<()> {
+        match self {
+            Self::Zip(archive, entries) => {
+                eq_install::pack_download::stage(archive, entries, stage, settings, control)
+            }
+            Self::File(url, entry) => {
+                eq_install::pack_download::stage_file(url, entry, stage, settings, control)
+                    .with_context(|| format!("Cannot install {}", entry.path))
+            }
+        }
+    }
 }
 
 // Only separately installed packs. Stock maps, loose graphics and original
@@ -53,6 +82,7 @@ struct Scope {
     selected: Selection,
     available: Vec<Entry>,
     sources: HashMap<String, HashMap<String, Archive>>,
+    files: HashMap<String, String>,
 }
 
 fn scope(inventory: &crate::Catalog, selection: &Selection) -> Result<Scope> {
@@ -113,6 +143,7 @@ fn scope(inventory: &crate::Catalog, selection: &Selection) -> Result<Scope> {
     );
     selected.excluded.extend_from_slice(&selection.excluded);
     let mut available = Vec::new();
+    let mut files = HashMap::new();
     let mut sources: HashMap<String, HashMap<String, Archive>> = HashMap::new();
     for file in &selected.files {
         ensure!(
@@ -122,6 +153,16 @@ fn scope(inventory: &crate::Catalog, selection: &Selection) -> Result<Scope> {
         let Some(publisher) = &options[file.component.as_str()].publisher else {
             continue;
         };
+        if !publisher.files.is_empty() {
+            ensure!(publisher.archives.is_empty(), "Ambiguous publisher sources");
+            let source = publisher
+                .files
+                .get(&file.path)
+                .context("Missing signed graphics URL")?;
+            files.insert(file.path.clone(), source.clone());
+            available.push(file.clone());
+            continue;
+        }
         let folder = pack_folder(&file.path).context("Expected a named pack")?;
         let mut candidates = publisher
             .archives
@@ -141,7 +182,72 @@ fn scope(inventory: &crate::Catalog, selection: &Selection) -> Result<Scope> {
         selected,
         available,
         sources,
+        files,
     })
+}
+
+fn batches(scope: &Scope, additions: &[Entry]) -> Result<Vec<Batch>> {
+    let approved: HashMap<_, _> = scope
+        .available
+        .iter()
+        .map(|e| (e.path.as_str(), e))
+        .collect();
+    let mut batches: Vec<Batch> = Vec::new();
+    for file in additions {
+        ensure!(
+            approved.get(file.path.as_str()) == Some(&file),
+            "Unapproved publisher file"
+        );
+        if let Some(url) = scope.files.get(&file.path) {
+            batches.push(Batch::File(url.clone(), file.clone()));
+            continue;
+        }
+        let folder = pack_folder(&file.path).context("Unrecognized publisher path")?;
+        let archive = scope
+            .sources
+            .get(&file.component)
+            .and_then(|folders| folders.get(folder))
+            .context("Missing publisher archive")?;
+        let matched = batches.iter_mut().find_map(|batch| match batch {
+            Batch::Zip(source, entries)
+                if source == archive && entries[0].component == file.component =>
+            {
+                Some(entries)
+            }
+            _ => None,
+        });
+        if let Some(entries) = matched {
+            entries.push(file.clone());
+        } else {
+            batches.push(Batch::Zip(archive.clone(), vec![file.clone()]));
+        }
+    }
+    Ok(batches)
+}
+
+// One summary row per selected component. The detailed review still shows
+// each exact destination. Count each ZIP once and only missing loose files.
+fn summary(inventory: &crate::Catalog, batches: &[Batch]) -> Result<Vec<(String, u64)>> {
+    let mut grouped = BTreeMap::new();
+    for batch in batches {
+        let bytes = grouped
+            .entry(batch.entries()[0].component.as_str())
+            .or_insert(0u64);
+        *bytes = bytes
+            .checked_add(batch.size())
+            .context("Pack size overflow")?;
+    }
+    let downloads = inventory
+        .options
+        .iter()
+        .filter_map(|opt| {
+            grouped
+                .remove(opt.id.as_str())
+                .map(|size| (opt.label.clone(), size))
+        })
+        .collect();
+    ensure!(grouped.is_empty(), "Unknown publisher component");
+    Ok(downloads)
 }
 
 fn stage_base(plan: &torrent::Plan) -> Result<PathBuf> {
@@ -162,9 +268,9 @@ fn budget(
     pending: &[Batch],
     staged: u64,
 ) -> Result<Vec<VolumeBudget>> {
-    let Some(peak) = pending.iter().map(|b| b.archive.size).max() else {
+    if pending.is_empty() {
         return Ok(vec![]);
-    };
+    }
     let mut costs = space::Plan::default();
     for volume in plan.budgets() {
         let bytes = volume
@@ -182,11 +288,20 @@ fn budget(
             present,
         });
     }
-    costs.zip.push(Allocation {
-        directory: base.into(),
-        bytes: peak,
-        present: 0,
-    });
+    if let Some(peak) = pending
+        .iter()
+        .filter_map(|batch| match batch {
+            Batch::Zip(archive, _) => Some(archive.size),
+            Batch::File(..) => None,
+        })
+        .max()
+    {
+        costs.zip.push(Allocation {
+            directory: base.into(),
+            bytes: peak,
+            present: 0,
+        });
+    }
     space::check(&costs)
 }
 
@@ -208,34 +323,12 @@ pub fn preview(
         control,
         crate::review::repair_config(crate::review::config_path(), false)?.as_deref(),
     )?;
-    let mut batches: Vec<Batch> = Vec::new();
-    for file in plan.additions() {
-        let folder = pack_folder(&file.path).context("Unrecognized publisher path")?;
-        let archive = scope
-            .sources
-            .get(&file.component)
-            .and_then(|folders| folders.get(folder))
-            .context("Missing publisher archive")?;
-        if let Some(batch) = batches.iter_mut().find(|b| &b.archive == archive) {
-            batch.entries.push(file.clone());
-        } else {
-            batches.push(Batch {
-                archive: archive.clone(),
-                entries: vec![file.clone()],
-            });
-        }
-    }
-    let downloads = batches
+    let batches = batches(&scope, plan.additions())?;
+    let downloads = summary(&inventory, &batches)?;
+    let download_bytes = batches
         .iter()
-        .map(|b| {
-            let label = inventory
-                .options
-                .iter()
-                .find(|opt| opt.id == b.entries[0].component)
-                .map_or_else(|| b.archive.destination.clone(), |opt| opt.label.clone());
-            (label, b.archive.size)
-        })
-        .collect();
+        .try_fold(0u64, |total, batch| total.checked_add(batch.size()))
+        .context("Pack download size overflow")?;
     let base = stage_base(&plan)?;
     let (budgets, space_error) = match plan.space_error() {
         Some(message) => (vec![], Some(message.to_owned())),
@@ -250,7 +343,7 @@ pub fn preview(
         .map(|s| {
             s.replace(
                 "no matching torrent file",
-                "no unique verified HTTPS archive for this pack",
+                "no unique verified HTTPS source for this pack",
             )
             .replace("excluded from torrent repair", "excluded from HTTPS repair")
         })
@@ -265,6 +358,7 @@ pub fn preview(
         downloads,
         bundle,
         batches,
+        download_bytes,
         settings,
         base,
         budgets,
@@ -275,7 +369,7 @@ pub fn preview(
 
 impl Preview {
     pub fn download_bytes(&self) -> u64 {
-        self.batches.iter().map(|b| b.archive.size).sum()
+        self.download_bytes
     }
 
     pub fn budgets(&self) -> &[VolumeBudget] {
@@ -299,11 +393,7 @@ impl Preview {
         }
         ensure!(
             self.plan.replacements().is_empty()
-                && self
-                    .downloads
-                    .iter()
-                    .map(|(_, size)| *size)
-                    .eq(self.batches.iter().map(|b| b.archive.size)),
+                && self.downloads == summary(&self.bundle.inventory()?, &self.batches)?,
             "Reviewed pack list changed"
         );
         self.plan.recheck()?;
@@ -327,15 +417,9 @@ impl Preview {
                 cancel: control.cancel,
                 progress: &|n, _| (control.progress)(downloaded + n, total),
             };
-            eq_install::pack_download::stage(
-                &batch.archive,
-                &batch.entries,
-                stage.path(),
-                self.settings,
-                &transfer,
-            )?;
-            downloaded += usize::try_from(batch.archive.size)?;
-            for file in &batch.entries {
+            batch.stage(stage.path(), self.settings, &transfer)?;
+            downloaded += usize::try_from(batch.size())?;
+            for file in batch.entries() {
                 ensure!(remaining.remove(file.path.as_str()), "Unapproved pack file");
                 staged = staged
                     .checked_add(file.size)
@@ -374,6 +458,114 @@ mod tests {
         }
         skin["publisher"] = json!({"page":"https://www.eqinterface.com/downloads/fileinfo.php?id=1234","archives":archives});
         crate::Catalog::load(serde_json::to_vec(&doc)?, crate::torrents::NAME.into())
+    }
+
+    fn loose_and_zip() -> Result<crate::Catalog> {
+        let mut doc: Value = serde_json::from_slice(&fixture(false)?.bytes)?;
+        let id = "highres-4x-hd";
+        let mut sources = serde_json::Map::new();
+        let entries = doc["files"].as_array_mut().unwrap();
+        entries.retain(|f| f["component"] != id);
+        for (i, name) in ["one.s3d", "two.s3d"].iter().enumerate() {
+            let path = format!("graphics/packs/{id}/{name}");
+            let url = format!(
+                "https://drive.usercontent.google.com/download?id={i:033}&export=download&confirm=t"
+            );
+            sources.insert(path.clone(), json!(url));
+            entries.push(json!({
+                "component":id, "kind":"skin", "path":path,
+                "size":10+i, "sha256":"b".repeat(64)
+            }));
+        }
+        let graphics = doc["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["id"] == id)
+            .unwrap();
+        graphics["publisher"] = json!({
+            "page":"https://drive.google.com/drive/folders/example",
+            "files":sources
+        });
+        let mut catalog =
+            crate::Catalog::load(serde_json::to_vec(&doc)?, crate::torrents::NAME.into())?;
+        catalog.extras = [id, "skin-rustle"].into_iter().map(String::from).collect();
+        Ok(catalog)
+    }
+
+    #[test]
+    fn loose_graphics_group_by_pack_alongside_zips_and_only_charge_missing_files() -> Result<()> {
+        let mut catalog = loose_and_zip()?;
+        let scoped = scope(&catalog, &catalog.selection()?)?;
+        let all = batches(&scoped, &scoped.available)?;
+        assert_eq!(all.len(), 3);
+        let totals = summary(&catalog, &all)?;
+        assert_eq!(totals.len(), 2);
+        assert!(totals.iter().any(|(_, size)| *size == 123));
+        assert!(totals.iter().any(|(_, size)| *size == 21));
+        let missing = scoped
+            .available
+            .iter()
+            .find(|f| f.path.ends_with("/two.s3d"))
+            .unwrap();
+        let one = batches(&scoped, std::slice::from_ref(missing))?;
+        assert_eq!(summary(&catalog, &one)?[0].1, 11);
+        let Batch::File(url, entry) = &one[0] else {
+            panic!("Expected a direct download")
+        };
+        assert_eq!(entry, missing);
+        assert!(url.contains(&format!("id={:033}&", 1)));
+        catalog.extras.remove("highres-4x-hd");
+        let unselected = scope(&catalog, &catalog.selection()?)?;
+        assert!(unselected.files.is_empty());
+        assert!(batches(&unselected, std::slice::from_ref(missing)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn loose_scope_rejects_changes_and_retains_staging_budget_without_a_zip() -> Result<()> {
+        let mut catalog = loose_and_zip()?;
+        catalog.extras.remove("skin-rustle");
+        let selected = catalog.selection()?;
+        let scoped = scope(&catalog, &selected)?;
+        assert_eq!(scoped.available.len(), 2);
+        assert!(scoped.sources.is_empty());
+        let mut bad = selected.clone();
+        let index = bad
+            .files
+            .iter()
+            .position(|f| f.path.ends_with("one.s3d"))
+            .unwrap();
+        bad.files[index].sha256 = "d".repeat(64);
+        assert!(scope(&catalog, &bad).is_err());
+        assert!(batches(&scoped, &bad.files[index..=index]).is_err());
+        bad.files.remove(index);
+        assert!(scope(&catalog, &bad).is_err());
+
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let game = base.join("game");
+        std::fs::create_dir(&game)?;
+        let ctl = Control {
+            cancel: &false.into(),
+            progress: &|_, _| {},
+        };
+        let plan = torrent::preview(
+            &game,
+            &base.join("stage"),
+            &scoped.selected,
+            &scoped.available,
+            &ctl,
+            None,
+        )?;
+        let batches = batches(&scoped, plan.additions())?;
+        assert_eq!(batches.len(), 2);
+        let volumes = budget(&plan, &stage_base(&plan)?, &batches, 0)?;
+        assert!(!volumes.is_empty());
+        assert!(volumes.iter().any(|v| v.required > space::MARGIN));
+        assert!(!base.join("stage").exists());
+        assert_eq!(std::fs::read_dir(game)?.count(), 0);
+        Ok(())
     }
 
     #[test]

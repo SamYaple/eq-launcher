@@ -5,6 +5,193 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 
 const DATA: &[u8] = b"ui content";
 
+const DRIVE: &str = "https://drive.usercontent.google.com/download?id=123456789012345678901234567890123&export=download&confirm=t";
+
+fn graphics() -> Entry {
+    Entry {
+        path: "graphics/packs/classic/demo.S3D".into(),
+        component: "classic".into(),
+        ..target()
+    }
+}
+
+fn graphics_local(root: &Path, data: &[u8], control: &Control<'_>) -> Result<()> {
+    run_file(
+        DRIVE,
+        &graphics(),
+        root,
+        Settings::default(),
+        control,
+        || Ok(data),
+    )
+}
+
+#[test]
+fn direct_graphics_stages_the_single_signed_member_and_refuses_changes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let dest = root.join(graphics().path);
+    for input in [
+        &DATA[..DATA.len() - 1],
+        &[DATA, b"x"].concat(),
+        &[0; DATA.len()],
+    ] {
+        assert!(graphics_local(&root, input, &control()).is_err());
+        assert_eq!(root.read_dir()?.count(), 0);
+    }
+    graphics_local(&root, DATA, &control())?;
+    assert_eq!(fs::read(&dest)?, DATA);
+    assert_eq!(dest.parent().unwrap().read_dir()?.count(), 1);
+    fs::write(&dest, b"preserve")?;
+    refuse_graphics(&root, DRIVE, &graphics(), &control());
+    assert_eq!(fs::read(&dest)?, b"preserve");
+    Ok(())
+}
+
+fn refuse_graphics(root: &Path, url: &str, entry: &Entry, control: &Control<'_>) {
+    let result = run_file(
+        url,
+        entry,
+        root,
+        Settings::default(),
+        control,
+        || -> Result<std::io::Empty> { panic!("unexpected publisher request") },
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn direct_graphics_checks_url_selection_settings_and_space_before_download() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    for url in [
+        "https://drive.google.com/other",
+        "https://www.eqinterface.com/test.zip",
+        &DRIVE.replace("https:", "http:"),
+        &format!("{DRIVE}&redirect=1"),
+    ] {
+        refuse_graphics(&root, url, &graphics(), &control());
+    }
+    for path in [
+        "graphics/packs/other/demo.s3d",
+        "graphics/packs/classic/../demo.s3d",
+        "graphics/packs/classic/nested/demo.s3d",
+        "graphics/packs/classic/.hidden.s3d",
+        "graphics/packs/classic/demo.s3d.exe",
+        "graphics/packs/classic/demo.png",
+        "graphics/packs/classic/CON.s3d",
+        "demo.s3d",
+    ] {
+        refuse_graphics(
+            &root,
+            DRIVE,
+            &Entry {
+                path: path.into(),
+                ..graphics()
+            },
+            &control(),
+        );
+    }
+    for entry in [
+        Entry {
+            kind: Kind::Required,
+            ..graphics()
+        },
+        Entry {
+            size: 0,
+            ..graphics()
+        },
+        Entry {
+            size: (512 << 20) + 1,
+            ..graphics()
+        },
+        Entry {
+            sha256: "F".repeat(64),
+            ..graphics()
+        },
+    ] {
+        refuse_graphics(&root, DRIVE, &entry, &control());
+    }
+    let cancelled = Control {
+        cancel: &true.into(),
+        ..control()
+    };
+    refuse_graphics(&root, DRIVE, &graphics(), &cancelled);
+    let settings = Settings {
+        max_torrent_connections: 0,
+        ..Settings::default()
+    };
+    assert!(
+        run_file(
+            DRIVE,
+            &graphics(),
+            &root,
+            settings,
+            &control(),
+            || -> Result<std::io::Empty> { panic!("invalid settings must block transfer") }
+        )
+        .is_err()
+    );
+    space::with_available(&[0], || {
+        refuse_graphics(&root, DRIVE, &graphics(), &control())
+    });
+    assert_eq!(root.read_dir()?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn direct_graphics_cancellation_space_loss_and_destination_race_preserve_neighbors() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let dest = root.join(graphics().path);
+    let stop = AtomicBool::new(false);
+    let progress = |done, total| {
+        if done == total {
+            stop.store(true, Ordering::Relaxed);
+        }
+    };
+    let ctl = Control {
+        cancel: &stop,
+        progress: &progress,
+    };
+    assert!(graphics_local(&root, DATA, &ctl).is_err());
+    assert!(stop.load(Ordering::Relaxed));
+    assert_eq!(root.read_dir()?.count(), 0);
+    let err = space::with_available(&[u64::MAX, 0], || graphics_local(&root, DATA, &control()))
+        .unwrap_err();
+    assert!(err.to_string().contains("shortfall"));
+    assert_eq!(root.read_dir()?.count(), 0);
+    let result = run_file(
+        DRIVE,
+        &graphics(),
+        &root,
+        Settings::default(),
+        &control(),
+        || {
+            fs::create_dir_all(dest.parent().unwrap())?;
+            fs::write(&dest, b"untouched")?;
+            Ok(DATA)
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(&dest)?, b"untouched");
+    assert_eq!(root.read_dir()?.count(), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_graphics_refuses_linked_pack_parent_before_opening() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let outside = root.join("outside");
+    fs::create_dir(&outside)?;
+    std::os::unix::fs::symlink(&outside, root.join("graphics"))?;
+    refuse_graphics(&root, DRIVE, &graphics(), &control());
+    assert_eq!(outside.read_dir()?.count(), 0);
+    Ok(())
+}
+
 fn control() -> Control<'static> {
     static CANCEL: AtomicBool = AtomicBool::new(false);
     Control {

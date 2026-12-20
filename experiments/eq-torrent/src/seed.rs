@@ -123,7 +123,9 @@ fn options(peer: Id20, public: bool, limit: usize) -> SessionOptions {
         listen: Some(ListenerOptions {
             mode: ListenerMode::TcpOnly,
             listen_addr: (addr, 0).into(),
-            enable_upnp_port_forwarding: false,
+            // Only the opted-in seed session has a public TCP listener.
+            // Its short router lease expires when the worker stops renewing it.
+            enable_upnp_port_forwarding: public,
             ipv4_only: true,
             max_pending_incoming_handshake_checks: limit.min(32),
             ..Default::default()
@@ -151,7 +153,7 @@ async fn serve(
         .user_agent("eq-launcher/1")
         .build()?;
     // This nominal output folder is never used. Every addition has its own
-    // mandatory read-only backend. No persistence, resume files or mapping.
+    // mandatory read-only backend. No persistence or resume files.
     let session =
         Session::new_with_opts(std::env::temp_dir(), options(peer, public, limit)).await?;
     let mut announces = JoinSet::new();
@@ -601,7 +603,10 @@ mod tests {
         );
         assert!(opts.persistence.is_none() && opts.dht.unwrap().persistence.is_none());
         let listen = opts.listen.unwrap();
-        assert!(!listen.enable_upnp_port_forwarding);
+        assert!(listen.enable_upnp_port_forwarding);
+        let local = options(peer, false, 7).listen.unwrap();
+        assert!(local.listen_addr.ip().is_loopback());
+        assert!(!local.enable_upnp_port_forwarding);
         assert_eq!(listen.listen_addr.port(), 0);
         assert_eq!(listen.max_pending_incoming_handshake_checks, 7);
         let tracker = Tracker {

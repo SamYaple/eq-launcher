@@ -393,7 +393,7 @@ mod tests {
             let enabled = inventory.options[i]
                 .publisher
                 .as_ref()
-                .is_some_and(|p| !p.archives.is_empty());
+                .is_some_and(|p| p.downloadable());
             inventory.set_extra(i, enabled);
         }
         let selected = inventory.repair_selection()?;

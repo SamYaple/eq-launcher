@@ -1,4 +1,4 @@
-//! Download a single authenticated publisher ZIP into private scratch.
+//! Stage authenticated publisher ZIPs or individual graphics files privately.
 //! No archive-supplied name, mode, command or link is applied to disk.
 mod layout;
 #[cfg(test)]
@@ -25,7 +25,7 @@ use std::{
     fmt::Write as _,
     io::{Read, Write},
     path::Path,
-    sync::atomic::Ordering,
+    sync::{OnceLock, atomic::Ordering},
     time::Duration,
 };
 
@@ -48,18 +48,24 @@ fn headers(status: StatusCode, h: &HeaderMap, size: u64) -> Result<()> {
                 .as_bytes()
                 .get(..9)
                 .is_some_and(|s| s.eq_ignore_ascii_case(b"text/html"))),
-        "Expected a complete ZIP response"
+        "Expected a complete publisher response"
     );
     for value in h.get_all(header::CONTENT_LENGTH) {
         ensure!(
             value.to_str()?.parse::<u64>()? == size,
-            "Unexpected publisher ZIP length"
+            "Unexpected publisher file length"
         );
     }
     Ok(())
 }
 
-fn request(archive: &Archive, control: &Control<'_>) -> Result<Response> {
+// Keep HTTPS connections pooled across all selected pack members. Timeouts
+// remain per request because signed lengths and saved speed limits can differ.
+fn client() -> Result<&'static Client> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
     #[allow(deprecated, reason = "Use the existing TLS provider when configured")]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = Client::builder()
@@ -72,18 +78,31 @@ fn request(archive: &Archive, control: &Control<'_>) -> Result<Response> {
         .no_brotli()
         .no_zstd()
         .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(25))
         .build()?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
+fn request(source: &str, size: u64, settings: Settings, control: &Control<'_>) -> Result<Response> {
     active(control)?;
-    let response = client
-        .get(archive.url.as_str())
+    let response = client()?
+        .get(source)
+        .timeout(Duration::from_secs(
+            120 + size / settings.bytes_per_second().unwrap_or(256 * 1024),
+        ))
         .header(header::ACCEPT_ENCODING, "identity")
         .send()
         .map_err(|e| e.without_url())
-        .context("Cannot download the publisher ZIP")?;
+        .context("Cannot download the publisher file")?;
     active(control)?;
-    headers(response.status(), response.headers(), archive.size)?;
+    headers(response.status(), response.headers(), size)?;
     Ok(response)
+}
+
+fn valid_pin(pin: &str) -> bool {
+    pin.len() == 64
+        && pin
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
 fn hex(digest: Sha256) -> String {
@@ -181,11 +200,7 @@ fn selection<'a>(
         ensure!(
             torrent::eligible(entry)
                 && names.insert(entry.path.to_ascii_lowercase())
-                && entry.sha256.len() == 64
-                && entry
-                    .sha256
-                    .bytes()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                && valid_pin(&entry.sha256),
             "Invalid or duplicate pack selection"
         );
         let suffix = entry
@@ -224,8 +239,120 @@ pub fn stage(
     control: &Control<'_>,
 ) -> Result<()> {
     run(archive, wanted, stage, settings, control, || {
-        request(archive, control)
+        request(&archive.url, archive.size, settings, control)
     })
+}
+
+/// Stage one approved raw graphics file. The caller must authenticate the
+/// URL/entry pair against the selected release and own the private stage.
+/// Unlike ZIP staging, the download itself becomes the staged file.
+pub fn stage_file(
+    source: &str,
+    entry: &Entry,
+    stage: &Path,
+    settings: Settings,
+    control: &Control<'_>,
+) -> Result<()> {
+    run_file(source, entry, stage, settings, control, || {
+        request(source, entry.size, settings, control)
+    })
+}
+
+fn run_file<R: Read>(
+    source: &str,
+    entry: &Entry,
+    stage: &Path,
+    settings: Settings,
+    control: &Control<'_>,
+    open: impl FnOnce() -> Result<R>,
+) -> Result<()> {
+    active(control)?;
+    settings.validate()?;
+    crate::manifest::validate_graphics_url(source)?;
+    validate_path(&entry.path)?;
+    crate::packs::validate_pack_id(&entry.component)?;
+    let prefix = format!("graphics/packs/{}/", entry.component);
+    ensure!(
+        entry.kind == crate::Kind::Skin
+            && torrent::eligible(entry)
+            && entry.path.strip_prefix(&prefix).is_some_and(|file| {
+                !file.starts_with('.')
+                    && !file.contains('/')
+                    && file.to_ascii_lowercase().ends_with(".s3d")
+            })
+            && (1..=512 << 20).contains(&entry.size)
+            && valid_pin(&entry.sha256),
+        "Expected a pinned S3D in the selected graphics pack"
+    );
+    let root = Root::open(stage)?;
+    let allocation = |bytes| Allocation {
+        directory: root.path.clone(),
+        bytes,
+        present: 0,
+    };
+    let mut budget = space::Plan {
+        // The shared transfer budget tracks incoming bytes in the ZIP slot.
+        zip: vec![allocation(entry.size)],
+        scratch: vec![allocation(0); 3],
+        ..Default::default()
+    };
+    let total = usize::try_from(entry.size)?;
+    (control.progress)(0, total);
+    active(control)?;
+    root.check()?;
+    check_mounts(&root, entry)?;
+    ensure!(
+        root.size(entry, false)?.is_none(),
+        "Pack staging path already exists"
+    );
+    space::check(&budget)?;
+    let mut pace = Pace::new(settings.bytes_per_second())?;
+    let mut temp = tempfile::NamedTempFile::new_in(&root.path)?;
+    active(control)?;
+    copy_verified(
+        open()?,
+        temp.as_file_mut(),
+        entry.size,
+        &entry.sha256,
+        control,
+        Some((&mut pace, &mut budget)),
+    )?;
+    temp.as_file().sync_all()?;
+    (control.progress)(total, total);
+    active(control)?;
+    root.check()?;
+    check_mounts(&root, entry)?;
+    budget.zip.clear();
+    space::check(&budget)?;
+    // Check that the temporary name still refers to the verified regular file.
+    let meta = temp.path().symlink_metadata()?;
+    #[cfg(windows)]
+    let links = {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            meta.file_attributes() & 0x400 == 0,
+            "Redirected graphics file"
+        );
+        winapi_util::file::information(temp.as_file())?.number_of_links()
+    };
+    #[cfg(unix)]
+    let links = std::os::unix::fs::MetadataExt::nlink(&meta);
+    #[cfg(any(windows, unix))]
+    ensure!(links == 1, "Linked graphics file");
+    ensure!(
+        meta.is_file()
+            && meta.len() == entry.size
+            && same_file::Handle::from_file(temp.as_file().try_clone()?)?
+                == same_file::Handle::from_path(temp.path())?,
+        "Staged graphics file changed"
+    );
+    ensure!(
+        root.size(entry, true)?.is_none(),
+        "Pack staging path changed"
+    );
+    active(control)?;
+    temp.persist_noclobber(root.path.join(&entry.path))?;
+    Ok(())
 }
 
 fn run<R: Read>(

@@ -117,8 +117,9 @@ checks torrent pieces before serving. A read-only storage backend rechecks
 causes an error and stops sharing. The worker never writes to the installation.
 The connection limit is split across eligible layers in catalog order. Each
 needs at least one connection slot. The listener uses an ephemeral TCP port,
-public discovery and no automated port mapping. Network reachability depends
-on the host firewall and router.
+public discovery and best-effort UPnP during approved public seeding.
+The worker renews a 60-second TCP lease on compatible routers. Shutdown
+stops renewals. Download-only and loopback sessions request no mapping.
 
 ## Private single-layer transport
 

@@ -216,7 +216,8 @@ Without this object the signed file list offers no P99 package.
 ## Publisher references in schema 1
 
 Edit a component's optional `publisher` directly in `manifest.json`. Set
-`page` to the landing page. Omit `archives` for browser-only sources.
+`page` to the landing page. Omit both `archives` and `files` for browser-only
+sources. An optional profile `label` supplies a short name for the chooser.
 This example uses a synthetic ZIP name and digest.
 
 ~~~json
@@ -253,10 +254,17 @@ layers retain their metadata.
   https://codeload.github.com/OWNER/REPO/zip/FULL_COMMIT with 40 lowercase
   hex digits. Google Drive ZIPs use the exact download form
   `https://drive.usercontent.google.com/download?id=FILE_ID&export=download&confirm=t`.
-  Use a 33-character Drive file ID for pack ZIPs. Require a byte size
+  Use a 33-character Drive file ID. For public shares that require a
+  resource key, append `&resourcekey=0-KEY` with a 22-character URL-safe
+  key. This form also accepts older 28-character IDs. Require a byte size
   from 1 through 8 GiB and a lowercase
   SHA-256 digest for each complete ZIP. Redirects and authentication
-  parameters have no representation.
+  parameters are rejected.
+* A graphics publisher can use `files` instead of `archives`. This object
+  maps each full `graphics/packs/ID/NAME.s3d` path to a distinct direct
+  Drive URL in the same form. Include exactly the pack's signed entries,
+  up to 2,048 files of at most 512 MiB each. The signed file inventory
+  supplies the expected size and SHA-256 for each download.
 * Strip the exact *strip_prefix* folder, using an empty string for the ZIP
   root. Use relative paths with forward slashes and no trailing slash.
   Each *destination* must be an owned `maps/packs/ID`, `graphics/packs/ID`

@@ -13,7 +13,7 @@ mod p99;
 mod p99_precedence_tests;
 mod publisher;
 pub use p99::{P99Release, p99_release};
-pub use publisher::{Archive, Publisher};
+pub use publisher::{Archive, Publisher, validate_graphics_url};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +34,7 @@ struct Manifest {
 #[serde(deny_unknown_fields)]
 struct Profile {
     id: String,
+    label: Option<String>,
     server: String,
     executable: String,
     components: Vec<String>,
@@ -124,7 +125,13 @@ pub fn choices(json: &[u8], profile: &str) -> Result<Vec<Choice>> {
         .map(|id| Choice {
             id: id.clone(),
             label: index[id].name().to_owned(),
-            publisher: index[id].publisher.clone(),
+            publisher: index[id].publisher.clone().or_else(|| {
+                let pack = id.strip_prefix("legacy-")?;
+                let pack = doc.components.iter().find(|c| c.id == pack)?;
+                (index[id].graphics && pack.graphics)
+                    .then(|| pack.publisher.clone())
+                    .flatten()
+            }),
             graphics: index[id].graphics,
             requires: index[id]
                 .requires
@@ -168,6 +175,14 @@ pub fn profiles(json: &[u8]) -> Result<Vec<String>> {
         .profiles
         .into_iter()
         .map(|p| p.id)
+        .collect())
+}
+
+pub fn profile_labels(json: &[u8]) -> Result<BTreeMap<String, String>> {
+    Ok(Manifest::parse(json)?
+        .profiles
+        .into_iter()
+        .filter_map(|p| p.label.map(|label| (p.id, label)))
         .collect())
 }
 
@@ -552,6 +567,12 @@ impl Manifest {
         ensure!(!doc.profiles.is_empty(), "no profiles");
         let mut names = BTreeSet::new();
         for p in &doc.profiles {
+            ensure!(
+                p.label.as_ref().is_none_or(|s| !s.trim().is_empty()
+                    && s.len() <= 64
+                    && !s.chars().any(char::is_control)),
+                "Invalid profile label"
+            );
             ensure!(
                 valid_id(&p.id) && names.insert(&p.id),
                 "invalid or duplicate profile {:?}",

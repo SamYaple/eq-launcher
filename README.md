@@ -100,8 +100,12 @@ Testing with an optical drive is still pending.
 All temporary data is on the installation volume. The check runs again
 before each major stage. A normal cancellation cleans up the staging tree.
 If cleanup fails or a process is killed, a private `.eq-launcher-install-*`
-folder may remain. Interrupted network reads can retry within a job.
-Restarting setup starts a fresh transfer.
+folder may remain. To resume an interrupted Internet Archive download,
+select the same parent folder and review the installation again. Setup
+verifies the saved bytes before resuming and can restart the download if
+the copy changed or the server declines to resume. If disk space blocks
+review, choose **Review saved ZIP**, check the cache location, then choose
+**Discard saved ZIP** to remove only the partial download and its checkpoint.
 
 ### Transfer limits
 
@@ -234,10 +238,8 @@ Keep the game folder trusted and close the game before modifying files.
 3. For new packs, use **Zones & packs**. Choose the packs and select
    **Install packs**. Review download sizes and free space. Expand **Files
    to install** to inspect paths. Choose **Download and install** to approve.
-   The launcher uses HTTPS for
-   approved publisher ZIPs, verifies the archive and each selected file,
-   and preserves existing files. Packs without a verified archive cannot
-   be fetched this way.
+   The launcher uses HTTPS for approved ZIPs and individual graphics files.
+   It verifies archives and selected files and preserves existing files.
 4. Use **Preview repair** for torrent repairs. Inspect additions, peak
    space and unresolved issues. Repair fills missing files and offers updates
    for selected pack files that match a previously verified version. Local
@@ -313,21 +315,21 @@ writers. Space checks cannot reserve a drive against other programs. A crash can
 
 Brewall's and Good's maps, DuxaUI, Rustle and Rustle 4K have HTTPS
 archives in the current catalog. Each UI skin has a separate folder.
-Installing one leaves the active interface unchanged. EQ Classic HD and
-Highres 4X HD have repair layers but no approved HTTPS archives yet.
+Installing one leaves the active interface unchanged. The signed list
+provides the EQ Classic HD ZIP and individual Highres 4X HD assets from
+Google Drive. Only the listed graphics files are installed.
 
 The MA Client profile accepts multiple graphics packs under
 `graphics/packs/<pack-id>/`. Native activation and live reload require
 support in the client. The Titanium Client uses one pack at a time.
 
-The following steps require a compatible override inventory, such as the
-synthetic **classic-original** profile in the [fixtures](fixtures/README.md).
-
-1. Verify the stock installation before the first
-   switch. Select one graphics pack or clear the selection to restore stock.
-2. Choose **Preview graphics change**. First install the pack into its
-   separate folder. The launcher
-   checks the active files, backups, pack contents and available space.
+1. Verify the installation before the first switch. In **Zones & packs**,
+   choose **Titanium graphics** for a stock installation or **Titanium +
+   P99 v62** for the matching server patch.
+2. Select a graphics pack and choose **Install packs** to download it into
+   its separate folder. To restore stock, clear the selection instead.
+   **Preview graphics change** checks the active files, backups, pack
+   contents and available space.
 3. Close the game. Inspect the proposed replacements, then choose
    **Review graphics change** and **Apply graphics change**. The launcher
    preserves stock under `.eq-launcher-graphics/original/`, saves pack
@@ -342,8 +344,9 @@ the same pack to finish, the previous pack to revert, or clear the selection
 for stock. Preview, review and apply again, even if every texture already
 matches. This verifies the files and clears the interruption record.
 Preserve any later edits separately before recovering the approved files.
-The generated Titanium inventory describes stock files only. Testing a real
-pack requires a trusted inventory with its exact texture overrides.
+Server replacements remain in place during graphics changes and restoration.
+The signed graphics profile checks the active textures separately from the
+original installation inventory.
 
 ## Reviewing local overrides
 

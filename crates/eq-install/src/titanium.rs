@@ -328,12 +328,7 @@ pub fn preview(destination: &Path, source: Source) -> Result<Plan> {
     preview_with_settings(destination, source, crate::transfers::Settings::default())
 }
 
-pub fn preview_with_settings(
-    destination: &Path,
-    source: Source,
-    settings: crate::transfers::Settings,
-) -> Result<Plan> {
-    settings.validate()?;
+fn new_destination(destination: &Path) -> Result<(PathBuf, PathBuf)> {
     let name = destination
         .file_name()
         .and_then(|n| n.to_str())
@@ -346,6 +341,57 @@ pub fn preview_with_settings(
             .context("Choose an existing parent folder")?,
     )?;
     absent(&destination)?;
+    Ok((parent, destination))
+}
+
+/// A discard-only review cannot authorize an installation or transfer.
+#[derive(Debug)]
+pub struct ArchiveDiscard {
+    destination: PathBuf,
+    parent: crate::repair::Root,
+    cache: fetch::resume::Discard,
+}
+
+impl ArchiveDiscard {
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+
+    pub fn cache_directory(&self) -> &Path {
+        self.cache.path()
+    }
+
+    /// Actual partial file length, including any uncommitted tail.
+    pub fn bytes(&self) -> u64 {
+        self.cache.bytes
+    }
+
+    pub fn discard(self) -> Result<()> {
+        self.parent.check()?;
+        absent(&self.destination)?;
+        self.cache.discard(&self.parent.path)
+    }
+}
+
+/// Read-only recovery is available even if a full install cannot fit.
+pub fn review_archive_discard(destination: &Path) -> Result<ArchiveDiscard> {
+    let (parent, destination) = new_destination(destination)?;
+    let parent = crate::repair::Root::open(&parent)?;
+    let cache = fetch::resume::Discard::review(&parent.path)?;
+    Ok(ArchiveDiscard {
+        destination,
+        parent,
+        cache,
+    })
+}
+
+pub fn preview_with_settings(
+    destination: &Path,
+    source: Source,
+    settings: crate::transfers::Settings,
+) -> Result<Plan> {
+    settings.validate()?;
+    let (parent, destination) = new_destination(destination)?;
     let remaining = match &source {
         Source::Cds(root) => {
             ensure!(root.is_absolute(), "Choose the mounted disc folder");

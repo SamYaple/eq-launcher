@@ -167,6 +167,7 @@ pub struct Wizard {
     name: String,
     media: Media,
     plan: Option<Plan>,
+    discard_review: Option<titanium::ArchiveDiscard>,
     discard_saved: bool,
     message: Option<String>,
     worker: Option<Worker>,
@@ -190,7 +191,7 @@ impl Wizard {
     }
 
     pub(super) fn can_refresh(&self) -> bool {
-        self.worker.is_none() && self.plan.is_none()
+        self.worker.is_none() && self.plan.is_none() && self.discard_review.is_none()
     }
 
     pub(super) fn set_release(&mut self, release: Option<eq_install::manifest::P99Release>) {
@@ -212,6 +213,7 @@ impl Wizard {
             name: "EverQuest Titanium".into(),
             media: Media::Archive,
             plan: None,
+            discard_review: None,
             discard_saved: false,
             message: None,
             worker: None,
@@ -221,7 +223,7 @@ impl Wizard {
 }
 
 impl Wizard {
-    fn preview(&self) -> Result<Plan> {
+    fn destination(&self) -> Result<PathBuf> {
         let parent = self
             .parent
             .as_ref()
@@ -231,12 +233,17 @@ impl Wizard {
             "Enter one new folder name"
         );
         eq_install::manifest::validate_path(&self.name)?;
+        Ok(parent.join(&self.name))
+    }
+
+    fn preview(&self) -> Result<Plan> {
+        let destination = self.destination()?;
         ensure!(
             self.limits.ready() || (!self.p99 && !matches!(self.media, Media::Archive)),
             "Save valid transfer limits before downloading."
         );
         titanium::preview_with_settings(
-            &parent.join(&self.name),
+            &destination,
             match &self.media {
                 Media::Archive => Source::Archive,
                 Media::Isos(paths) => Source::Isos(paths.clone()),
@@ -259,6 +266,29 @@ impl Wizard {
         self.discard_saved = false;
         self.plan = Some(plan);
         Ok(())
+    }
+
+    fn review_discard(&mut self) -> Result<()> {
+        ensure!(
+            self.can_refresh() && matches!(self.media, Media::Archive),
+            "Select Internet Archive and review the saved ZIP again."
+        );
+        self.discard_review = Some(titanium::review_archive_discard(&self.destination()?)?);
+        Ok(())
+    }
+
+    fn discard_reviewed(&mut self) -> Result<()> {
+        let review = self
+            .discard_review
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Review the saved ZIP first."))?;
+        ensure!(
+            self.can_refresh()
+                && matches!(self.media, Media::Archive)
+                && std::path::absolute(self.destination()?)? == review.destination(),
+            "Installation selection changed. Review the saved ZIP again."
+        );
+        review.discard()
     }
 
     fn settings(&mut self, ui: &mut Ui) {
@@ -384,8 +414,59 @@ impl Wizard {
             }
             if let Some(reason) = needed {
                 ui.colored_label(MUTED, reason);
+            } else if self.message.is_some()
+                && matches!(self.media, Media::Archive)
+                && ui.button("Review saved ZIP").clicked()
+                && let Err(err) = self.review_discard()
+            {
+                self.message = Some(format!("{err:#}"));
             }
         });
+    }
+
+    fn discard_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(review) = &self.discard_review else {
+            return;
+        };
+        let opening = ctx.memory(|m| m.top_modal_layer().is_none());
+        let dialog = egui::Modal::new(egui::Id::new("discard titanium download")).show(ctx, |ui| {
+            ui.set_width(480.);
+            ui.heading("Discard saved Titanium download?");
+            ui.label(format!(
+                "Remove the {} partial ZIP and its checkpoint from this folder.",
+                capacity(review.bytes())
+            ));
+            ui.add(egui::Label::new(review.cache_directory().display().to_string()).wrap());
+            ui.label("Setup will need to download the ZIP again. Local media stays untouched.");
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel");
+                if opening {
+                    cancel.request_focus();
+                }
+                let discard = ui.button("Discard saved ZIP");
+                if cancel.clicked() {
+                    Some(false)
+                } else if !opening
+                    && discard.clicked()
+                    && !discard.double_clicked()
+                    && !discard.triple_clicked()
+                {
+                    Some(true)
+                } else {
+                    None
+                }
+            })
+            .inner
+        });
+        if dialog.should_close() || dialog.inner == Some(false) {
+            self.discard_review = None;
+        } else if dialog.is_top_modal && !dialog.any_popup_open && dialog.inner == Some(true) {
+            self.message = Some(match self.discard_reviewed() {
+                Ok(()) => "Saved Titanium download discarded.".to_owned(),
+                Err(err) => format!("Could not discard the download. {err:#}"),
+            });
+            ctx.request_repaint();
+        }
     }
 
     fn confirmation(&mut self, ctx: &egui::Context) {
@@ -536,7 +617,7 @@ impl Wizard {
 
     pub fn draw(&mut self, ui: &mut Ui, to_play: bool) -> Action {
         let mut action = Action::Stay;
-        if self.worker.is_none() && back_link(ui, to_play, self.plan.is_none()) {
+        if self.worker.is_none() && back_link(ui, to_play, self.can_refresh()) {
             return Action::Back;
         }
         ui.heading("New Titanium installation");
@@ -549,7 +630,7 @@ impl Wizard {
             }
             return Action::Stay;
         }
-        ui.add_enabled_ui(self.plan.is_none(), |ui| {
+        ui.add_enabled_ui(self.can_refresh(), |ui| {
             if let Some(path) = &self.installed {
                 card(ui, |ui| {
                     ui.colored_label(MINT, "Installation complete");
@@ -574,6 +655,7 @@ impl Wizard {
             }
         });
         self.confirmation(ui.ctx());
+        self.discard_confirmation(ui.ctx());
         action
     }
 }

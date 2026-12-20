@@ -142,6 +142,55 @@ fn review_uses_metadata_only_and_cancel_does_not_download() -> Result<()> {
 }
 
 #[test]
+fn saved_zip_review_is_independent_of_install_and_rejects_selection_changes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let parent = tmp.path().canonicalize()?;
+    let cache = parent.join(".eq-launcher-titanium-download");
+    fs::create_dir(&cache)?;
+    let part = cache.join("media.part");
+    fs::write(&part, b"tail")?;
+    let receipt = serde_json::json!({
+        "archive": "da8ab58020dc9755a2d2197d4453f4f1176660dfb73209b54b9cfc08a541069d",
+        "bytes": 0,
+        "prefix": vec![0u8; 32],
+        "validator": null,
+    });
+    fs::write(cache.join("resume.json"), serde_json::to_vec(&receipt)?)?;
+    let mut wizard = Wizard {
+        parent: Some(parent.clone()),
+        message: Some("Insufficient disk space".into()),
+        ..Wizard::with_preferences(Ok(parent.join("limits.json")))
+    };
+    let ctx = egui::Context::default();
+    for key in [Escape, Enter] {
+        wizard.review_discard()?;
+        assert!(!wizard.can_refresh() && wizard.plan.is_none());
+        frame(&ctx, &mut wizard, None);
+        frame(&ctx, &mut wizard, None);
+        frame(&ctx, &mut wizard, Some(key));
+        assert!(wizard.discard_review.is_none() && wizard.worker.is_none());
+        assert_eq!(fs::read(&part)?, b"tail");
+        frame(&ctx, &mut wizard, None);
+    }
+    wizard.review_discard()?;
+    wizard.name = "other".into();
+    assert!(wizard.discard_reviewed().is_err());
+    wizard.review_discard()?;
+    wizard.media = Media::Isos(vec![]);
+    assert!(wizard.discard_reviewed().is_err());
+    assert!(wizard.review_discard().is_err());
+    assert_eq!(fs::read(&part)?, b"tail");
+    wizard.media = Media::Archive;
+    wizard.review_discard()?;
+    for key in [None, None, Some(Tab), None, Some(Enter)] {
+        frame(&ctx, &mut wizard, key);
+    }
+    assert!(wizard.can_refresh());
+    assert!(!cache.exists() && !parent.join("other").exists());
+    Ok(())
+}
+
+#[test]
 fn invalid_names_never_reach_confirmation() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut wizard = Wizard {

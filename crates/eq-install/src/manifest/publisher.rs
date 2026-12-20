@@ -13,6 +13,15 @@ pub struct Publisher {
     pub page: String,
     #[serde(default)]
     pub archives: Vec<Archive>,
+    /// Exact signed pack path to public download URL for individual S3D assets.
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+}
+
+impl Publisher {
+    pub fn downloadable(&self) -> bool {
+        !self.archives.is_empty() || !self.files.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -136,20 +145,49 @@ impl Archive {
     }
 }
 
+fn drive_download(query: &str) -> bool {
+    let Some((id, rest)) = query
+        .strip_prefix("id=")
+        .and_then(|q| q.split_once("&export=download&confirm=t"))
+    else {
+        return false;
+    };
+    let token = |v: &str| {
+        v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    };
+    // Some older public shares require the publisher's resource key.
+    token(id)
+        && match rest.strip_prefix("&resourcekey=") {
+            Some(key) => {
+                matches!(id.len(), 28 | 33)
+                    && key.starts_with("0-")
+                    && key.len() == 24
+                    && token(key)
+            }
+            None => rest.is_empty() && id.len() == 33,
+        }
+}
+
+pub fn validate_graphics_url(raw: &str) -> Result<()> {
+    let url = https(raw)?;
+    ensure!(
+        url.domain() == Some("drive.usercontent.google.com")
+            && url.path() == "/download"
+            && url.query().is_some_and(drive_download),
+        "Expected a direct public Drive file"
+    );
+    Ok(())
+}
+
 fn archive(a: &Archive) -> Result<()> {
     let url = https(&a.url)?;
     let path = url.path();
     let approved = match (url.domain().unwrap(), url.query()) {
         ("www.eqmaps.info" | "www.eqinterface.com", None) => path.ends_with(".zip"),
-        ("drive.usercontent.google.com", Some(query)) if path == "/download" => query
-            .strip_prefix("id=")
-            .and_then(|rest| rest.strip_suffix("&export=download&confirm=t"))
-            .is_some_and(|id| {
-                id.len() == 33
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-            }),
+        ("drive.usercontent.google.com", Some(query)) if path == "/download" => {
+            drive_download(query)
+        }
         ("codeload.github.com", None) => {
             let parts = path.split('/').collect::<Vec<_>>();
             matches!(parts.as_slice(), ["", owner, repo, "zip", commit]
@@ -210,6 +248,38 @@ pub(super) fn validate(doc: &Manifest) -> Result<()> {
             continue;
         };
         page(&publisher.page, &doc.publisher_domains)?;
+        if !publisher.files.is_empty() {
+            ensure!(
+                component.graphics
+                    && publisher.archives.is_empty()
+                    && publisher.files.len() <= 2048,
+                "Expected a standalone graphics file list"
+            );
+            let prefix = format!("graphics/packs/{}/", component.id);
+            let mut urls = BTreeSet::new();
+            for file in doc.files.iter().filter(|f| f.component == component.id) {
+                let url = publisher
+                    .files
+                    .get(&file.path)
+                    .context("Missing graphics file URL")?;
+                validate_graphics_url(url)?;
+                ensure!(
+                    file.kind == crate::Kind::Skin
+                        && file
+                            .path
+                            .strip_prefix(&prefix)
+                            .is_some_and(|name| !name.contains('/')
+                                && name.to_ascii_lowercase().ends_with(".s3d"))
+                        && (1..=512 << 20).contains(&file.size)
+                        && urls.insert(url),
+                    "Invalid graphics file mapping"
+                );
+            }
+            ensure!(
+                urls.len() == publisher.files.len(),
+                "Unowned graphics file URL"
+            );
+        }
         if publisher.archives.is_empty() {
             continue;
         }
@@ -282,6 +352,50 @@ mod tests {
             .unwrap()
             .publisher
             .unwrap())
+    }
+
+    #[test]
+    fn loose_graphics_require_exact_signed_ownership() -> Result<()> {
+        let mut doc = fixture();
+        let file = doc["files"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["component"] == "eq-classic-hd")
+            .unwrap();
+        let path = "graphics/packs/eq-classic-hd/demo.s3d";
+        file["path"] = path.into();
+        let url = "https://drive.usercontent.google.com/download?id=123456789012345678901234567890123&export=download&confirm=t";
+        let idx = doc["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|c| c["id"] == "eq-classic-hd")
+            .unwrap();
+        doc["components"][idx]["publisher"] =
+            json!({"page":"https://drive.google.com/drive/folders/demo","files":{(path):url}});
+        parse(&doc)?;
+        for bad in [
+            json!({"other.s3d":url}),
+            json!({(path):url, "other.s3d":url}),
+            json!({(path):"https://drive.google.com/other"}),
+        ] {
+            doc["components"][idx]["publisher"]["files"] = bad;
+            assert!(parse(&doc).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keyed_drive_download_allows_only_a_single_public_key() {
+        let url = "id=0123456789012345678901234567&export=download&confirm=t&resourcekey=0-abcdefghijklmnopqrstuv";
+        assert!(drive_download(url));
+        assert!(!drive_download(url.split("&resourcekey=").next().unwrap()));
+        assert!(!drive_download(&url.replace("0-abc", "0-a&c")));
+        assert!(!drive_download(&format!(
+            "{url}&resourcekey=0-abcdefghijklmnopqrstuv"
+        )));
+        assert!(!drive_download(&format!("{url}&other=data")));
     }
 
     #[test]
