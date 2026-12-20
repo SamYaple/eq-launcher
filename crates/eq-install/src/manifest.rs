@@ -8,6 +8,8 @@ use serde::Deserialize;
 
 #[cfg(test)]
 mod graphics_choice_tests;
+mod publisher;
+pub use publisher::{Archive, Publisher};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +19,8 @@ struct Manifest {
     generation: String,
     profiles: Vec<Profile>,
     components: Vec<Component>,
+    #[serde(default)]
+    publisher_domains: Vec<String>,
     files: Vec<Entry>,
 }
 
@@ -36,6 +40,7 @@ struct Profile {
 struct Component {
     id: String,
     label: Option<String>,
+    publisher: Option<Publisher>,
     /// A map-only leaf applies when the zone component was independently selected.
     map_for: Option<String>,
     #[serde(default)]
@@ -55,6 +60,7 @@ impl Component {
 pub struct Choice {
     pub id: String,
     pub label: String,
+    pub publisher: Option<Publisher>,
     pub kind: Kind,
     pub graphics: bool,
     /// Direct prerequisites that always apply when this option is checked.
@@ -80,6 +86,7 @@ pub fn choices(json: &[u8], profile: &str) -> Result<Vec<Choice>> {
         .map(|id| Choice {
             id: id.clone(),
             label: index[id].name().to_owned(),
+            publisher: index[id].publisher.clone(),
             graphics: index[id].graphics,
             requires: index[id]
                 .requires
@@ -514,6 +521,7 @@ impl Manifest {
         }
         doc.validate_files(&ids)?;
         doc.validate_map_layers()?;
+        publisher::validate(&doc)?;
         Ok(doc)
     }
 

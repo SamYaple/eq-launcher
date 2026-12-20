@@ -201,3 +201,55 @@ requires a separate TAKP tree. The Titanium checksum inventory skips
 absent files. Neither protocol selection nor inventory labels establish
 server acceptance. Generic schema validation still permits compatible
 file inventories for inspection without adding a desktop launch mode.
+
+## Publisher references in schema 1
+
+A component may include a *publisher* object. Its *page* is a landing
+page. Omit *archives* for browser-only sources. This illustrative entry
+uses a synthetic ZIP name and digest.
+
+~~~json
+{
+  "id": "example-skin",
+  "publisher": {
+    "page": "https://www.eqinterface.com/downloads/fileinfo.php?id=1234",
+    "archives": [{
+      "url": "https://www.eqinterface.com/example.zip",
+      "size": 123,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "strip_prefix": "Example Skin",
+      "destination": "uifiles/example"
+    }]
+  }
+}
+~~~
+
+The signed data release covers these fields through its manifest digest.
+The launcher parses metadata only. It does not fetch or install publisher
+archives. The torrent builder ignores these references, so existing repair
+layers retain their metadata.
+
+* Use canonical HTTPS URLs without credentials, fragments, explicit ports
+  or percent encoding. The only query forms are numeric EQInterface
+  /downloads/fileinfo.php?id=N and Project 1999 /forums/showthread.php?t=N.
+  Built-in page domains include the EQ Maps, EQInterface, RedGuides and
+  Project 1999 www hosts, wiki.project1999.com, github.com and drive.google.com.
+  A reviewed top-level *publisher_domains* array may add up to 64 exact
+  lowercase public DNS names for landing pages only. Wildcards, IP
+  addresses and local hostnames are invalid.
+* Each component allows up to 16 distinct archive URLs. Direct ZIPs must
+  end in .zip on www.eqmaps.info or www.eqinterface.com, or use
+  https://codeload.github.com/OWNER/REPO/zip/FULL_COMMIT with 40 lowercase
+  hex digits. Require a byte size from 1 through 8 GiB and a lowercase
+  SHA-256 digest for each complete ZIP. Redirects and authentication
+  parameters have no representation.
+* Strip the exact *strip_prefix* folder, using an empty string for the ZIP
+  root. Use relative paths with forward slashes and no trailing slash.
+  Each *destination* must be an owned maps/packs/ID, graphics/packs/ID
+  or uifiles/FOLDER directory. Multiple archives may contribute to the
+  same directory. Only files listed for that component qualify. Stock
+  UI replacements, executables and settings are excluded.
+* A future downloader must reject redirects and nonpublic addresses,
+  verify the archive before extraction, reject links and duplicate paths
+  across archives, and verify every selected file by size and SHA-256.
+  URL syntax checks alone cannot establish the identity of a publisher.

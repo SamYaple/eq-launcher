@@ -1,0 +1,413 @@
+//! Publisher references are data only. Schema validation neither authenticates
+//! a manifest nor authorizes opening a URL or extracting archive members.
+use super::{Manifest, validate_path};
+use crate::{Entry, repair::torrent};
+use anyhow::{Context, Result, ensure};
+use reqwest::Url;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Publisher {
+    pub page: String,
+    #[serde(default)]
+    pub archives: Vec<Archive>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Archive {
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+    pub strip_prefix: String,
+    pub destination: String,
+}
+
+const PAGES: &[&str] = &[
+    "www.eqmaps.info",
+    "www.eqinterface.com",
+    "www.redguides.com",
+    "www.project1999.com",
+    "wiki.project1999.com",
+    "github.com",
+    "drive.google.com",
+];
+
+fn domain(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && !part.starts_with("xn--")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+        && host.rsplit_once('.').is_some_and(|(_, tld)| {
+            tld.len() >= 2
+                && tld.bytes().all(|c| c.is_ascii_lowercase())
+                && !matches!(
+                    tld,
+                    "localhost"
+                        | "local"
+                        | "internal"
+                        | "lan"
+                        | "home"
+                        | "arpa"
+                        | "onion"
+                        | "test"
+                        | "example"
+                        | "invalid"
+                )
+        })
+}
+
+fn https(raw: &str) -> Result<Url> {
+    ensure!(
+        raw.len() <= 2048
+            && raw.bytes().all(|b| b.is_ascii_graphic())
+            && !raw.contains(['\\', '@', '#', '%']),
+        "Unsafe publisher URL"
+    );
+    let url = Url::parse(raw)?;
+    ensure!(
+        url.scheme() == "https"
+            && url.port().is_none()
+            && url.domain().is_some_and(domain)
+            && url.as_str() == raw
+            && !url.path().contains("//"),
+        "Expected canonical public HTTPS URL"
+    );
+    Ok(url)
+}
+
+fn page(raw: &str, domains: &[String]) -> Result<()> {
+    let url = https(raw)?;
+    let host = url.domain().unwrap();
+    ensure!(
+        PAGES.contains(&host) || domains.iter().any(|extra| extra == host),
+        "Unlisted publisher page domain"
+    );
+    if let Some(query) = url.query() {
+        let key = match (host, url.path()) {
+            ("www.eqinterface.com", "/downloads/fileinfo.php") => "id=",
+            ("www.project1999.com", "/forums/showthread.php") => "t=",
+            _ => anyhow::bail!("Unexpected publisher page query"),
+        };
+        ensure!(
+            query
+                .strip_prefix(key)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())),
+            "Expected numeric publisher page ID"
+        );
+    }
+    if let Some((_, ext)) = url
+        .path()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .rsplit_once('.')
+    {
+        ensure!(
+            matches!(ext, "html" | "htm" | "php" | "aspx" | "wiki")
+                || (host == "www.redguides.com"
+                    && !ext.is_empty()
+                    && ext.bytes().all(|b| b.is_ascii_digit())),
+            "Expected a publisher landing page"
+        );
+    }
+    Ok(())
+}
+
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn archive(a: &Archive) -> Result<()> {
+    let url = https(&a.url)?;
+    let path = url.path();
+    let approved = match url.domain().unwrap() {
+        "www.eqmaps.info" | "www.eqinterface.com" => path.ends_with(".zip"),
+        "codeload.github.com" => {
+            let parts = path.split('/').collect::<Vec<_>>();
+            matches!(parts.as_slice(), ["", owner, repo, "zip", commit]
+            if hex(commit,40) && [owner, repo].iter().all(|part| {
+                !part.starts_with('.') && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            }))
+        }
+        _ => false,
+    };
+    ensure!(
+        approved && url.query().is_none(),
+        "Expected a direct approved ZIP source"
+    );
+    ensure!(
+        hex(&a.sha256, 64) && (1..=8u64 << 30).contains(&a.size),
+        "Invalid publisher ZIP pin"
+    );
+    if !a.strip_prefix.is_empty() {
+        validate_path(&a.strip_prefix)?;
+        ensure!(
+            a.strip_prefix.len() <= 1024
+                && a.strip_prefix.split('/').all(|part| !part.starts_with('.')),
+            "Invalid ZIP folder prefix"
+        );
+    }
+    validate_path(&a.destination)?;
+    Ok(())
+}
+
+fn destination(entry: &Entry) -> Result<&str> {
+    ensure!(torrent::eligible(entry), "Unsafe publisher file");
+    let path = entry.path.as_str();
+    let prefix = ["uifiles/", "maps/packs/", "graphics/packs/"]
+        .into_iter()
+        .find(|prefix| path.starts_with(prefix))
+        .context("Expected a separate pack folder")?;
+    let (folder, _) = path[prefix.len()..]
+        .split_once('/')
+        .context("Missing pack file")?;
+    crate::packs::validate_pack_id(folder)?;
+    ensure!(
+        prefix != "uifiles/" || !folder.eq_ignore_ascii_case("default"),
+        "Refusing default UI replacement"
+    );
+    Ok(&path[..prefix.len() + folder.len()])
+}
+
+pub(super) fn validate(doc: &Manifest) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    ensure!(
+        doc.publisher_domains.len() <= 64
+            && doc
+                .publisher_domains
+                .iter()
+                .all(|host| domain(host) && seen.insert(host)),
+        "Invalid or duplicate publisher domain"
+    );
+    let mut sources = BTreeMap::new();
+    for component in &doc.components {
+        let Some(publisher) = &component.publisher else {
+            continue;
+        };
+        page(&publisher.page, &doc.publisher_domains)?;
+        if publisher.archives.is_empty() {
+            continue;
+        }
+        ensure!(publisher.archives.len() <= 16, "Too many publisher ZIPs");
+        let mut urls = BTreeSet::new();
+        let mut folders = BTreeMap::new();
+        for a in &publisher.archives {
+            archive(a)?;
+            ensure!(urls.insert(&a.url), "Duplicate publisher ZIP");
+            folders.insert(a.destination.as_str(), false);
+        }
+        sources.insert(component.id.as_str(), folders);
+    }
+    if !sources.is_empty() {
+        for file in &doc.files {
+            if let Some(folders) = sources.get_mut(file.component.as_str()) {
+                *folders
+                    .get_mut(destination(file)?)
+                    .context("Publisher mapping does not cover component")? = true;
+            }
+        }
+        ensure!(
+            sources
+                .values()
+                .all(|folders| folders.values().all(|used| *used)),
+            "Unowned publisher destination"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn fixture() -> Value {
+        let mut doc: Value =
+            serde_json::from_slice(include_bytes!("../../../../manifests/demo.json")).unwrap();
+        let skin = doc["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["id"] == "skin-rustle")
+            .unwrap();
+        skin["publisher"] = json!({
+            "page":"https://www.eqinterface.com/downloads/fileinfo.php?id=1234",
+            "archives":[{
+                "url":"https://www.eqinterface.com/example.zip","size":123,"sha256":"a".repeat(64),
+                "strip_prefix":"Example's UI","destination":"uifiles/demo-rustle"
+            }]
+        });
+        doc
+    }
+
+    fn publisher(doc: &mut Value) -> &mut Value {
+        &mut doc["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["id"] == "skin-rustle")
+            .unwrap()["publisher"]
+    }
+
+    fn parse(doc: &Value) -> Result<Publisher> {
+        let bytes = serde_json::to_vec(doc)?;
+        Ok(super::super::choices(&bytes, "classic")?
+            .into_iter()
+            .find(|choice| choice.id == "skin-rustle")
+            .unwrap()
+            .publisher
+            .unwrap())
+    }
+
+    #[test]
+    fn independent_sources_and_page_only_choices() -> Result<()> {
+        let mut doc = fixture();
+        let mut second = publisher(&mut doc)["archives"][0].clone();
+        second["url"] = format!(
+            "https://codeload.github.com/example/pack/zip/{}",
+            "b".repeat(40)
+        )
+        .into();
+        second["strip_prefix"] = "".into();
+        publisher(&mut doc)["archives"]
+            .as_array_mut()
+            .unwrap()
+            .push(second);
+        let parsed = parse(&doc)?;
+        assert_eq!(parsed.archives.len(), 2);
+        assert_eq!(parsed.archives[0].destination, "uifiles/demo-rustle");
+        assert_eq!(parsed.archives[1].strip_prefix, "");
+        for url in [
+            "https://drive.google.com/file/d/example/view",
+            "https://drive.google.com/drive/folders/1eDDIsm-mADYgEz-2rcRUlkygXBCHjZrJ",
+            "https://wiki.project1999.com/Example_UI",
+            "https://www.project1999.com/forums/archive/index.php/t-123.html",
+        ] {
+            *publisher(&mut doc) = json!({"page":url});
+            assert!(parse(&doc)?.archives.is_empty());
+        }
+        *publisher(&mut doc) = json!({"page":"https://publisher.example.org/skins"});
+        assert!(parse(&doc).is_err());
+        doc["publisher_domains"] = json!(["publisher.example.org"]);
+        assert_eq!(parse(&doc)?.page, "https://publisher.example.org/skins");
+        Ok(())
+    }
+
+    #[test]
+    fn maps_and_graphics_need_explicit_pack_directories() -> Result<()> {
+        let mut doc = fixture();
+        let mut source = publisher(&mut doc).clone();
+        source["page"] = "https://www.redguides.com/community/resources/example.123/".into();
+        source["archives"][0]["url"] = "https://www.eqmaps.info/example.zip".into();
+        source["archives"][0]["destination"] = "maps/packs/demo".into();
+        doc["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["id"] == "maps")
+            .unwrap()["publisher"] = source.clone();
+        assert!(parse(&doc).is_err());
+        doc["files"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["component"] == "maps")
+            .unwrap()["path"] = "maps/packs/demo/zones.txt".into();
+        source["archives"][0]["destination"] = "graphics/packs/eq-classic-hd".into();
+        doc["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["id"] == "eq-classic-hd")
+            .unwrap()["publisher"] = source;
+        parse(&doc)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unselected_sources_cannot_smuggle_urls_paths_or_unpinned_files() {
+        let original = fixture();
+        let rejects = |doc: &Value| {
+            assert!(
+                super::super::resolve(&serde_json::to_vec(doc).unwrap(), "classic", &[]).is_err()
+            )
+        };
+        for bad in [
+            "http://www.eqinterface.com/a.zip",
+            "https://user@www.eqinterface.com/a.zip",
+            "https://www.eqinterface.com:8443/a.zip",
+            "https://www.eqinterface.com/a.zip#secret",
+            "https://www.eqinterface.com/a.zip?token=abc",
+            "https://www.eqinterface.com/a/../b.zip",
+            "https://www.eqinterface.com/%2e%2e/a.zip",
+            "https://www.eqinterface.com/update.exe",
+            "https://www.eqinterface.com.evil.org/file.zip",
+            "https://127.0.0.1/test.zip",
+            "file:///example.zip",
+            "javascript:alert(1)",
+            "https://codeload.github.com/org/repo/zip/main",
+        ] {
+            for field in ["/page", "/archives/0/url"] {
+                let mut doc = original.clone();
+                *publisher(&mut doc).pointer_mut(field).unwrap() = bad.into();
+                rejects(&doc);
+            }
+        }
+        for (key, value) in [
+            ("size", json!(0)),
+            ("sha256", json!("A".repeat(64))),
+            ("strip_prefix", json!("../file")),
+            ("strip_prefix", json!("a\\b")),
+            ("strip_prefix", json!("/root")),
+            ("destination", json!("uifiles/other")),
+            ("destination", json!("../uifiles/demo-rustle")),
+            ("destination", json!("uifiles")),
+            ("redirect", json!(true)),
+            ("command", json!("cmd")),
+        ] {
+            let mut doc = original.clone();
+            publisher(&mut doc)["archives"][0][key] = value;
+            rejects(&doc);
+        }
+        for host in [
+            "*.example.org",
+            "localhost",
+            "dev.local",
+            "10.0.0.2",
+            "[::1]",
+            "user@site.org",
+        ] {
+            let mut doc = original.clone();
+            doc["publisher_domains"] = json!([host]);
+            rejects(&doc);
+        }
+        let mut doc = original.clone();
+        let duplicate = publisher(&mut doc)["archives"][0].clone();
+        publisher(&mut doc)["archives"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
+        rejects(&doc);
+        let mut doc = original;
+        let file = doc["files"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|file| file["component"] == "skin-rustle")
+            .unwrap();
+        file["path"] = "uifiles/demo-rustle/install.exe".into();
+        rejects(&doc);
+    }
+}

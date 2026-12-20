@@ -258,7 +258,7 @@ fn validate(files: &[Entry], mut cancelled: impl FnMut() -> Result<()>) -> Resul
 
 // Match the private publisher's data-only policy. Paths are also checked
 // for portability and ambiguity before use. Kind must match on both sides.
-fn eligible(file: &Entry) -> bool {
+pub(crate) fn eligible(file: &Entry) -> bool {
     if file.path.len() > 4096 || super::protected(&file.path) {
         return false;
     }

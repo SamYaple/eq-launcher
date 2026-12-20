@@ -852,6 +852,7 @@ fn a_full_map_row_wraps_options_as_complete_checkboxes() -> Result<()> {
         kind: Kind::Map,
         graphics: false,
         requires: vec![],
+        publisher: None,
     })
     .collect();
     let ctx = egui::Context::default();

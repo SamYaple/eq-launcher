@@ -169,6 +169,19 @@ class ReleaseTests(unittest.TestCase):
         self.allow.write_text(json.dumps(self.spec), encoding="utf-8")
         return release.build_layers(self.manifest, self.source, self.allow, output or self.out)
 
+    def test_publisher_metadata_does_not_change_repair_layers(self):
+        self.demo()
+        first = self.layers()
+        original = next(c for c in self.doc["components"] if c["id"] == "skin-rustle")
+        original["publisher"] = {
+            "page": "https://www.eqinterface.com/downloads/fileinfo.php?id=1234",
+            "archives": [{"url": "https://www.eqinterface.com/example.zip",
+                          "size": 123, "sha256": "a" * 64,
+                          "strip_prefix": "Demo", "destination": "uifiles/demo-rustle"}],
+        }
+        self.doc["publisher_domains"] = ["publisher.example.org"]
+        self.assertEqual(self.layers(self.base / "with-sources"), first)
+
     def test_independent_layers_exact_catalog_and_infohash(self):
         self.demo()
         pin = self.layers()
