@@ -119,9 +119,52 @@ fn regular_file(path: &Path) -> Result<Metadata> {
     Ok(meta)
 }
 
-/// Validate the user-selected program without launching it or requiring a
-/// configuration file. First-time setup must work without an existing INI.
-pub fn validate(exe: &Path) -> Result<Executable> {
+#[cfg(any(target_os = "macos", test))]
+const MAC_EXE: &str = "P99 Login Proxy.app/Contents/MacOS/P99LoginProxy";
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_directory(exe: &Path) -> Result<&Path> {
+    ensure!(
+        exe.ends_with(MAC_EXE),
+        "Choose the installed P99 Login Proxy.app."
+    );
+    exe.ancestors().nth(4).context("Missing proxy directory.")
+}
+
+fn directory(exe: &Path) -> Result<&Path> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_directory(exe)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        exe.parent().context("Missing proxy directory.")
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_config(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/P99LoginProxy/proxyconfig.ini")
+}
+
+// The macOS proxy normalizes its own cwd to Application Support before
+// discovery. Never create settings or put them inside the signed bundle.
+fn config_path(exe: &Path) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_directory(exe)?;
+        Ok(mac_config(
+            &std::env::home_dir().context("Missing macOS home directory.")?,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(directory(exe)?.join("proxyconfig.ini"))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn portable_name(exe: &Path) -> Result<()> {
     let stem = exe
         .file_stem()
         .and_then(|n| n.to_str())
@@ -140,6 +183,26 @@ pub fn validate(exe: &Path) -> Result<Executable> {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case(extension)),
         "Choose the installed P99LoginProxy executable for this platform."
     );
+    Ok(())
+}
+
+// Format sanity check only. Managed launches always reverify the release
+// via proxy_install::existing.
+#[cfg(any(target_os = "macos", test))]
+fn mac_header(header: [u8; 4]) -> bool {
+    matches!(
+        u32::from_be_bytes(header),
+        0xcafe_babe | 0xcafe_babf | 0xbeba_feca | 0xbfba_feca | 0xcffa_edfe | 0xfeed_facf
+    )
+}
+
+/// Validate the user-selected program without launching it or requiring a
+/// configuration file. First-time setup must work without an existing INI.
+pub fn validate(exe: &Path) -> Result<Executable> {
+    #[cfg(target_os = "macos")]
+    mac_directory(exe)?;
+    #[cfg(not(target_os = "macos"))]
+    portable_name(exe)?;
     let meta =
         regular_file(exe).context("Cannot access the selected P99 Login Proxy executable.")?;
     #[cfg(unix)]
@@ -147,7 +210,7 @@ pub fn validate(exe: &Path) -> Result<Executable> {
         use std::os::unix::fs::PermissionsExt;
         ensure!(
             meta.permissions().mode() & 0o111 != 0,
-            "The proxy AppImage needs execute permission."
+            "The proxy needs execute permission."
         );
     }
     const MAX_SIZE: u64 = 512 * 1024 * 1024;
@@ -160,11 +223,13 @@ pub fn validate(exe: &Path) -> Result<Executable> {
     input
         .read_exact(&mut header)
         .context("Incomplete P99 Login Proxy executable.")?;
-    let magic: &[u8] = if cfg!(windows) { b"MZ" } else { b"\x7fELF" };
-    ensure!(
-        header.starts_with(magic),
-        "Unexpected P99 Login Proxy executable format."
-    );
+    #[cfg(windows)]
+    let valid = header.starts_with(b"MZ");
+    #[cfg(target_os = "macos")]
+    let valid = mac_header(header);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let valid = header == *b"\x7fELF";
+    ensure!(valid, "Unexpected P99 Login Proxy executable format.");
     let mut hash = Sha256::new();
     hash.update(header);
     let mut buffer = vec![0; 128 * 1024];
@@ -338,8 +403,12 @@ const BAD_ROUTE: &str = "The active login address in eqhost.txt must point only 
 /// in addition to inspect() and the player's readiness confirmation. Call at
 /// review and again before launching EQ, never before the proxy sets up EQ.
 pub fn check_route(exe: &Path, target: &Path) -> Result<()> {
+    check_route_at(exe, target, &config_path(exe)?)
+}
+
+fn check_route_at(exe: &Path, target: &Path, config: &Path) -> Result<()> {
     regular_file(exe)?;
-    let options = read_options(&exe.with_file_name("proxyconfig.ini"))?;
+    let options = read_options(config)?;
     ensure!(
         local_path(target)
             && options.matches(target)
@@ -405,8 +474,12 @@ pub fn game_endpoint(target: &Path) -> Result<SocketAddrV4> {
 /// Inspect only the primary installation and launch-related options. The
 /// secondary directory cannot substitute for the active proxy installation.
 pub fn inspect(exe: &Path, target: &Path) -> Result<Settings> {
+    inspect_at(exe, target, &config_path(exe)?)
+}
+
+fn inspect_at(exe: &Path, target: &Path, config: &Path) -> Result<Settings> {
     let exe = validate(exe)?;
-    let options = read_options(&exe.path.with_file_name("proxyconfig.ini"))
+    let options = read_options(config)
         .context("Cannot verify proxyconfig.ini. Open P99 Login Proxy and save its settings.")?;
     ensure!(
         local_path(target) && target.is_dir(),
@@ -427,7 +500,7 @@ pub fn inspect(exe: &Path, target: &Path) -> Result<Settings> {
 
 fn command(exe: &Executable) -> Result<Command> {
     let mut cmd = crate::independent_command(exe.path());
-    cmd.current_dir(exe.path().parent().context("Missing proxy directory.")?);
+    cmd.current_dir(directory(exe.path())?);
     Ok(cmd)
 }
 
@@ -448,8 +521,13 @@ pub fn open_settings(approved: &Executable) -> Result<Child> {
         .context("Cannot open P99 Login Proxy.")
 }
 
-fn background_command(exe: &Path, target: &Path, expected: &Settings) -> Result<Command> {
-    let current = inspect(exe, target)?;
+fn background_command(
+    exe: &Path,
+    target: &Path,
+    expected: &Settings,
+    config: &Path,
+) -> Result<Command> {
+    let current = inspect_at(exe, target, config)?;
     ensure!(
         &current == expected,
         "Proxy program, installation or settings changed. Review them again."
@@ -473,7 +551,7 @@ pub fn start_background(exe: &Path, target: &Path, expected: &Settings) -> Resul
     let _guard = START
         .lock()
         .map_err(|_| anyhow::anyhow!("Check the existing proxy window."))?;
-    let mut cmd = background_command(exe, target, expected)?;
+    let mut cmd = background_command(exe, target, expected, &config_path(exe)?)?;
     expected.check_stopped()?;
     cmd.spawn().context("Cannot start P99 Login Proxy.")
 }

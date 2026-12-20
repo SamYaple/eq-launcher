@@ -1,6 +1,41 @@
 use super::*;
 use tempfile::{TempDir, tempdir};
 
+// Keep legacy INI checks isolated from the actual per-user Mac config.
+#[cfg(target_os = "macos")]
+fn inspect(exe: &Path, target: &Path) -> Result<Settings> {
+    inspect_at(exe, target, &directory(exe)?.join("proxyconfig.ini"))
+}
+
+#[cfg(target_os = "macos")]
+fn check_route(exe: &Path, target: &Path) -> Result<()> {
+    check_route_at(exe, target, &directory(exe)?.join("proxyconfig.ini"))
+}
+
+#[test]
+fn mac_bundle_uses_exact_executable_and_shared_application_support() -> Result<()> {
+    let root = tempdir()?;
+    let base = root.path().canonicalize()?;
+    let app = base.join(MAC_EXE);
+    assert_eq!(mac_directory(&app)?, base);
+    for wrong in [
+        "P99LoginProxy",
+        "Other.app/Contents/MacOS/P99LoginProxy",
+        "P99 Login Proxy.app/Contents/Resources/P99LoginProxy",
+        "P99 Login Proxy.app/Contents/MacOS/P99LoginProxy.AppImage",
+    ] {
+        assert!(mac_directory(&base.join(wrong)).is_err());
+    }
+    assert_eq!(
+        mac_config(&base),
+        base.join("Library/Application Support/P99LoginProxy/proxyconfig.ini")
+    );
+    assert!(mac_header([0xca, 0xfe, 0xba, 0xbe]));
+    assert!(mac_header([0xcf, 0xfa, 0xed, 0xfe]));
+    assert!(!mac_header(*b"\x7fELF"));
+    Ok(())
+}
+
 struct Fixture {
     root: TempDir,
     exe: PathBuf,
@@ -13,13 +48,25 @@ impl Fixture {
         let base = root.path().canonicalize()?;
         let target = base.join("Selected EQ");
         fs::create_dir(&target)?;
-        let exe = base.join(if cfg!(windows) {
+        let exe = base.join(if cfg!(target_os = "macos") {
+            MAC_EXE
+        } else if cfg!(windows) {
             "P99LoginProxy-2.0.1.exe"
         } else {
             "P99LoginProxy-2.0.1-x86_64.AppImage"
         });
         // Header-shaped fixtures only. Never start a proxy or game here.
-        fs::write(&exe, if cfg!(windows) { b"MZ000" } else { b"\x7fELF0" })?;
+        fs::create_dir_all(exe.parent().unwrap())?;
+        fs::write(
+            &exe,
+            if cfg!(target_os = "macos") {
+                b"\xca\xfe\xba\xbe0"
+            } else if cfg!(windows) {
+                b"MZ000"
+            } else {
+                b"\x7fELF0"
+            },
+        )?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -42,7 +89,12 @@ impl Fixture {
     }
 
     fn background(&self, settings: &Settings) -> Result<Command> {
-        background_command(&self.exe, &self.target, settings)
+        background_command(
+            &self.exe,
+            &self.target,
+            settings,
+            &directory(&self.exe)?.join("proxyconfig.ini"),
+        )
     }
 }
 
@@ -54,7 +106,10 @@ fn first_setup_is_only_a_user_approved_foreground_handoff() -> Result<()> {
     assert_eq!(approved.path(), f.exe);
     let cmd = foreground_command(&approved)?;
     assert_eq!(cmd.get_program(), f.exe);
-    assert_eq!(cmd.get_current_dir(), f.exe.parent());
+    assert_eq!(
+        cmd.get_current_dir(),
+        Some(f.root.path().canonicalize()?.as_path())
+    );
     assert_eq!(cmd.get_args().len(), 0);
     assert!(!f.root.path().join("proxyconfig.ini").exists());
     Ok(())
@@ -183,7 +238,7 @@ fn reject_other_programs_and_invalid_executables() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn refuse_symlinks_and_non_executable_appimages() -> Result<()> {
+fn refuse_symlinks_and_non_executable_proxies() -> Result<()> {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let f = Fixture::new()?;
     symlink(&f.exe, f.root.path().join("proxyconfig.ini"))?;
