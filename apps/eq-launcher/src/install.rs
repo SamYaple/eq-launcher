@@ -35,7 +35,53 @@ struct Progress {
     total: usize,
 }
 
+struct DiscPrompt {
+    number: usize,
+    reason: Option<String>,
+    reply: mpsc::Sender<PathBuf>,
+}
+
+// Each disc has its own reply channel. A stale click cannot acknowledge a
+// later request, and cancelling or dropping the UI releases the worker.
+fn request_disc(
+    first: &mut Option<PathBuf>,
+    prompts: &mpsc::Sender<DiscPrompt>,
+    cancel: &AtomicBool,
+    number: usize,
+    reason: Option<&str>,
+) -> Result<PathBuf> {
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    if let Some(drive) = first.take()
+        && number == 1
+        && reason.is_none()
+    {
+        return Ok(drive);
+    }
+    let (reply, answer) = mpsc::channel();
+    prompts
+        .send(DiscPrompt {
+            number,
+            reason: reason.map(str::to_owned),
+            reply,
+        })
+        .map_err(|_| anyhow::anyhow!("Setup closed"))?;
+    loop {
+        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        match answer.recv_timeout(Duration::from_millis(100)) {
+            Ok(path) => {
+                ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+                return Ok(path);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("Setup closed"),
+        }
+    }
+}
+
 struct Worker {
+    drive: Option<PathBuf>,
+    prompts: mpsc::Receiver<DiscPrompt>,
+    prompt: Option<DiscPrompt>,
     progress: Arc<Mutex<Progress>>,
     stop: Arc<AtomicBool>,
     result: mpsc::Receiver<Result<PathBuf>>,
@@ -43,6 +89,12 @@ struct Worker {
 
 impl Worker {
     fn start(plan: Plan) -> Self {
+        let drive = match plan.source() {
+            Source::Cds(path) => Some(path.clone()),
+            _ => None,
+        };
+        let mut first = drive.clone();
+        let (ask, prompts) = mpsc::channel();
         let (tx, result) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
@@ -54,7 +106,7 @@ impl Worker {
         let state = progress.clone();
         std::thread::spawn(move || {
             let target = plan.destination().to_owned();
-            let result = titanium::install(
+            let result = titanium::install_with_discs(
                 plan,
                 &Control {
                     cancel: &cancel,
@@ -71,14 +123,45 @@ impl Worker {
                         total: 0,
                     }
                 },
+                &mut |number, reason| request_disc(&mut first, &ask, &cancel, number, reason),
             );
             let _ = tx.send(result.map(|()| target));
         });
         Self {
+            drive,
+            prompts,
+            prompt: None,
             progress,
             stop,
             result,
         }
+    }
+
+    fn disc_prompt(&mut self, ui: &mut Ui) -> bool {
+        if self.prompt.is_none() {
+            self.prompt = self.prompts.try_recv().ok();
+        }
+        let Some(prompt) = &self.prompt else {
+            return false;
+        };
+        ui.heading(format!("Insert Titanium disc {} of 5", prompt.number));
+        if let Some(reason) = &prompt.reason {
+            ui.colored_label(GOLD, reason);
+        }
+        ui.label("Wait for the disc to mount. Choose its root folder if the location changed.");
+        folder(ui, "Disc drive", &mut self.drive);
+        let label = if prompt.reason.is_some() {
+            "Retry disc"
+        } else {
+            "Read disc"
+        };
+        if primary(ui, label, self.drive.is_some())
+            && let Some(path) = self.drive.clone()
+        {
+            let _ = prompt.reply.send(path);
+            self.prompt = None;
+        }
+        true
     }
 }
 
@@ -88,24 +171,40 @@ impl Drop for Worker {
     }
 }
 
+enum Media {
+    Archive,
+    Isos(Vec<PathBuf>),
+    Cds(Option<PathBuf>),
+}
+
 pub struct Wizard {
     p99: bool,
     patch: crate::server_files::Panel,
     parent: Option<PathBuf>,
     name: String,
-    local_isos: Option<Vec<PathBuf>>,
+    media: Media,
     plan: Option<Plan>,
     message: Option<String>,
     worker: Option<Worker>,
     installed: Option<PathBuf>,
     limits: Settings,
+    preferences: Result<PathBuf>,
     saved: Option<Settings>,
     settings_error: Option<String>,
 }
 
 impl Default for Wizard {
     fn default() -> Self {
-        let stored = eq_install::transfer_settings_path().and_then(|path| transfers::load(&path));
+        Self::with_preferences(eq_install::transfer_settings_path())
+    }
+}
+
+impl Wizard {
+    fn with_preferences(preferences: Result<PathBuf>) -> Self {
+        let stored = preferences
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e:#}"))
+            .and_then(|path| transfers::load(path));
         let (saved, settings_error) = match stored {
             Ok(settings) => (Some(settings), None),
             Err(e) => (None, Some(format!("Cannot read transfer limits. {e:#}"))),
@@ -113,12 +212,13 @@ impl Default for Wizard {
         Self {
             p99: false,
             patch: Default::default(),
+            preferences,
             limits: saved.unwrap_or_default(),
             saved,
             settings_error,
             parent: None,
             name: "EverQuest Titanium".into(),
-            local_isos: None,
+            media: Media::Archive,
             plan: None,
             message: None,
             worker: None,
@@ -139,14 +239,17 @@ impl Wizard {
         );
         eq_install::manifest::validate_path(&self.name)?;
         ensure!(
-            self.saved.is_some() || self.local_isos.is_some(),
+            self.saved.is_some() || !matches!(self.media, Media::Archive),
             "Unable to read the saved download limit. Resolve the settings error before downloading."
         );
         let plan = titanium::preview_with_settings(
             &parent.join(&self.name),
-            self.local_isos
-                .clone()
-                .map_or(Source::Archive, Source::Isos),
+            match &self.media {
+                Media::Archive => Source::Archive,
+                Media::Isos(paths) => Source::Isos(paths.clone()),
+                Media::Cds(Some(path)) => Source::Cds(path.clone()),
+                Media::Cds(None) => anyhow::bail!("Choose the root folder of disc 1."),
+            },
             self.limits,
         )?;
         if self.p99 {
@@ -175,12 +278,17 @@ impl Wizard {
             });
         }
         if commit && self.saved != Some(self.limits) {
-            self.save_limits(eq_install::transfer_settings_path());
+            self.save_limits();
         }
     }
 
-    fn save_limits(&mut self, path: Result<PathBuf>) {
-        match path.and_then(|p| transfers::save(&p, self.limits)) {
+    fn save_limits(&mut self) {
+        match self
+            .preferences
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e:#}"))
+            .and_then(|p| transfers::save(p, self.limits))
+        {
             Ok(()) => {
                 self.saved = Some(self.limits);
                 self.settings_error = None;
@@ -195,38 +303,55 @@ impl Wizard {
         form_card(ui, |ui| {
             field(ui, "Media", |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if choice(ui, self.local_isos.is_none(), "Internet Archive").clicked() {
-                        self.local_isos = None;
+                    if choice(ui, matches!(self.media, Media::Archive), "Internet Archive")
+                        .clicked()
+                    {
+                        self.media = Media::Archive;
                         self.message = None;
                     }
-                    if choice(ui, self.local_isos.is_some(), "Local ISOs").clicked()
+                    if choice(ui, matches!(self.media, Media::Isos(_)), "Local ISOs").clicked()
                         && let Some(paths) = rfd::FileDialog::new()
                             .add_filter("Titanium discs", &["iso"])
                             .pick_files()
                     {
-                        self.local_isos = Some(paths);
+                        self.media = Media::Isos(paths);
+                        self.message = None;
+                    }
+                    let discs = matches!(self.media, Media::Cds(_));
+                    if choice(ui, discs, "Physical CDs").clicked() && !discs {
+                        self.media = Media::Cds(None);
                         self.message = None;
                     }
                 });
-                match &self.local_isos {
-                    None => {
+                match &self.media {
+                    Media::Archive => {
                         ui.colored_label(MUTED, "3.38 GiB download after confirmation")
                             .on_hover_text(titanium::URL);
                     }
-                    Some(paths) => {
+                    Media::Isos(paths) => {
                         ui.collapsing(format!("Selected disc images ({})", paths.len()), |ui| {
                             for path in paths {
                                 ui.label(path.display().to_string());
                             }
                         });
                     }
+                    Media::Cds(_) => (),
                 }
             });
+            if let Media::Cds(drive) = &mut self.media
+                && folder(ui, "Disc 1 drive", drive)
+            {
+                self.message = None;
+            }
             self.limits_ui(ui);
             field(ui, "", |ui| {
                 ui.colored_label(
                     MUTED,
-                    "Use a matching five-disc set you’re authorized to install.",
+                    if matches!(self.media, Media::Cds(_)) {
+                        "Insert disc 1 and choose its root folder. Setup will ask for each CD."
+                    } else {
+                        "Use a matching five-disc set you’re authorized to install."
+                    },
                 )
             });
         });
@@ -255,7 +380,7 @@ impl Wizard {
             ui.separator();
             field(ui, "Server files", |ui| {
                 ui.collapsing("Profiles and requirements", |ui| {
-                    ui.label("Titanium needs the five local ISOs or an Internet Archive download. Customize the installation in Files & packs.");
+                    ui.label("Use all five Titanium CDs, five local ISOs or Internet Archive. Customize the installation in Files & packs.");
                     ui.label("Project 1999 needs Titanium and a reviewed P99 package, including dsetup.dll and spells_us.txt.");
                     ui.label("Titanium Client runs on Windows or Linux with Wine. MA Client requires an x64 Windows or Linux build. Offline viewing needs no server package.");
                     ui.colored_label(MUTED, "Quarm requires TAKP media. Setup is unavailable.");
@@ -290,11 +415,9 @@ impl Wizard {
                 field(ui, "", |ui| self.patch.draw(ui));
             }
         });
-        let needed = if self
-            .local_isos
-            .as_ref()
-            .is_some_and(|paths| paths.len() != 5)
-        {
+        let needed = if matches!(self.media, Media::Cds(None)) {
+            Some("Choose the root folder of disc 1.")
+        } else if matches!(&self.media,Media::Isos(paths) if paths.len()!=5) {
             Some("Select five local ISOs to continue.")
         } else if self.parent.is_none() {
             Some("Choose a parent folder to continue.")
@@ -334,6 +457,9 @@ impl Wizard {
                         0=>ui.strong("Unlimited download speed"),
                         limit=>ui.strong(format!("Download limit  {limit} MB/s")),
                     };
+                } else if let Source::Cds(drive) = plan.source() {
+                    ui.label("Read and verify five physical CDs, one at a time.");
+                    ui.label(format!("Disc 1 drive  {}",drive.display()));
                 } else {
                     ui.label("Read five local disc images.");
                 }
@@ -345,7 +471,11 @@ impl Wizard {
                     ui.label("Replaced stock files and five conflicting zone files will be saved under Titanium.stock. No existing installation will be changed.");
                 }
                 storage(ui,std::slice::from_ref(plan.budget()),None);
-                ui.colored_label(GOLD,"The checksums identify this Archive copy. Publisher authenticity has not been established.");
+                if matches!(plan.source(),Source::Cds(_)) {
+                    ui.colored_label(GOLD,"Use the matching five-disc set. Setup reads data only and never runs the disc installer.");
+                } else {
+                    ui.colored_label(GOLD,"The checksums identify this Archive copy. Publisher authenticity has not been established.");
+                }
             });
             ui.separator();
             ui.horizontal(|ui|{
@@ -367,7 +497,9 @@ impl Wizard {
     }
 
     fn progress(&mut self, ui: &mut Ui) {
-        let Some(worker) = &self.worker else { return };
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
         // Wait for the worker to finish removing its temporary files before exit.
         let closing = ui.ctx().input(|i| i.viewport().close_requested());
         if closing {
@@ -383,25 +515,29 @@ impl Wizard {
             Err(mpsc::TryRecvError::Empty) => {
                 let p = *worker.progress.lock().unwrap();
                 card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.strong(p.stage);
-                    });
-                    if p.total > 0 {
-                        ui.add(
-                            egui::ProgressBar::new(p.done as f32 / p.total as f32)
-                                .show_percentage(),
-                        );
-                        let line = if p.total > 1_000_000 {
-                            format!(
-                                "{:.1} / {:.1} MiB",
-                                p.done as f64 / 1048576.,
-                                p.total as f64 / 1048576.
-                            )
-                        } else {
-                            format!("{} / {} files", p.done, p.total)
-                        };
-                        ui.label(line);
+                    if worker.stop.load(Ordering::Relaxed) || !worker.disc_prompt(ui) {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.strong(p.stage);
+                        });
+                        if p.total > 0 {
+                            ui.add(
+                                egui::ProgressBar::new(p.done as f32 / p.total as f32)
+                                    .show_percentage(),
+                            );
+                            // The smallest physical cabinet header is just under
+                            // 500 KiB. File counts stay below the package limits.
+                            let line = if p.total > 100_000 {
+                                format!(
+                                    "{:.1} / {:.1} MiB",
+                                    p.done as f64 / 1048576.,
+                                    p.total as f64 / 1048576.
+                                )
+                            } else {
+                                format!("{} / {} files", p.done, p.total)
+                            };
+                            ui.label(line);
+                        }
                     }
                     if worker.stop.load(Ordering::Relaxed) {
                         ui.label("Cancelling and cleaning up temporary files…");

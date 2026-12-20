@@ -35,7 +35,7 @@ fn opening_setup_and_choosing_a_parent_never_starts_a_download() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let ctx = egui::Context::default();
     let mut wizard = Wizard::default();
-    assert!(wizard.local_isos.is_none());
+    assert!(matches!(wizard.media, Media::Archive));
     assert!(wizard.preview().is_err());
     frame(&ctx, &mut wizard, None);
     frame(&ctx, &mut wizard, Some(Enter));
@@ -178,7 +178,7 @@ fn offline_media_through_the_desktop_worker() -> Result<()> {
     let ctx = egui::Context::default();
     let mut wizard = Wizard {
         parent: Some(temp.path().canonicalize()?),
-        local_isos: Some(isos.clone()),
+        media: Media::Isos(isos.clone()),
         ..Default::default()
     };
     wizard.plan = Some(wizard.preview()?);
@@ -199,5 +199,260 @@ fn offline_media_through_the_desktop_worker() -> Result<()> {
     assert_eq!(catalog.selection()?.files.len(), titanium::FILE_COUNT);
     assert_eq!(lengths()?, before);
     assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+    Ok(())
+}
+
+fn render_compact(
+    app: &mut crate::Launcher,
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(680., 510.),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ui| app.draw(ui),
+    );
+    out.textures_delta.clear();
+    out
+}
+
+fn button(out: &egui::FullOutput, name: &str) -> egui::Pos2 {
+    out.shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(text) if text.galley.text() == name => {
+                let rect = text.visual_bounding_rect();
+                assert!(s.clip_rect.contains_rect(rect), "{name} clipped {rect:?}");
+                Some(rect.center())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {name}"))
+}
+
+fn click(app: &mut crate::Launcher, ctx: &egui::Context, name: &str) {
+    let pos = button(&render_compact(app, ctx, vec![]), name);
+    let mut events = vec![egui::Event::PointerMoved(pos)];
+    events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }));
+    render_compact(app, ctx, events);
+}
+
+#[test]
+fn compact_media_and_inline_limits_persist_without_starting_installation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let prefs = temp.path().join("transfers.json");
+    let mut app = crate::Launcher::new()?;
+    app.install = Some(Wizard::with_preferences(Ok(prefs.clone())));
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let out = render_compact(&mut app, &ctx, vec![]);
+    for name in [
+        "Internet Archive",
+        "Local ISOs",
+        "Physical CDs",
+        "Download",
+        "Unlimited",
+        "Torrent peers",
+        "50",
+        "Review installation",
+    ] {
+        button(&out, name);
+    }
+    let wizard = app.install.as_ref().unwrap();
+    assert!(matches!(wizard.media, Media::Archive));
+    assert_eq!(wizard.limits, Settings::default());
+    assert!(!prefs.exists());
+    for (label, value) in [("Unlimited", "60"), ("50", "35")] {
+        click(&mut app, &ctx, label);
+        render_compact(&mut app, &ctx, vec![egui::Event::Text(value.into())]);
+        render_compact(
+            &mut app,
+            &ctx,
+            [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key: Enter,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .into(),
+        );
+    }
+    let reopened = Wizard::with_preferences(Ok(prefs.clone()));
+    assert_eq!(reopened.limits.max_download_mb_per_sec, 60);
+    assert_eq!(reopened.limits.max_torrent_connections, 35);
+    assert_eq!(transfers::load(&prefs)?, reopened.limits);
+    click(&mut app, &ctx, "Physical CDs");
+    assert!(matches!(
+        app.install.as_ref().unwrap().media,
+        Media::Cds(None)
+    ));
+    let drive = temp.path().join("CD 1");
+    fs::create_dir(&drive)?;
+    TEST_FOLDERS.with(|f| f.borrow_mut().push_back(drive.clone()));
+    click(&mut app, &ctx, "Browse");
+    let out = render_compact(&mut app, &ctx, vec![]);
+    button(&out, "Review installation");
+    let wizard = app.install.as_ref().unwrap();
+    assert!(matches!(&wizard.media,Media::Cds(Some(path)) if path==&drive));
+    assert!(wizard.worker.is_none() && wizard.plan.is_none());
+    let wizard = app.install.as_mut().unwrap();
+    wizard.parent = Some(temp.path().canonicalize()?);
+    let plan = match wizard.preview() {
+        Ok(plan) => plan,
+        Err(err) if err.to_string().contains("Insufficient disk space") => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    assert_eq!(plan.source(), &Source::Cds(drive));
+    assert!(plan.budget().required > 0 && !plan.destination().exists());
+    wizard.plan = Some(plan);
+    frame(&ctx, wizard, None);
+    frame(&ctx, wizard, None);
+    frame(&ctx, wizard, Some(Escape));
+    assert!(wizard.plan.is_none() && wizard.worker.is_none());
+    Ok(())
+}
+
+#[test]
+fn cd_prompts_reuse_the_first_drive_allow_new_mounts_and_cancel_cleanly() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let initial = temp.path().join("DISC1");
+    let next = temp.path().join("DISC2");
+    for dir in [&initial, &next] {
+        fs::create_dir(dir)?;
+    }
+    let (ask, prompts) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = stop.clone();
+    let mut first = Some(initial.clone());
+    assert_eq!(request_disc(&mut first, &ask, &cancel, 1, None)?, initial);
+    assert!(prompts.try_recv().is_err());
+    let mut app = crate::Launcher::new()?;
+    let mut wizard = Wizard::with_preferences(Ok(temp.path().join("transfers.json")));
+    wizard.worker = Some(Worker {
+        progress: Arc::new(Mutex::new(Progress {
+            stage: "Checking discs",
+            done: 1,
+            total: 5,
+        })),
+        stop,
+        result,
+        drive: Some(initial),
+        prompts,
+        prompt: None,
+    });
+    app.install = Some(wizard);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let handle = std::thread::spawn(move || {
+        let answer = request_disc(&mut first, &ask, &cancel, 2, None).unwrap();
+        let retried = request_disc(&mut first, &ask, &cancel, 2, Some("Wrong disc")).unwrap();
+        let aborted = request_disc(&mut first, &ask, &cancel, 3, None);
+        done.send(aborted).unwrap();
+        (answer, retried)
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for (number, action) in [
+        (2, "Read disc"),
+        (2, "Retry disc"),
+        (3, "Cancel installation"),
+    ] {
+        loop {
+            let out = render_compact(&mut app, &ctx, vec![]);
+            if app
+                .install
+                .as_ref()
+                .unwrap()
+                .worker
+                .as_ref()
+                .unwrap()
+                .prompt
+                .is_some()
+            {
+                button(&out, &format!("Insert Titanium disc {number} of 5"));
+                if action == "Retry disc" {
+                    button(&out, "Wrong disc");
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if action == "Read disc" {
+            TEST_FOLDERS.with(|f| f.borrow_mut().push_back(next.clone()));
+            click(&mut app, &ctx, "Browse");
+        }
+        click(&mut app, &ctx, action);
+    }
+    while app.install.as_ref().unwrap().worker.is_some() {
+        assert!(Instant::now() < deadline);
+        render_compact(&mut app, &ctx, vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(handle.join().unwrap(), (next.clone(), next));
+    let wizard = app.install.as_ref().unwrap();
+    assert_eq!(wizard.message.as_deref(), Some("Installation cancelled."));
+    assert!(wizard.installed.is_none());
+    Ok(())
+}
+
+#[test]
+fn approved_empty_drive_reports_first_disc_error_and_cleans_up_on_cancel() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let drive = root.join("Empty CD");
+    fs::create_dir(&drive)?;
+    let mut wizard = Wizard::with_preferences(Ok(root.join("test-limits.json")));
+    wizard.parent = Some(root.clone());
+    wizard.media = Media::Cds(Some(drive));
+    let plan = match wizard.preview() {
+        Ok(plan) => plan,
+        Err(err) if err.to_string().contains("Insufficient disk space") => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let target = plan.destination().to_owned();
+    wizard.plan = Some(plan);
+    let ctx = egui::Context::default();
+    for key in [None, None, Some(Tab), None, Some(Enter)] {
+        frame(&ctx, &mut wizard, key);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        frame(&ctx, &mut wizard, None);
+        let worker = wizard.worker.as_ref().expect("waiting for first CD retry");
+        if let Some(prompt) = &worker.prompt {
+            assert_eq!(prompt.number, 1);
+            assert!(
+                prompt
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("missing"))
+            );
+            worker.stop.store(true, Ordering::Relaxed);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    while wizard.worker.is_some() {
+        frame(&ctx, &mut wizard, None);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(wizard.installed.is_none() && !target.exists());
+    assert_eq!(fs::read_dir(&root)?.count(), 1);
     Ok(())
 }
