@@ -572,8 +572,16 @@ mod tests {
                     }
                 },
             };
-            assert!(apply(&plan, &control).is_err());
-            assert!(cancel.load(Ordering::Relaxed));
+            let error = apply(&plan, &control).expect_err("Expected cancellation");
+            assert!(
+                cancel.load(Ordering::Relaxed),
+                "Failed before cancellation at replacement {stop}: {error:#}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "Installation cancelled",
+                "Replacement {stop}: {error:#}"
+            );
             assert_eq!(fs::read(root.join(INVENTORY))?, original);
             assert_eq!(fs::read(root.join(PATCH[0]))?, b"old");
             assert_eq!(fs::read(root.join(PATCH[1]))?, b"old");
