@@ -1,0 +1,599 @@
+//! Reviewed upgrades of a quiescent launcher-managed installation. Only the
+//! same P99 file set may be upgraded. Each rename is atomic, the whole batch
+//! isn't. A process crash can require recovery from the retained backup.
+use super::super::{INVENTORY, active, inventory};
+use super::{EXCLUDE, Package, archive};
+use crate::{
+    Control, Entry, Kind, fingerprint, manifest,
+    repair::{Root, check_mounts},
+    space::{self, Allocation, VolumeBudget},
+};
+use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::Path,
+    sync::atomic::AtomicBool,
+};
+
+const INVENTORY_LIMIT: u64 = 16 << 20;
+const LOCK: &str = ".eq-launcher-p99-update.lock";
+const LAYOUT: &str = "P99 file list changed. This update requires a fresh installation.";
+const MANAGED: &str = "Expected a launcher-managed Titanium P99 installation";
+
+#[derive(Clone, Debug)]
+struct Replacement {
+    before: Entry,
+    after: Entry,
+}
+
+#[derive(Clone, Debug)]
+pub struct Plan {
+    root: Root,
+    package: Package,
+    previous: u32,
+    unchanged: Vec<Entry>,
+    replacements: Vec<Replacement>,
+    document: Vec<u8>,
+    changes: Vec<String>,
+    budgets: Vec<VolumeBudget>,
+}
+
+impl Plan {
+    pub fn changes(&self) -> &[String] {
+        &self.changes
+    }
+
+    pub fn budgets(&self) -> &[VolumeBudget] {
+        &self.budgets
+    }
+
+    pub fn version(&self) -> u32 {
+        self.package.version()
+    }
+
+    fn budget(&self) -> Result<Vec<VolumeBudget>> {
+        let alloc = |bytes| Allocation {
+            directory: self.root.path.clone(),
+            bytes,
+            present: 0,
+        };
+        let mut costs = space::Plan::default();
+        // The full archive is staged, including files that won't be installed.
+        for item in self.package.items.iter() {
+            costs.additions.push(alloc(item.size));
+        }
+        costs.additions.push(alloc(self.document.len() as u64));
+        for change in &self.replacements {
+            costs.backups.push(alloc(change.before.size));
+        }
+        // Two temporary trees, lock and all reviewed archive subdirectories.
+        costs.scratch.extend(std::iter::repeat_n(alloc(0), 128));
+        space::check(&costs)
+    }
+
+    fn recheck(&self, updated: bool, control: &Control<'_>) -> Result<()> {
+        self.root.check()?;
+        let changed = self
+            .replacements
+            .iter()
+            .map(|r| if updated { &r.after } else { &r.before });
+        for file in changed.chain(&self.unchanged) {
+            verify(&self.root, file, control)?;
+        }
+        active(control)
+    }
+}
+
+fn entry(path: &str, bytes: &[u8]) -> Entry {
+    use std::fmt::Write;
+    let mut sha256 = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(sha256, "{byte:02x}").expect("writing to a String");
+    }
+    Entry {
+        component: "titanium".into(),
+        kind: Kind::Required,
+        path: path.into(),
+        size: bytes.len() as u64,
+        sha256,
+    }
+}
+
+fn size(root: &Root, file: &Entry) -> Result<Option<u64>> {
+    check_mounts(root, file)?;
+    root.size(file, false)
+}
+
+fn verify(root: &Root, file: &Entry, control: &Control<'_>) -> Result<()> {
+    active(control)?;
+    ensure!(
+        size(root, file)? == Some(file.size),
+        "Missing or changed file {}",
+        file.path
+    );
+    let actual = fingerprint(&root.path.join(&file.path), control)?;
+    ensure!(
+        actual.size == file.size && actual.sha256 == file.sha256,
+        "Modified file {}. Update stopped to preserve your changes.",
+        file.path
+    );
+    Ok(())
+}
+
+fn managed(root: &Root) -> Result<(Entry, u32, Vec<Entry>)> {
+    let size = size(root, &entry(INVENTORY, &[]))?.context(MANAGED)?;
+    ensure!(size <= INVENTORY_LIMIT, "Oversized Titanium inventory");
+    let mut bytes = Vec::new();
+    File::open(root.path.join(INVENTORY))?
+        .take(INVENTORY_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(size == bytes.len() as u64, "Titanium inventory changed");
+    let selected = manifest::resolve(&bytes, "titanium", &[])?;
+    let version = selected
+        .revision
+        .strip_prefix("titanium-p99-v")
+        .context(MANAGED)?
+        .parse::<u32>()
+        .context(MANAGED)?;
+    ensure!(version >= 62, MANAGED);
+    // Compare against the generator including the original file ordering.
+    // This rejects extra profiles, optional layers and alternate ownership.
+    let doc: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let files: Vec<Entry> = serde_json::from_value(doc["files"].clone())?;
+    ensure!(
+        files.len() == selected.files.len()
+            && doc == serde_json::from_slice::<serde_json::Value>(&inventory(&files)?)?,
+        MANAGED
+    );
+    Ok((entry(INVENTORY, &bytes), version, files))
+}
+
+pub fn preview(root: &Path, package: Package, control: &Control<'_>) -> Result<Plan> {
+    active(control)?;
+    let root = Root::open(root)?;
+    let (before, previous, mut files) = managed(&root)?;
+    let version = package.version();
+    ensure!(
+        version > previous,
+        "P99 v{previous} is already installed or newer than the selected package"
+    );
+    let mut expected: BTreeMap<_, _> = package.items.iter().map(|i| (i.path.as_str(), i)).collect();
+    let old = format!("p99-v{previous}");
+    let new = format!("p99-v{version}");
+    let mut unchanged = vec![];
+    let mut replacements = vec![];
+    let mut changes = vec![format!(
+        "Back up replaced files and {INVENTORY} in .eq-launcher-p99-v{previous}-backup-*"
+    )];
+    // The reviewed Package, not the installed JSON, determines which patch
+    // paths can be accessed. Resolve the entire set before opening any file.
+    for file in &mut files {
+        active(control)?;
+        let key = file.path.to_ascii_lowercase();
+        ensure!(
+            key != INVENTORY.to_ascii_lowercase() && !EXCLUDE.contains(&key.as_str()),
+            MANAGED
+        );
+        if file.component == "titanium" {
+            continue;
+        }
+        ensure!(file.component == old, MANAGED);
+        let item = expected.remove(file.path.as_str()).context(LAYOUT)?;
+        ensure!(file.size <= 32 << 20, "Oversized installed P99 entry");
+        let original = file.clone();
+        file.component.clone_from(&new);
+        if key == "eqhost.txt" {
+            // Preserve both SSO routing and the prior expected bytes. Never
+            // record the user's current configuration as a trusted baseline.
+            changes.push("Keep existing eqhost.txt for login routing".into());
+            continue;
+        }
+        if file.size == item.size && file.sha256 == item.sha256 {
+            unchanged.push(original);
+        } else {
+            file.size = item.size;
+            file.sha256.clone_from(&item.sha256);
+            changes.push(format!(
+                "Replace {} ({} → {} bytes)",
+                file.path, original.size, file.size
+            ));
+            replacements.push(Replacement {
+                before: original,
+                after: file.clone(),
+            });
+        }
+    }
+    ensure!(expected.is_empty(), LAYOUT);
+    for excluded in EXCLUDE {
+        let backup = format!("Titanium.stock/{excluded}.original");
+        let marker = files
+            .iter()
+            .find(|f| f.component == "titanium" && f.path.eq_ignore_ascii_case(&backup))
+            .context(MANAGED)?;
+        unchanged.push(marker.clone());
+    }
+    let document = inventory(&files)?;
+    ensure!(
+        document.len() as u64 <= INVENTORY_LIMIT,
+        "Oversized updated inventory"
+    );
+    let selection = manifest::resolve(&document, "titanium", &[])?;
+    ensure!(
+        selection.revision == format!("titanium-p99-v{version}"),
+        MANAGED
+    );
+    replacements.push(Replacement {
+        before,
+        after: entry(INVENTORY, &document),
+    });
+    changes.push(format!(
+        "Update {INVENTORY} from P99 v{previous} to v{version}"
+    ));
+    let mut plan = Plan {
+        root,
+        package,
+        previous,
+        unchanged,
+        replacements,
+        document,
+        changes,
+        budgets: vec![],
+    };
+    plan.recheck(false, control)?;
+    plan.budgets = plan.budget()?;
+    active(control)?;
+    Ok(plan)
+}
+
+fn backup_entry(file: &Entry) -> Entry {
+    Entry {
+        path: format!("{}.original", file.path),
+        ..file.clone()
+    }
+}
+
+fn backup(root: &Root, dest: &Root, file: &Entry, control: &Control<'_>) -> Result<()> {
+    root.check()?;
+    dest.check()?;
+    verify(root, file, control)?;
+    let copy = backup_entry(file);
+    check_mounts(dest, &copy)?;
+    ensure!(dest.size(&copy, true)?.is_none(), "Backup already exists");
+    let mut output = File::create_new(dest.path.join(&copy.path))?;
+    let source = File::open(root.path.join(&file.path))?;
+    ensure!(
+        io::copy(&mut source.take(file.size + 1), &mut output)? == file.size,
+        "File changed during backup"
+    );
+    output.sync_all()?;
+    drop(output);
+    verify(dest, &copy, control)
+}
+
+fn replace(
+    root: &Root,
+    from: &Entry,
+    source: &Root,
+    to: &Entry,
+    control: &Control<'_>,
+) -> Result<()> {
+    source.check()?;
+    root.check()?;
+    verify(source, to, control)?;
+    verify(root, from, control)?;
+    active(control)?;
+    fs::rename(source.path.join(&to.path), root.path.join(&from.path))
+        .with_context(|| format!("Could not replace {}", from.path))
+}
+
+/// Apply only after the caller has obtained approval for this exact plan.
+pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<()> {
+    active(control)?;
+    let root = &plan.root;
+    root.check()?;
+    let lock = entry(LOCK, &[]);
+    ensure!(
+        size(root, &lock)?.unwrap_or(0) == 0,
+        "Unexpected P99 lock contents"
+    );
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.path.join(LOCK))?;
+    lock.try_lock()
+        .context("Another P99 update is in progress")?;
+    plan.recheck(false, control)?;
+    plan.budget()?;
+
+    let stage = tempfile::Builder::new()
+        .prefix(".eq-launcher-p99-stage-")
+        .tempdir_in(&root.path)?;
+    let staged = Root::open(stage.path())?;
+    archive::extract(
+        &plan.package.bytes,
+        &staged.path,
+        &plan.package.items,
+        control,
+    )?;
+    active(control)?;
+    root.check()?;
+    staged.check()?;
+    File::create_new(staged.path.join(INVENTORY))?.write_all(&plan.document)?;
+    let saved = tempfile::Builder::new()
+        .prefix(&format!(".eq-launcher-p99-v{}-backup-", plan.previous))
+        .tempdir_in(&root.path)?;
+    let backups = Root::open(saved.path())?;
+    for change in &plan.replacements {
+        verify(&staged, &change.after, control)?;
+        backup(root, &backups, &change.before, control)?;
+    }
+    plan.recheck(false, control)?;
+    // Keep the backup on disk through publication, including after a crash.
+    let mut committed = 0;
+    let result = (|| -> Result<()> {
+        for change in &plan.replacements {
+            verify(&backups, &backup_entry(&change.before), control)?;
+            replace(root, &change.before, &staged, &change.after, control)?;
+            committed += 1;
+            (control.progress)(committed, plan.replacements.len());
+            active(control)?;
+        }
+        plan.recheck(true, control)
+    })();
+    if let Err(error) = result {
+        let rollback = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        };
+        let mut failed = vec![];
+        for change in plan.replacements[..committed].iter().rev() {
+            if replace(
+                root,
+                &change.after,
+                &backups,
+                &backup_entry(&change.before),
+                &rollback,
+            )
+            .is_err()
+            {
+                failed.push(change.before.path.as_str());
+            }
+        }
+        if !failed.is_empty() {
+            return Err(error.context(format!(
+                "Rollback incomplete for {}. Backup retained in {}",
+                failed.join(", "),
+                saved.keep().display()
+            )));
+        }
+        return Err(error);
+    }
+    let _ = saved.keep();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Cursor, path::PathBuf, sync::atomic::Ordering};
+    use tempfile::TempDir;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    const PATCH: [&str; 4] = [
+        "dsetup.dll",
+        "spells_us.txt",
+        "eqhost.txt",
+        "Resources/GlobalLoad.txt",
+    ];
+
+    fn control() -> Control<'static> {
+        static CANCEL: AtomicBool = AtomicBool::new(false);
+        Control {
+            cancel: &CANCEL,
+            progress: &|_, _| {},
+        }
+    }
+
+    fn package(version: u32, names: &[&str]) -> Result<Package> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for &name in names {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(if name == PATCH[3] { b"old" } else { b"new" })?;
+        }
+        Package::review(
+            version,
+            zip.finish()?.into_inner(),
+            "synthetic".into(),
+            None,
+        )
+    }
+
+    fn install() -> Result<TempDir> {
+        let root = tempfile::tempdir()?;
+        let mut files = vec![];
+        for name in EXCLUDE {
+            files.push(entry(
+                &format!("Titanium.stock/{}.original", name.to_ascii_uppercase()),
+                b"old",
+            ));
+        }
+        for name in PATCH {
+            let mut file = entry(name, b"old");
+            file.component = "p99-v62".into();
+            files.push(file);
+        }
+        for file in &files {
+            let path = root.path().join(&file.path);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, b"old")?;
+        }
+        fs::write(root.path().join(INVENTORY), inventory(&files)?)?;
+        fs::write(root.path().join("eqhost.txt"), b"custom routing")?;
+        fs::write(root.path().join("credentials.ini"), b"private")?;
+        Ok(root)
+    }
+
+    fn backup_dirs(root: &Path) -> Vec<PathBuf> {
+        fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".eq-launcher-p99-v62-backup-")
+            })
+            .map(|e| e.path())
+            .collect()
+    }
+
+    #[test]
+    fn read_only_preview_and_verified_upgrade_preserve_user_files() -> Result<()> {
+        let dir = install()?;
+        let root = dir.path();
+        let previous = fs::read(root.join(INVENTORY))?;
+        let plan = preview(root, package(63, &PATCH)?, &control())?;
+        assert_eq!(plan.version(), 63);
+        assert!(!plan.budgets().is_empty());
+        assert!(plan.changes().iter().any(|s| s.contains("dsetup.dll")));
+        assert!(!root.join(LOCK).exists() && backup_dirs(root).is_empty());
+        assert_eq!(fs::read(root.join(INVENTORY))?, previous);
+        apply(&plan, &control())?;
+        let backups = backup_dirs(root);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            fs::read(backups[0].join("Titanium.inventory.json.original"))?,
+            previous
+        );
+        for path in &PATCH[..2] {
+            assert_eq!(fs::read(root.join(path))?, b"new");
+            assert_eq!(
+                fs::read(backups[0].join(format!("{path}.original")))?,
+                b"old"
+            );
+        }
+        assert_eq!(fs::read(root.join(PATCH[2]))?, b"custom routing");
+        assert_eq!(fs::read(root.join("credentials.ini"))?, b"private");
+        assert_eq!(fs::read(root.join(PATCH[3]))?, b"old");
+        let (_, version, files) = managed(&Root::open(root)?)?;
+        assert_eq!(version, 63);
+        assert!(
+            files
+                .iter()
+                .all(|f| f.component == "titanium" || f.component == "p99-v63")
+        );
+        assert!(apply(&plan, &control()).is_err());
+        assert!(preview(root, package(63, &PATCH)?, &control()).is_err());
+        let next = preview(root, package(64, &PATCH)?, &control())?;
+        apply(&next, &control())?;
+        assert!(preview(root, package(63, &PATCH)?, &control()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_changed_file_sets_forged_paths_and_unmanaged_profiles() -> Result<()> {
+        let dir = install()?;
+        let root = dir.path();
+        let path = root.join(INVENTORY);
+        let old = fs::read(&path)?;
+        let mut added = PATCH.to_vec();
+        added.push("license.txt");
+        for names in [&PATCH[..3], &added[..]] {
+            assert!(preview(root, package(63, names)?, &control()).is_err());
+        }
+        let mut doc: serde_json::Value = serde_json::from_slice(&old)?;
+        doc["profiles"][0]["server"] = "eqemu".into();
+        fs::write(&path, serde_json::to_vec(&doc)?)?;
+        assert!(preview(root, package(63, &PATCH)?, &control()).is_err());
+        doc["profiles"][0]["server"] = "p99".into();
+        doc["files"][EXCLUDE.len()]["path"] = "credentials.ini".into();
+        fs::write(&path, serde_json::to_vec(&doc)?)?;
+        let err = preview(root, package(63, &PATCH)?, &control()).unwrap_err();
+        assert_eq!(err.to_string(), LAYOUT);
+        assert_eq!(fs::read(root.join("credentials.ini"))?, b"private");
+        Ok(())
+    }
+
+    #[test]
+    fn lock_and_stale_preview_cannot_overwrite_edits() -> Result<()> {
+        let dir = install()?;
+        let root = dir.path();
+        let plan = preview(root, package(63, &PATCH)?, &control())?;
+        let lock = File::create_new(root.join(LOCK))?;
+        lock.try_lock()?;
+        assert!(apply(&plan, &control()).is_err());
+        drop(lock);
+        for path in [
+            PATCH[1],
+            PATCH[3],
+            "Titanium.stock/ARENA.EQG.original",
+            INVENTORY,
+        ] {
+            let path = root.join(path);
+            let old = fs::read(&path)?;
+            fs::write(&path, b"mod")?;
+            assert!(preview(root, package(63, &PATCH)?, &control()).is_err());
+            assert!(apply(&plan, &control()).is_err());
+            assert_eq!(fs::read(&path)?, b"mod");
+            fs::write(path, old)?;
+        }
+        assert!(backup_dirs(root).is_empty());
+        assert_eq!(fs::read(root.join(PATCH[0]))?, b"old");
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_rolls_back_even_after_inventory_publication() -> Result<()> {
+        let dir = install()?;
+        let root = dir.path();
+        let plan = preview(root, package(63, &PATCH)?, &control())?;
+        let original = fs::read(root.join(INVENTORY))?;
+        for stop in 1..=plan.replacements.len() {
+            let cancel = AtomicBool::new(false);
+            let control = Control {
+                cancel: &cancel,
+                progress: &|n, total| {
+                    if total == plan.replacements.len() && n == stop {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                },
+            };
+            assert!(apply(&plan, &control).is_err());
+            assert!(cancel.load(Ordering::Relaxed));
+            assert_eq!(fs::read(root.join(INVENTORY))?, original);
+            assert_eq!(fs::read(root.join(PATCH[0]))?, b"old");
+            assert_eq!(fs::read(root.join(PATCH[1]))?, b"old");
+            assert!(backup_dirs(root).is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_keeps_concurrent_edit_and_retains_backup() -> Result<()> {
+        let dir = install()?;
+        let root = dir.path();
+        let plan = preview(root, package(63, &PATCH)?, &control())?;
+        let cancel = AtomicBool::new(false);
+        let control = Control {
+            cancel: &cancel,
+            progress: &|n, total| {
+                if n == 1 && total == plan.replacements.len() {
+                    fs::write(root.join(PATCH[0]), b"mod").unwrap();
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        };
+        let err = apply(&plan, &control).unwrap_err();
+        assert!(err.to_string().contains("Rollback incomplete"));
+        assert_eq!(fs::read(root.join(PATCH[0]))?, b"mod");
+        assert_eq!(
+            fs::read(backup_dirs(root)[0].join("dsetup.dll.original"))?,
+            b"old"
+        );
+        Ok(())
+    }
+}
