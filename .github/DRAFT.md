@@ -4,7 +4,7 @@ Use a spare game folder and media you are authorized to install. No game, game c
 
 | Download | Getting started |
 | --- | --- |
-| Windows x64 ZIP | Extract the ZIP and open `eq-launcher.exe`. The executable is unsigned. |
+| Windows x64 ZIP | Extract the ZIP and open the Authenticode-signed `eq-launcher.exe`. |
 | Linux x64 AppImage | On Ubuntu 22.04 or a compatible system, mark the AppImage executable and run it. If FUSE is unavailable, try `--appimage-extract-and-run`. |
 | macOS universal DMG | For Intel and Apple silicon. Mount the image and copy EQ Launcher to Applications. Signed with Developer ID and notarized by Apple. The DMG includes its notarization ticket. |
 
