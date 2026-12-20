@@ -1,0 +1,89 @@
+use super::*;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::sync::atomic::AtomicBool;
+
+#[test]
+fn signed_check_review_install_update_offline_and_rollback() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let root = folder.path().join("ma-client");
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[74; 32]).unwrap();
+    let keys = [TrustedKey {
+        id: "test",
+        public_key: pair.public_key().as_ref().try_into()?,
+    }];
+    let cancelled = AtomicBool::new(false);
+    let control = Control {
+        cancel: &cancelled,
+        progress: &|_, _| {},
+    };
+    let target = ma_store::host_target()?;
+    let check = |version: u64, release: &str, bytes: &[u8], name: &str, valid: bool| {
+        let doc = serde_json::to_vec(&json!({"schema":1,"key_id":"test","channel":"stable",
+    "version":version,"issued_at":100,"expires_at":200,"release":release,"notes":"Synthetic build",
+    "assets":[{"target":target,"name":name,"size":bytes.len(),"sha256":Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect::<String>()}]}))?;
+        let mut sig = pair.sign(&doc).as_ref().to_vec();
+        if !valid {
+            sig[0] ^= 1
+        }
+        authenticate(&root, &control, &keys, 101, &doc, &sig)
+    };
+    let first = filename("0.1.0", target);
+    let second = filename("0.2.0", target);
+    let initial = b"old";
+    let update = b"new";
+    assert!(check(1, "0.1.0", initial, &first, false).is_err());
+    assert!(check(1, "0.1.0", initial, &second, true).is_err());
+    assert!(!root.exists());
+    let plan = check(1, "0.1.0", initial, &first, true)?;
+    assert!(!plan.can_auto_update());
+    assert_eq!(plan.url(), format!("{REPO}/download/v0.1.0/{first}"));
+    assert!(apply(&root, &plan, &control, &initial[..], || Ok(200)).is_err());
+    assert!(apply(&root, &plan, &control, &initial[..1], || Ok(110)).is_err());
+    let old = apply(&root, &plan, &control, &initial[..], || Ok(110))?;
+    assert!(check(1, "0.1.0", initial, &first, true)?.is_current());
+    let next = check(2, "0.2.0", update, &second, true)?;
+    assert!(next.can_auto_update());
+    assert!(check(1, "0.1.0", initial, &first, true).is_err());
+    assert!(apply(&root, &plan, &control, &initial[..], || Ok(110)).is_err());
+    assert!(apply(&root, &next, &control, &initial[..], || Ok(110)).is_err());
+    assert_eq!(ma_store::current(&root, &control)?.unwrap().1, old);
+    cancelled.store(true, Ordering::Relaxed);
+    assert!(apply(&root, &next, &control, &update[..], || Ok(110)).is_err());
+    cancelled.store(false, Ordering::Relaxed);
+    let new = apply(&root, &next, &control, &update[..], || Ok(110))?;
+    assert_eq!(ma_store::current(&root, &control)?.unwrap().1, new);
+    assert_eq!(ma_store::rollback(&root, &control)?, old);
+    assert_eq!(ma_store::current(&root, &control)?.unwrap().1, old);
+    Ok(())
+}
+
+#[test]
+fn independently_reviewed_bootstrap_requires_exact_name_and_digest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let control = Control {
+        cancel: &AtomicBool::new(false),
+        progress: &|_, _| {},
+    };
+    let mut pin = Pin {
+        target: ma_store::host_target()?,
+        release: "0.1.0",
+        size: 3,
+        name: "bad.exe",
+        commit: "0123456789012345678901234567890123456789",
+        digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    };
+    assert!(bootstrap(dir.path(), &control, &pin).is_err());
+    pin.name = if cfg!(windows) {
+        "eq-client-v0.1.0-x86_64-pc-windows-msvc.exe"
+    } else {
+        "eq-client-v0.1.0-x86_64-unknown-linux-gnu"
+    };
+    let plan = bootstrap(dir.path(), &control, &pin)?;
+    assert!(!plan.can_auto_update());
+    assert!(apply(dir.path(), &plan, &control, &b"bad"[..], now).is_err());
+    let path = apply(dir.path(), &plan, &control, &b"abc"[..], now)?;
+    assert_eq!(std::fs::read(path)?, b"abc");
+    Ok(())
+}

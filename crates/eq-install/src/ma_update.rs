@@ -1,0 +1,323 @@
+//! Review and install standalone MA Client releases. Never run a download here.
+use crate::{
+    Control, github,
+    ma_store::{self, Asset},
+    preferences::{self, Preference},
+    titanium::fetch::Pace,
+    transfers,
+    trust::{self, Checkpoint, TrustedKey},
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[cfg(test)]
+mod tests;
+
+const REPO: &str = "https://github.com/eq-p99-tools/eq-client/releases";
+// Only reviewed keys and release pins shipped with the launcher are trusted.
+// No remote fallback when the signed channel is unavailable.
+const KEYS: &[TrustedKey<'static>] = &[];
+const PINS: &[Pin] = &[];
+
+struct Pin {
+    release: &'static str,
+    target: &'static str,
+    name: &'static str,
+    size: u64,
+    digest: &'static str,
+    commit: &'static str,
+}
+
+fn root() -> Result<PathBuf> {
+    Ok(crate::config_dir()?.join("ma-client"))
+}
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+fn active(control: &Control<'_>) -> Result<()> {
+    ensure!(!control.cancel.load(Ordering::Relaxed), "cancelled");
+    Ok(())
+}
+
+impl Preference for Checkpoint {
+    const MAX_BYTES: u64 = 1024;
+    // trust::verify_client validates all previous checkpoint fields.
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Eq, PartialEq)]
+struct Automatic(bool);
+impl Preference for Automatic {
+    const MAX_BYTES: u64 = 32;
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub fn auto_update() -> Result<bool> {
+    Ok(preferences::load::<Automatic>(&root()?.join("automatic.json"))?.is_some_and(|p| p.0))
+}
+
+pub fn set_auto_update(enabled: bool) -> Result<()> {
+    preferences::save(&root()?.join("automatic.json"), &Automatic(enabled))
+}
+
+pub fn current(control: &Control<'_>) -> Result<Option<(Asset, PathBuf)>> {
+    ma_store::current(&root()?, control)
+}
+pub fn previous() -> Result<Option<Asset>> {
+    ma_store::previous(&root()?)
+}
+pub fn rollback(control: &Control<'_>) -> Result<PathBuf> {
+    active(control)?;
+    set_auto_update(false)?;
+    ma_store::rollback(&root()?, control)
+}
+pub fn configured() -> bool {
+    ma_store::host_target()
+        .is_ok_and(|target| !KEYS.is_empty() || PINS.iter().any(|p| p.target == target))
+}
+
+#[derive(Clone, Debug)]
+pub struct Plan {
+    asset: Asset,
+    notes: String,
+    prior: Option<Asset>,
+    checkpoint: Option<Checkpoint>,
+    expires: u64,
+}
+
+impl Plan {
+    pub fn release(&self) -> &str {
+        &self.asset.release
+    }
+    pub fn notes(&self) -> &str {
+        &self.notes
+    }
+    pub fn size(&self) -> u64 {
+        self.asset.size
+    }
+    pub fn is_current(&self) -> bool {
+        self.prior.as_ref() == Some(&self.asset)
+    }
+    pub fn can_auto_update(&self) -> bool {
+        self.checkpoint.is_some() && self.prior.is_some() && !self.is_current()
+    }
+    fn url(&self) -> String {
+        format!(
+            "{REPO}/download/v{}/{}",
+            self.release(),
+            filename(self.release(), &self.asset.target)
+        )
+    }
+}
+
+fn filename(release: &str, target: &str) -> String {
+    format!(
+        "eq-client-v{release}-{target}{}",
+        std::env::consts::EXE_SUFFIX
+    )
+}
+
+fn review(
+    root: &Path,
+    control: &Control<'_>,
+    asset: Asset,
+    notes: String,
+    checkpoint: Option<Checkpoint>,
+    expires: u64,
+) -> Result<Plan> {
+    ma_store::preflight(root, &asset)?;
+    let prior = ma_store::current(root, control)?.map(|c| c.0);
+    Ok(Plan {
+        asset,
+        notes,
+        prior,
+        checkpoint,
+        expires,
+    })
+}
+
+fn bootstrap(root: &Path, control: &Control<'_>, pin: &Pin) -> Result<Plan> {
+    trust::validate_release(pin.release, "stable")?;
+    ensure!(
+        pin.target == ma_store::host_target()?
+            && filename(pin.release, pin.target) == pin.name
+            && pin.commit.len() == 40
+            && pin.commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid bootstrap pin"
+    );
+    ensure!(
+        preferences::load::<Checkpoint>(&root.join("stable.json"))?.is_none(),
+        "Signed channel required"
+    );
+    let asset = Asset {
+        release: pin.release.into(),
+        target: pin.target.into(),
+        sha256: pin.digest.into(),
+        size: pin.size,
+    };
+    review(
+        root,
+        control,
+        asset,
+        format!("Pinned build from source commit {}", pin.commit),
+        None,
+        u64::MAX,
+    )
+}
+
+fn authenticate(
+    root: &Path,
+    control: &Control<'_>,
+    keys: &[TrustedKey<'_>],
+    time: u64,
+    doc: &[u8],
+    sig: &[u8],
+) -> Result<Plan> {
+    active(control)?;
+    let path = root.join("stable.json");
+    let previous = preferences::load(&path)?;
+    let policy = trust::Policy {
+        keys,
+        channel: "stable",
+        now: time,
+        max_lifetime: 31 * 86400,
+        previous: previous.as_ref(),
+    };
+    let index = trust::verify_client(&policy, doc, sig)?;
+    let target = ma_store::host_target()?;
+    let file = index
+        .asset(target)
+        .context("No verified MA Client for this platform")?;
+    ensure!(
+        file.name() == filename(index.release(), target),
+        "Unexpected MA Client asset name"
+    );
+    let asset = Asset {
+        release: index.release().into(),
+        target: target.into(),
+        size: file.size(),
+        sha256: file.sha256().into(),
+    };
+    let plan = review(
+        root,
+        control,
+        asset,
+        index.notes().into(),
+        Some(index.checkpoint().clone()),
+        index.expires_at(),
+    )?;
+    let _lock = ma_store::lock(root)?;
+    active(control)?;
+    ensure!(
+        preferences::load::<Checkpoint>(&path)? == previous,
+        "Another check completed. Check again."
+    );
+    if previous.as_ref() != Some(index.checkpoint()) {
+        preferences::save(&path, index.checkpoint())?;
+    }
+    Ok(plan)
+}
+
+fn metadata(name: &str, max: u64, control: &Control<'_>) -> Result<Vec<u8>> {
+    active(control)?;
+    let mut bytes = Vec::new();
+    github::request(
+        &format!("{REPO}/latest/download/ma-client-index.{name}"),
+        max,
+        false,
+    )?
+    .take(max + 1)
+    .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= max, "Oversized MA Client metadata");
+    Ok(bytes)
+}
+
+pub fn check(control: &Control<'_>) -> Result<Plan> {
+    active(control)?;
+    let target = ma_store::host_target()?;
+    let root = root()?;
+    if KEYS.is_empty() {
+        let pin = PINS
+            .iter()
+            .find(|pin| pin.target == target)
+            .context("No verified MA Client release yet. Choose an existing executable.")?;
+        return bootstrap(&root, control, pin);
+    }
+    let doc = metadata("json", trust::MAX_INDEX_BYTES as u64, control)?;
+    let sig = metadata("sig", 64, control)?;
+    authenticate(&root, control, KEYS, now()?, &doc, &sig)
+}
+
+// Open only on first read. Store preflight, locking and verified cache reuse
+// happen before any request for executable bytes.
+struct Download<'a> {
+    plan: &'a Plan,
+    control: &'a Control<'a>,
+    pace: Pace,
+    response: Option<reqwest::blocking::Response>,
+}
+impl Read for Download<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let count = self
+            .pace
+            .limit(self.control, buf.len(), std::thread::sleep)
+            .map_err(io::Error::other)?;
+        if self.response.is_none() {
+            self.response = Some(
+                github::request(&self.plan.url(), self.plan.size(), true)
+                    .map_err(io::Error::other)?,
+            );
+        }
+        let n = self.response.as_mut().unwrap().read(&mut buf[..count])?;
+        self.pace.charge(n);
+        Ok(n)
+    }
+}
+
+fn apply(
+    root: &Path,
+    plan: &Plan,
+    control: &Control<'_>,
+    data: impl Read,
+    clock: impl Fn() -> Result<u64>,
+) -> Result<PathBuf> {
+    active(control)?;
+    ma_store::install_checked(root, &plan.asset, data, control, || {
+        ensure!(
+            clock()? < plan.expires,
+            "MA Client release expired. Check again."
+        );
+        ensure!(
+            preferences::load::<Checkpoint>(&root.join("stable.json"))? == plan.checkpoint,
+            "MA Client release changed. Check again."
+        );
+        ensure!(
+            ma_store::current(root, control)?.map(|a| a.0) == plan.prior,
+            "Installed MA Client changed. Check again."
+        );
+        Ok(())
+    })
+}
+
+pub fn install(plan: &Plan, control: &Control<'_>) -> Result<PathBuf> {
+    let rate = transfers::load(&crate::transfer_settings_path()?)?.bytes_per_second();
+    let data = Download {
+        plan,
+        control,
+        pace: Pace::new(rate)?,
+        response: None,
+    };
+    apply(&root()?, plan, control, data, now)
+}

@@ -211,7 +211,7 @@ pub fn preflight(root: &Path, asset: &Asset) -> Result<()> {
 
 // Hold a cooperative OS lock through the whole read-modify-publish cycle.
 // A lock file left after interruption is harmless: the OS releases its lock.
-fn lock(root: &Path) -> Result<File> {
+pub(super) fn lock(root: &Path) -> Result<File> {
     let mut dirs = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -231,6 +231,10 @@ fn lock(root: &Path) -> Result<File> {
     lock.try_lock()
         .context("Another MA Client update is in progress")?;
     Ok(lock)
+}
+
+pub(super) fn previous(root: &Path) -> Result<Option<Asset>> {
+    Ok(state(root)?.and_then(|p| p.previous))
 }
 
 pub fn current(root: &Path, control: &Control<'_>) -> Result<Option<(Asset, PathBuf)>> {
@@ -291,15 +295,27 @@ pub fn install(
     input: impl Read,
     control: &Control<'_>,
 ) -> Result<PathBuf> {
+    install_checked(root, asset, input, control, || Ok(()))
+}
+
+pub(super) fn install_checked(
+    root: &Path,
+    asset: &Asset,
+    input: impl Read,
+    control: &Control<'_>,
+    validate: impl Fn() -> Result<()>,
+) -> Result<PathBuf> {
     check_cancel(control)?;
     preflight(root, asset)?;
     let _lock = lock(root)?;
+    validate()?;
     preflight(root, asset)?;
     let previous = current(root, control)?.map(|(asset, _)| asset);
     if previous.as_ref() == Some(asset) {
         return Ok(asset.path(root));
     }
     let path = publish(root, asset, input, control)?;
+    validate()?;
     let next = Pointer {
         active: asset.clone(),
         previous,
