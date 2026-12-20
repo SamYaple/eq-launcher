@@ -1,8 +1,5 @@
 use eframe::egui::{self, Color32, RichText, Ui};
-use eq_install::{
-    State,
-    repair::{Plan, graphics},
-};
+use eq_install::{State, repair::graphics};
 use std::path::{Path, PathBuf};
 
 pub const TITANIUM_CLIENT: &str = "Titanium Client";
@@ -114,17 +111,44 @@ fn display_path(path: &str) -> String {
     }
 }
 
-pub fn repair_issues(ui: &mut Ui, plan: &Plan) {
-    file_issues(
-        ui,
-        plan.additions(),
-        plan.replacements(),
-        plan.backup_bytes(),
-        plan.unresolved(),
-    );
-    if !plan.additions().is_empty() || !plan.replacements().is_empty() {
-        storage(ui, plan.budgets(), plan.space_error());
+pub fn pack_issues(ui: &mut Ui, preview: &crate::https_packs::Preview) {
+    let files = preview.plan.additions();
+    if files.is_empty() && preview.unresolved().is_empty() {
+        ui.colored_label(MINT, "Selected packs are already installed.");
     }
+    for reason in preview.unresolved() {
+        ui.colored_label(GOLD, reason);
+    }
+    if files.is_empty() {
+        return;
+    }
+    let bytes = preview.download_bytes();
+    ui.strong(format!(
+        "Download {} over HTTPS · {} missing files",
+        capacity(bytes),
+        files.len()
+    ));
+    for archive in &preview.archives {
+        ui.label(format!(
+            "{}  ·  {}",
+            archive.destination,
+            capacity(archive.size)
+        ))
+        .on_hover_text(&archive.url);
+    }
+    storage(ui, preview.budgets(), preview.space_error());
+    ui.collapsing("Files to install", |ui| {
+        egui::ScrollArea::vertical().max_height(150.).show_rows(
+            ui,
+            18.,
+            files.len(),
+            |ui, rows| {
+                for row in rows {
+                    ui.label(&files[row].path);
+                }
+            },
+        );
+    });
 }
 
 pub fn torrent_issues(ui: &mut Ui, preview: &mut crate::torrents::Preview) {
@@ -310,43 +334,16 @@ pub fn confirm_torrent(
     })
 }
 
-pub fn confirm_repair(
+pub fn confirm_packs(
     ctx: &egui::Context,
-    plan: &Plan,
+    preview: &crate::https_packs::Preview,
     target: &Path,
-    donor: &Path,
 ) -> Option<bool> {
-    let action = if plan.replacements().is_empty() {
-        "Add verified files"
-    } else {
-        "Back up and repair"
-    };
-    confirmation(ctx, action, |ui| {
-        ui.heading("Apply this repair?");
-        ui.label(format!(
-            "Add {} missing files. Copy {} bytes in total.",
-            plan.additions().len(),
-            plan.bytes()
-        ));
-        replacements(ui, plan.replacements(), plan.backup_bytes());
-        egui::ScrollArea::vertical()
-            .id_salt("donor-paths")
-            .max_height(150.)
-            .show(ui, |ui| {
-                for (label, path) in [("From", donor), ("To", target)] {
-                    ui.strong(label);
-                    ui.label(display_path(&path.display().to_string()));
-                }
-            });
-        if !plan.unresolved().is_empty() {
-            ui.colored_label(
-                GOLD,
-                format!(
-                    "Issues that will remain unresolved: {}",
-                    plan.unresolved().len()
-                ),
-            );
-        }
+    confirmation(ctx, "Download and install", |ui| {
+        ui.heading("Install selected packs?");
+        ui.label(display_path(&target.display().to_string()));
+        ui.label("Existing files will be preserved. Each archive and selected file is checked before installation.");
+        pack_issues(ui, preview);
     })
 }
 
@@ -361,20 +358,12 @@ pub fn texture_list(ui: &mut Ui, plan: &graphics::Plan) {
         });
 }
 
-pub fn confirm_graphics(
-    ctx: &egui::Context,
-    plan: &graphics::Plan,
-    donor: Option<&Path>,
-) -> Option<bool> {
+pub fn confirm_graphics(ctx: &egui::Context, plan: &graphics::Plan) -> Option<bool> {
     confirmation(ctx, "Apply graphics change", |ui| {
         ui.heading("Replace the active textures?");
         ui.label("Close the game first. The launcher will verify and save the originals before copying textures into place.");
         ui.strong("Installation");
         ui.label(display_path(&plan.target().display().to_string()));
-        if let Some(path) = donor {
-            ui.strong("Source for uncached packs");
-            ui.label(display_path(&path.display().to_string()));
-        }
         texture_list(ui, plan);
     })
 }

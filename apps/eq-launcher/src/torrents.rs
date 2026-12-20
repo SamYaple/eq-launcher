@@ -112,6 +112,21 @@ impl Bundle {
         )
     }
 
+    // Only the compiled bundle and authenticated data channel can nominate
+    // a package containing a DLL. Never use a local installation inventory.
+    pub fn p99_release(&self) -> Result<Option<eq_install::manifest::P99Release>> {
+        use eq_install::manifest;
+        match self {
+            Self::Builtin {
+                manifest: bytes, ..
+            } => match manifest::p99_release(bytes)? {
+                Some(release) => Ok(Some(release)),
+                None => Ok(Some(manifest::bundled_p99()?)),
+            },
+            Self::Signed(release) => manifest::p99_release(release.manifest()),
+        }
+    }
+
     pub fn inventory(&self) -> Result<Catalog> {
         let manifest = match self {
             Self::Builtin { manifest, .. } => *manifest,
@@ -309,6 +324,58 @@ mod tests {
         assert!(dir.path().read_dir()?.next().is_none());
         app.set_inventory(dir.path());
         assert!(app.ready_torrent().is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires a trusted bundle and real HTTPS access to the approved pack archives"]
+    fn live_https_packs() -> Result<()> {
+        let bundle = BUNDLE.context("Build with a pinned bundle")?;
+        let mut inventory = bundle.inventory()?;
+        for i in 0..inventory.options.len() {
+            let enabled = inventory.options[i]
+                .publisher
+                .as_ref()
+                .is_some_and(|p| !p.archives.is_empty());
+            inventory.set_extra(i, enabled);
+        }
+        let selected = inventory.repair_selection()?;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("game");
+        let stage = dir.path().join("stage");
+        std::fs::create_dir(&root)?;
+        let control = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|n, t| {
+                if n == t && t > 1_000_000 {
+                    eprintln!("Downloaded {n} bytes");
+                }
+            },
+        };
+        let check =
+            || crate::https_packs::preview(bundle.clone(), &root, &stage, &selected, &control);
+        let preview = check()?;
+        let count = preview.plan.additions().len();
+        eprintln!(
+            "Reviewing {} archives and {count} files",
+            preview.archives.len()
+        );
+        assert!(!preview.archives.is_empty() && count > 0);
+        assert!(
+            preview.unresolved().is_empty(),
+            "{:?}",
+            preview.unresolved().first()
+        );
+        assert!(std::fs::read_dir(&root)?.next().is_none() && !stage.exists());
+        assert_eq!(preview.apply(&control)?, count);
+        let again = check()?;
+        assert!(again.plan.additions().is_empty() && again.archives.is_empty());
+        assert!(
+            again.unresolved().is_empty(),
+            "{:?}",
+            again.unresolved().first()
+        );
+        eprintln!("Verified {count} files and no repeat downloads");
         Ok(())
     }
 

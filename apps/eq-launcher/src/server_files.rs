@@ -1,17 +1,17 @@
-//! P99 version discovery, package review and managed updates.
+//! Manifest-based P99 package review and managed updates.
 use crate::view::*;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use eframe::egui::{self, Ui};
 use eq_install::{
     Control,
+    manifest::P99Release,
     titanium::{
         self,
         p99::{self, Package},
     },
-    transfers::Settings,
 };
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -22,9 +22,7 @@ use std::{
 
 enum ResultPage {
     Current,
-    Latest(u32),
     Preview(Box<p99::update::Plan>, Package),
-    Available(Package),
     Updated,
 }
 struct Task {
@@ -39,13 +37,10 @@ impl Drop for Task {
 
 #[derive(Default)]
 pub struct Panel {
-    latest: Option<u32>,
     reviewed: Option<Box<p99::update::Plan>>,
     task: Option<Task>,
     pub package: Option<Package>,
     message: Option<String>,
-    failed: bool,
-    copied: bool,
 }
 
 pub fn installed(root: &Path) -> Option<u32> {
@@ -66,11 +61,7 @@ pub fn describe(ui: &mut Ui, package: &Package) {
     if let Some(warning) = package.warning() {
         ui.colored_label(GOLD, warning);
     }
-    if package.version() == 62 {
-        ui.colored_label(MINT, "Matches the built-in SHA-256 for v62.");
-    } else {
-        ui.colored_label(GOLD,"New release. The publisher and contents have no built-in verification. Use only an official package you trust.");
-    }
+    ui.colored_label(MINT, "Package SHA-256 matches the release manifest.");
     ui.colored_label(
         GOLD,
         "Contains dsetup.dll and may include a launch script. Setup runs neither.",
@@ -94,8 +85,6 @@ impl Panel {
     }
     fn start(&mut self, action: impl FnOnce(&Control<'_>) -> Result<ResultPage> + Send + 'static) {
         self.message = None;
-        self.failed = false;
-        self.copied = false;
         self.reviewed = None;
         self.package = None;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -109,24 +98,12 @@ impl Panel {
         });
         self.task = Some(Task { cancel, result });
     }
-    pub fn check(&mut self, dir: PathBuf, current: Option<u32>, settings: Result<Settings>) {
-        self.start(move |control| {
-            let settings = settings
-                .context("Resolve the saved download settings before checking for updates.")?;
-            Ok(match p99::check(&dir, current, settings, control)? {
-                Some(pkg) => ResultPage::Available(pkg),
-                None => ResultPage::Current,
-            })
-        });
-    }
     pub fn draw(&mut self, ui: &mut Ui) -> bool {
         if let Some(task) = &self.task {
             match task.result.try_recv() {
                 Ok(result) => {
                     self.task = None;
                     match result {
-                        Ok(ResultPage::Available(pkg)) => self.package = Some(pkg),
-                        Ok(ResultPage::Latest(v)) => self.latest = Some(v),
                         Ok(ResultPage::Preview(plan, pkg)) => {
                             self.reviewed = Some(plan);
                             self.package = Some(pkg);
@@ -142,7 +119,6 @@ impl Panel {
                             return true;
                         }
                         Err(e) => {
-                            self.failed = true;
                             self.message = Some(format!("{e:#}"));
                         }
                     }
@@ -170,37 +146,6 @@ impl Panel {
         }
         if let Some(msg) = &self.message {
             ui.colored_label(GOLD, msg);
-            if self.failed
-                && self.package.is_none()
-                && let Ok(cwd) = std::env::current_dir()
-            {
-                let path = cwd.display().to_string();
-                ui.horizontal_wrapped(|ui| {
-                    // Only link to the fixed official home page. Do not use a URL from an error or listing.
-                    ui.hyperlink_to(
-                        "Open Project 1999 in browser",
-                        "https://www.project1999.com/",
-                    );
-                    if ui
-                        .button(if self.copied {
-                            "Folder path copied"
-                        } else {
-                            "Copy folder path"
-                        })
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(path.clone());
-                        self.copied = true;
-                    }
-                });
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("ZIP folder    {path}")).color(MUTED),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(path);
-            }
         }
         if let Some(pkg) = &self.package {
             describe(ui, pkg);
@@ -214,60 +159,7 @@ pub struct Updates {
     version: Option<u32>,
     panel: Panel,
     confirm: bool,
-    checking_site: bool,
     pub changed: bool,
-}
-
-#[test]
-fn browser_fallback_requires_click_and_uses_only_the_fixed_homepage() {
-    use egui::{Event, Modifiers, OutputCommand, PointerButton};
-    let ctx = egui::Context::default();
-    let mut panel = Panel {
-        message: Some("HTTP 403 from https://untrusted.invalid/".into()),
-        failed: true,
-        ..Default::default()
-    };
-    let mut frame = |events| {
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                events,
-                ..Default::default()
-            },
-            |ui| {
-                panel.draw(ui);
-            },
-        );
-        output.textures_delta.clear();
-        output
-    };
-    let first = frame(vec![]);
-    assert!(first.platform_output.commands.is_empty());
-    let mut click = |label: &str| {
-        let pos = first
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == label => {
-                    Some(t.visual_bounding_rect().center())
-                }
-                _ => None,
-            })
-            .expect("fallback action");
-        let mut events = vec![Event::PointerMoved(pos)];
-        events.extend([true, false].map(|pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        }));
-        frame(events).platform_output.commands
-    };
-    assert!(
-        matches!(click("Open Project 1999 in browser").as_slice(),[OutputCommand::OpenUrl(url)] if url.url=="https://www.project1999.com/")
-    );
-    assert!(
-        matches!(click("Copy folder path").as_slice(),[OutputCommand::CopyText(path)] if path==&std::env::current_dir().unwrap().display().to_string())
-    );
 }
 
 impl Updates {
@@ -284,56 +176,71 @@ impl Updates {
 
     pub fn open(&mut self, root: &Path) {
         self.resume(root);
-        if self.version.is_some() {
-            self.checking_site = true;
-            self.panel
-                .start(|control| Ok(ResultPage::Latest(p99::latest(control)?)));
-        }
     }
 
     /// Return true while the update has exclusive use of the installation.
-    pub fn draw(&mut self, ui: &mut Ui, root: &Path, proxy_closed: bool) -> bool {
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        root: &Path,
+        proxy_closed: bool,
+        release: Option<&P99Release>,
+    ) -> bool {
         let Some(current) = self.version else {
             return false;
         };
-        let idle = !self.panel.busy();
+        let newer = release.filter(|r| r.version > current);
         card(ui, |ui| {
             ui.strong(format!("Project 1999   /   v{current} installed"));
             if self.panel.draw(ui) {
                 self.version = installed(root);
-                self.panel.latest = None;
                 self.changed = true;
+                return;
             }
-            if let Some(new) = self.panel.latest
-                && new > current
+            if self.panel.busy() {
+                return;
+            }
+            // A refreshed manifest can supersede a pending review.
+            if let Some(pkg) = &self.panel.package
+                && !newer.is_some_and(|r| r.version == pkg.version() && r.sha256 == pkg.digest())
             {
-                ui.colored_label(GOLD, format!("Project 1999 lists a newer release, v{new}."));
+                self.confirm = false;
+                self.panel = Panel::default();
+                ui.colored_label(
+                    GOLD,
+                    "Release details changed. The old review was discarded.",
+                );
+                return;
             }
-            if self.panel.latest.is_some_and(|v| v <= current) && self.panel.message.is_none() {
-                ui.colored_label(MINT, "No newer release listed.");
-            }
+            let Some(release) = newer else {
+                return;
+            };
             if !proxy_closed {
                 ui.label("Close the proxy and game before updating.");
             }
-            if self.panel.reviewed.is_none()
-                && ui
-                    .add_enabled(
-                        idle && proxy_closed,
-                        egui::Button::new("Check and fetch newer files for review"),
-                    )
+            if self.panel.reviewed.is_none() {
+                ui.colored_label(
+                    GOLD,
+                    format!("Project 1999 v{} is available.", release.version),
+                );
+                if ui
+                    .add_enabled(proxy_closed, egui::Button::new("Fetch files for review"))
                     .clicked()
-            {
-                self.checking_site = false;
-                let root = root.to_owned();
-                self.panel.start(move |control| {
-                    let settings = eq_install::transfer_settings_path()
-                        .and_then(|p| eq_install::transfers::load(&p))?;
-                    let Some(pkg) = p99::check(&root, Some(current), settings, control)? else {
-                        return Ok(ResultPage::Current);
-                    };
-                    let plan = p99::update::preview(&root, pkg.clone(), control)?;
-                    Ok(ResultPage::Preview(Box::new(plan), pkg))
-                });
+                {
+                    let root = root.to_owned();
+                    let release = release.clone();
+                    self.panel.start(move |control| {
+                        let settings = eq_install::transfer_settings_path()
+                            .and_then(|p| eq_install::transfers::load(&p))?;
+                        let Some(pkg) =
+                            p99::check(&root, Some(current), &release, settings, control)?
+                        else {
+                            return Ok(ResultPage::Current);
+                        };
+                        let plan = p99::update::preview(&root, pkg.clone(), control)?;
+                        Ok(ResultPage::Preview(Box::new(plan), pkg))
+                    });
+                }
             }
             if let Some(plan) = &self.panel.reviewed {
                 ui.label("These files will change. Login routing is preserved.");
@@ -363,7 +270,7 @@ impl Updates {
                 ui.label("Close EQ and the proxy. Changed files will be backed up before replacement. A new DLL can run code when you next start EQ.");
                 ui.colored_label(
                     GOLD,
-                    "Only approve files you trust. This version has no built-in checksum.",
+                    "The package matches the release manifest. Approve only files you trust.",
                 );
             });
             if let Some(yes) = answer {
@@ -372,7 +279,6 @@ impl Updates {
                     && proxy_closed
                     && let Some(plan) = self.panel.reviewed.take()
                 {
-                    self.checking_site = false;
                     self.panel.start(move |control| {
                         p99::update::apply(&plan, control)?;
                         Ok(ResultPage::Updated)
@@ -380,12 +286,12 @@ impl Updates {
                 }
             }
         }
-        self.confirm || self.panel.reviewed.is_some() || (self.panel.busy() && !self.checking_site)
+        self.confirm || self.panel.reviewed.is_some() || self.panel.busy()
     }
 }
 
 #[test]
-fn resuming_managed_game_offers_updates_without_checking_site() -> Result<()> {
+fn play_only_offers_newer_manifest_releases_and_never_fetches_on_open() -> Result<()> {
     let temp = tempfile::tempdir()?;
     std::fs::write(
         temp.path().join(titanium::INVENTORY),
@@ -410,6 +316,33 @@ fn resuming_managed_game_offers_updates_without_checking_site() -> Result<()> {
     )?;
     updates.resume(temp.path());
     assert_eq!(updates.version, Some(62));
-    assert!(!updates.panel.busy() && !updates.checking_site);
+    updates.open(temp.path());
+    assert_eq!(updates.version, Some(62));
+    let ctx = egui::Context::default();
+    for version in [None, Some(61), Some(62), Some(63)] {
+        let release = version.map(|version| P99Release {
+            version,
+            url: format!("https://example.invalid/P99FilesV{version}.zip"),
+            sha256: "0".repeat(64),
+            size: 100,
+        });
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!updates.draw(ui, temp.path(), true, release.as_ref()));
+        });
+        output.textures_delta.clear();
+        let visible = |text: &str| {
+            output.shapes.iter().any(
+                |shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == text),
+            )
+        };
+        assert!(visible("Project 1999   /   v62 installed"));
+        assert_eq!(visible("Fetch files for review"), version == Some(63));
+        assert_eq!(
+            visible("Project 1999 v63 is available."),
+            version == Some(63)
+        );
+        assert!(!updates.panel.busy());
+        assert!(output.platform_output.commands.is_empty());
+    }
     Ok(())
 }

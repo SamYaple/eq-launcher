@@ -11,12 +11,11 @@ pub struct Pending {
 impl Launcher {
     pub(super) fn needs_refresh(&self, request: &Request) -> bool {
         matches!(self.bundle, Some(Bundle::Signed(_)))
-            && (matches!(request, Request::PreviewTorrent(_))
-                || self.catalog.name == torrents::NAME
-                    && matches!(
-                        request,
-                        Request::Scan | Request::Preview(_) | Request::PreviewGraphics(..)
-                    ))
+            && (matches!(
+                request,
+                Request::PreviewTorrent(_) | Request::PreviewPacks(_)
+            ) || self.catalog.name == torrents::NAME
+                && matches!(request, Request::Scan | Request::PreviewGraphics(..)))
     }
 
     pub(super) fn refresh_inventory(&mut self, request: Option<Request>) {
@@ -55,6 +54,7 @@ impl Launcher {
 
     fn use_inventory(&mut self, bundle: Bundle, request: Option<Request>) -> Result<()> {
         let next = bundle.inventory()?;
+        let release = bundle.p99_release()?;
         let packs = self.catalog.name == torrents::NAME;
         let changed = packs && next.bytes != self.catalog.bytes;
         let first = self.bundle.is_none();
@@ -69,9 +69,8 @@ impl Launcher {
         {
             self.catalog = next;
             self.include_damaged = false;
-            self.donor = None;
-            self.local_repair = false;
         }
+        self.p99_release = release;
         self.bundle = Some(bundle.clone());
         if first {
             self.bind_sharing(false);
@@ -85,6 +84,7 @@ impl Launcher {
         } else if let Some(request) = request {
             self.start_checked(match request {
                 Request::PreviewTorrent(_) => Request::PreviewTorrent(bundle),
+                Request::PreviewPacks(_) => Request::PreviewPacks(bundle),
                 other => other,
             });
         }

@@ -24,7 +24,16 @@
     ]
   },
   "skin-duxaui": {
-    "page": "https://www.project1999.com/forums/showthread.php?t=28335"
+    "page": "https://www.project1999.com/forums/showthread.php?t=28335",
+    "archives": [
+      {
+        "url": "https://drive.usercontent.google.com/download?id=1e8n_kUSglaa11uQEU5Aj5i8Lkv_y_nOU&export=download&confirm=t",
+        "sha256": "94a2f3570cc414874db00967e81f6e670ed0b10077ae5a60881d25fb317d71f6",
+        "size": 1161265,
+        "strip_prefix": "duxaui",
+        "destination": "uifiles/duxaui"
+      }
+    ]
   },
   "skin-rustle": {
     "page": "https://www.eqinterface.com/downloads/fileinfo.php?id=6828",

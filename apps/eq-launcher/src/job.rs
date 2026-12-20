@@ -19,9 +19,9 @@ pub enum Request {
     Scan,
     PreviewTorrent(crate::torrents::Bundle),
     ApplyTorrent(Box<crate::torrents::Preview>),
-    Preview(PathBuf),
-    Apply(repair::Plan),
-    PreviewGraphics(Option<PathBuf>, Vec<TextureChange>),
+    PreviewPacks(crate::torrents::Bundle),
+    ApplyPacks(Box<crate::https_packs::Preview>),
+    PreviewGraphics(Vec<TextureChange>),
     ApplyGraphics(graphics::Plan),
 }
 
@@ -30,7 +30,7 @@ pub enum Outcome {
     Inventory(Box<crate::torrents::Bundle>),
     Torrent(Box<crate::torrents::Preview>),
     Scanned(Report, usize),
-    Preview(repair::Plan),
+    Packs(Box<crate::https_packs::Preview>),
     Graphics(graphics::Plan),
     GraphicsApplied(Report, usize),
 }
@@ -41,8 +41,8 @@ impl Request {
             Self::PreviewTorrent(_) => "Checking files and free space",
             Self::ApplyTorrent(_) => "Downloading from peers",
             Self::Scan => "Checking installation",
-            Self::Preview(_) => "Checking source files",
-            Self::Apply(_) => "Repairing files and checking installation",
+            Self::PreviewPacks(_) => "Checking installed packs and free space",
+            Self::ApplyPacks(_) => "Downloading and verifying packs over HTTPS",
             Self::PreviewGraphics(..) => "Checking textures, saved originals and packs",
             Self::ApplyGraphics(_) => "Switching graphics and checking installation",
         }
@@ -67,12 +67,9 @@ impl Request {
                 )?)));
             }
             Self::ApplyTorrent(preview) => preview.apply(control)?,
-            Self::PreviewGraphics(source, files) => {
+            Self::PreviewGraphics(files) => {
                 return Ok(Outcome::Graphics(graphics::preview(
-                    &root,
-                    source.as_deref(),
-                    &files,
-                    control,
+                    &root, None, &files, control,
                 )?));
             }
             Self::ApplyGraphics(plan) => {
@@ -82,23 +79,13 @@ impl Request {
                     count,
                 ));
             }
-            Self::Preview(source) => {
-                let path =
-                    crate::review::repair_config(crate::review::config_path(), include_damaged)?;
-                let preview = if include_damaged {
-                    repair::preview_with_replacements
-                } else {
-                    repair::preview_with_exceptions
-                };
-                return Ok(Outcome::Preview(preview(
-                    &root,
-                    &source,
-                    &selection,
-                    control,
-                    path.as_deref(),
-                )?));
+            Self::PreviewPacks(bundle) => {
+                let staging = eq_install::config_dir()?.join("staging");
+                return Ok(Outcome::Packs(Box::new(crate::https_packs::preview(
+                    bundle, &root, &staging, &selection, control,
+                )?)));
             }
-            Self::Apply(plan) => repair::apply(&plan, control)?,
+            Self::ApplyPacks(preview) => preview.apply(control)?,
             Self::Scan => 0,
         };
         Ok(Outcome::Scanned(
@@ -136,6 +123,7 @@ impl Job {
     ) -> Self {
         let label = request.label();
         let download_bytes = match &request {
+            Request::ApplyPacks(preview) => usize::try_from(preview.download_bytes()).ok(),
             Request::ApplyTorrent(preview) => usize::try_from(preview.plan.bytes()).ok(),
             _ => None,
         };

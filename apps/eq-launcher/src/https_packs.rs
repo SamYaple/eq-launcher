@@ -263,6 +263,10 @@ pub fn preview(
 }
 
 impl Preview {
+    pub fn download_bytes(&self) -> u64 {
+        self.archives.iter().map(|a| a.size).sum()
+    }
+
     pub fn budgets(&self) -> &[VolumeBudget] {
         &self.budgets
     }
@@ -300,18 +304,25 @@ impl Preview {
             .map(|f| f.path.as_str())
             .collect();
         let mut staged = 0u64;
+        let total = usize::try_from(self.download_bytes())?;
+        let mut downloaded = 0usize;
         for (i, batch) in self.batches.iter().enumerate() {
             ensure!(!control.cancel.load(Ordering::Relaxed), "cancelled");
             self.bundle.recheck(control)?;
             self.plan.recheck_layer(&remaining)?;
             budget(&self.plan, &self.base, &self.batches[i..], staged)?;
+            let transfer = Control {
+                cancel: control.cancel,
+                progress: &|n, _| (control.progress)(downloaded + n, total),
+            };
             eq_install::pack_download::stage(
                 &batch.archive,
                 &batch.entries,
                 stage.path(),
                 self.settings,
-                control,
+                &transfer,
             )?;
+            downloaded += usize::try_from(batch.archive.size)?;
             for file in &batch.entries {
                 ensure!(remaining.remove(file.path.as_str()), "Unapproved pack file");
                 staged = staged

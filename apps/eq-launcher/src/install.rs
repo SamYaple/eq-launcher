@@ -1,4 +1,5 @@
 //! Guided, full-media setup. This flow cannot repair an existing installation.
+mod patch;
 #[cfg(test)]
 mod tests;
 
@@ -179,7 +180,8 @@ enum Media {
 
 pub struct Wizard {
     p99: bool,
-    patch: crate::server_files::Panel,
+    release: Option<eq_install::manifest::P99Release>,
+    patch: Option<patch::Review>,
     parent: Option<PathBuf>,
     name: String,
     media: Media,
@@ -200,6 +202,14 @@ impl Default for Wizard {
 }
 
 impl Wizard {
+    pub fn for_release(release: Option<eq_install::manifest::P99Release>) -> Self {
+        Self {
+            p99: release.is_some(),
+            release,
+            ..Self::default()
+        }
+    }
+
     fn with_preferences(preferences: Result<PathBuf>) -> Self {
         let stored = preferences
             .as_ref()
@@ -210,8 +220,9 @@ impl Wizard {
             Err(e) => (None, Some(format!("Cannot read transfer limits. {e:#}"))),
         };
         Self {
-            p99: false,
-            patch: Default::default(),
+            p99: true,
+            release: eq_install::manifest::bundled_p99().ok(),
+            patch: None,
             preferences,
             limits: saved.unwrap_or_default(),
             saved,
@@ -239,10 +250,10 @@ impl Wizard {
         );
         eq_install::manifest::validate_path(&self.name)?;
         ensure!(
-            self.saved.is_some() || !matches!(self.media, Media::Archive),
+            self.saved.is_some() || (!self.p99 && !matches!(self.media, Media::Archive)),
             "Unable to read the saved download limit. Resolve the settings error before downloading."
         );
-        let plan = titanium::preview_with_settings(
+        titanium::preview_with_settings(
             &parent.join(&self.name),
             match &self.media {
                 Media::Archive => Source::Archive,
@@ -251,17 +262,21 @@ impl Wizard {
                 Media::Cds(None) => anyhow::bail!("Choose the root folder of disc 1."),
             },
             self.limits,
-        )?;
+        )
+    }
+
+    fn start_review(&mut self) -> Result<()> {
+        let plan = self.preview()?;
         if self.p99 {
-            plan.with_p99(
-                self.patch
-                    .package
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("Check P99 files first."))?,
-            )
+            let release = self
+                .release
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("No P99 release in the trusted file list."))?;
+            self.patch = Some(patch::Review::start(plan, release)?);
         } else {
-            Ok(plan)
+            self.plan = Some(plan);
         }
+        Ok(())
     }
 
     fn limits_ui(&mut self, ui: &mut Ui) {
@@ -374,8 +389,9 @@ impl Wizard {
                     let path = parent.join(&self.name).display().to_string();
                     ui.add(egui::Label::new(egui::RichText::new(&path).color(MUTED)).truncate())
                         .on_hover_text(path);
+                } else {
+                    ui.colored_label(MUTED, "Setup stops if this folder already exists.");
                 }
-                ui.colored_label(MUTED, "Setup stops if this folder already exists.");
             });
             ui.separator();
             field(ui, "Server files", |ui| {
@@ -386,34 +402,13 @@ impl Wizard {
                     ui.colored_label(MUTED, "Quarm requires TAKP media. Setup is unavailable.");
                     ui.colored_label(MUTED, "RoF2 is a separate generation. No setup or launch profile is available.");
                 });
-                if ui
-                    .checkbox(&mut self.p99, "Include Project 1999 files")
-                    .changed()
-                {
-                    self.patch = Default::default();
+                if ui.add_enabled(self.release.is_some(), egui::Checkbox::new(&mut self.p99, "Include P99 Files"))
+                    .on_disabled_hover_text("No P99 package is listed in the trusted manifest.")
+                    .on_hover_text("Review checks for a matching local ZIP before downloading. Clear for stock Titanium.")
+                    .changed() {
                     self.message = None;
                 }
-                if self.p99 {
-                    ui.colored_label(MUTED, "Use a matching ZIP from the working directory or download it from project1999.com for review.");
-                    if ui
-                        .add_enabled(
-                            self.parent.is_some() && !self.patch.busy(),
-                            egui::Button::new("Check P99 files and download if needed"),
-                        )
-                        .clicked()
-                        && let Some(parent) = self.parent.clone()
-                    {
-                        let settings = self
-                            .saved
-                            .map(|_| self.limits)
-                            .ok_or_else(|| anyhow::anyhow!("Invalid transfer settings"));
-                        self.patch.check(parent, None, settings);
-                    }
-                }
             });
-            if self.p99 {
-                field(ui, "", |ui| self.patch.draw(ui));
-            }
         });
         let needed = if matches!(self.media, Media::Cds(None)) {
             Some("Choose the root folder of disc 1.")
@@ -423,23 +418,32 @@ impl Wizard {
             Some("Choose a parent folder to continue.")
         } else if self.name.is_empty() {
             Some("Enter a new folder name.")
-        } else if self.p99 && self.patch.package.is_none() {
-            Some("Check the Project 1999 files first.")
         } else {
             None
         };
         ui.horizontal_wrapped(|ui| {
             if primary(ui, "Review installation", needed.is_none()) {
                 self.message = None;
-                match self.preview() {
-                    Ok(plan) => self.plan = Some(plan),
-                    Err(err) => self.message = Some(format!("{err:#}")),
+                if let Err(err) = self.start_review() {
+                    self.message = Some(format!("{err:#}"));
                 }
             }
-            ui.colored_label(
-                MUTED,
-                needed.unwrap_or("Review disk space before installing."),
-            );
+            if let Some(reason) = needed {
+                ui.colored_label(MUTED, reason);
+            } else if self.p99
+                && let Some(release) = &self.release
+            {
+                ui.colored_label(
+                    MUTED,
+                    format!(
+                        "Fetches P99 v{} if needed ({:.1} MiB).",
+                        release.version,
+                        release.size as f64 / 1048576.
+                    ),
+                );
+            } else {
+                ui.colored_label(MUTED, "Review disk space before installing.");
+            }
         });
     }
 
@@ -566,6 +570,17 @@ impl Wizard {
             return Action::Back;
         }
         ui.heading("New Titanium installation");
+        if let Some(review) = &mut self.patch {
+            if let Some(result) = review.poll(ui) {
+                self.patch = None;
+                match result {
+                    Ok(plan) => self.plan = Some(plan),
+                    Err(error) => self.message = Some(error.to_string()),
+                }
+                ui.ctx().request_repaint();
+            }
+            return Action::Stay;
+        }
         if self.worker.is_some() {
             self.progress(ui);
             // Publish the selection immediately, even if the user closes

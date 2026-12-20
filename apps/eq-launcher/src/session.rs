@@ -545,6 +545,7 @@ impl Session {
         health: &str,
         can_verify: bool,
         seeding: Option<&str>,
+        release: Option<&eq_install::manifest::P99Release>,
     ) -> Action {
         self.poll(ui.ctx());
         if self.loading_choice(ui) {
@@ -669,7 +670,7 @@ impl Session {
             && ui
                 .add_enabled_ui(!self.proxy_dialog, |ui| {
                     self.updates
-                        .draw(ui, &self.root, self.proxy_child.is_none())
+                        .draw(ui, &self.root, self.proxy_child.is_none(), release)
                 })
                 .inner;
         if self.updating {

@@ -35,6 +35,7 @@ fn opening_setup_and_choosing_a_parent_never_starts_a_download() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let ctx = egui::Context::default();
     let mut wizard = Wizard::default();
+    assert!(wizard.p99 && wizard.patch.is_none());
     assert!(matches!(wizard.media, Media::Archive));
     assert!(wizard.preview().is_err());
     frame(&ctx, &mut wizard, None);
@@ -44,6 +45,7 @@ fn opening_setup_and_choosing_a_parent_never_starts_a_download() -> Result<()> {
     frame(&ctx, &mut wizard, None);
     assert!(wizard.plan.is_none() && wizard.worker.is_none());
     assert!(wizard.installed.is_none());
+    assert!(wizard.patch.is_none());
     assert_eq!(fs::read_dir(temp.path())?.count(), 0);
     Ok(())
 }
@@ -54,6 +56,7 @@ fn download_limit_is_frozen_at_review_and_unreadable_preferences_block_network()
     let mut wizard = Wizard {
         parent: Some(temp.path().canonicalize()?),
         saved: None,
+        p99: false,
         ..Default::default()
     };
     assert!(wizard.preview().is_err());
@@ -75,6 +78,7 @@ fn invalid_names_never_reach_confirmation() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut wizard = Wizard {
         parent: Some(temp.path().canonicalize()?),
+        p99: false,
         ..Default::default()
     };
     for name in [
@@ -96,6 +100,7 @@ fn stale_dialog(keys: &[Key], approved: bool) -> Result<()> {
     let ctx = egui::Context::default();
     let mut wizard = Wizard {
         parent: Some(root.clone()),
+        p99: false,
         ..Default::default()
     };
     let plan = match wizard.preview() {
@@ -164,6 +169,16 @@ fn moving_focus_and_approving_rechecks_the_destination_before_download() -> Resu
 #[test]
 #[ignore = "Requires EQ_TITANIUM_ISOS and enough space for a disposable full installation"]
 fn offline_media_through_the_desktop_worker() -> Result<()> {
+    media_through_desktop_worker(false)
+}
+
+#[test]
+#[ignore = "Downloads the manifest P99 ZIP and requires EQ_TITANIUM_ISOS for a disposable installation"]
+fn manifest_p99_review_then_install() -> Result<()> {
+    media_through_desktop_worker(true)
+}
+
+fn media_through_desktop_worker(include_patch: bool) -> Result<()> {
     let images = std::env::var_os("EQ_TITANIUM_ISOS").expect("missing ISO paths");
     let mut isos: Vec<_> = std::env::split_paths(&images).collect();
     assert_eq!(isos.len(), 5);
@@ -179,9 +194,25 @@ fn offline_media_through_the_desktop_worker() -> Result<()> {
     let mut wizard = Wizard {
         parent: Some(temp.path().canonicalize()?),
         media: Media::Isos(isos.clone()),
-        ..Default::default()
+        p99: include_patch,
+        ..Wizard::with_preferences(Ok(temp.path().join("limits.json")))
     };
-    wizard.plan = Some(wizard.preview()?);
+    wizard.limits.max_download_mb_per_sec = 60;
+    wizard.start_review()?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while wizard.patch.is_some() {
+        assert!(Instant::now() < deadline);
+        frame(&ctx, &mut wizard, None);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(wizard.message.is_none(), "{:?}", wizard.message);
+    assert!(wizard.worker.is_none() && fs::read_dir(temp.path())?.next().is_none());
+    if include_patch {
+        let expected = wizard.release.as_ref().unwrap();
+        let pkg = wizard.plan.as_ref().unwrap().p99_package().unwrap();
+        assert_eq!(pkg.version(), expected.version);
+        assert_eq!(pkg.digest(), expected.sha256);
+    }
     for key in [None, None, Some(Tab), None, Some(Enter)] {
         frame(&ctx, &mut wizard, key);
     }
@@ -196,7 +227,15 @@ fn offline_media_through_the_desktop_worker() -> Result<()> {
     frame(&ctx, &mut wizard, None);
     let root = wizard.installed.expect("missing installation");
     let catalog = crate::Catalog::installed(&root)?.expect("installed file list");
-    assert_eq!(catalog.selection()?.files.len(), titanium::FILE_COUNT);
+    if include_patch {
+        assert_eq!(
+            crate::server_files::installed(&root),
+            wizard.release.map(|p| p.version)
+        );
+        assert!(root.join("Titanium.stock").is_dir());
+    } else {
+        assert_eq!(catalog.selection()?.files.len(), titanium::FILE_COUNT);
+    }
     assert_eq!(lengths()?, before);
     assert_eq!(fs::read_dir(temp.path())?.count(), 1);
     Ok(())
@@ -294,6 +333,9 @@ fn compact_media_and_inline_limits_persist_without_starting_installation() -> Re
     assert_eq!(reopened.limits.max_download_mb_per_sec, 60);
     assert_eq!(reopened.limits.max_torrent_connections, 35);
     assert_eq!(transfers::load(&prefs)?, reopened.limits);
+    assert!(reopened.p99);
+    click(&mut app, &ctx, "Include P99 Files");
+    assert!(!app.install.as_ref().unwrap().p99);
     click(&mut app, &ctx, "Physical CDs");
     assert!(matches!(
         app.install.as_ref().unwrap().media,
@@ -418,6 +460,7 @@ fn approved_empty_drive_reports_first_disc_error_and_cleans_up_on_cancel() -> Re
     let mut wizard = Wizard::with_preferences(Ok(root.join("test-limits.json")));
     wizard.parent = Some(root.clone());
     wizard.media = Media::Cds(Some(drive));
+    wizard.p99 = false;
     let plan = match wizard.preview() {
         Ok(plan) => plan,
         Err(err) if err.to_string().contains("Insufficient disk space") => return Ok(()),

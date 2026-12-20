@@ -225,12 +225,12 @@ uses a synthetic ZIP name and digest.
 ~~~
 
 The signed data release covers these fields through its manifest digest.
-The launcher parses metadata only. It does not fetch or install publisher
-archives. The torrent builder ignores these references, so existing repair
+The launcher uses approved archives to install missing optional pack files
+over HTTPS. The torrent builder ignores these references, so existing repair
 layers retain their metadata.
 
 * Use canonical HTTPS URLs without credentials, fragments, explicit ports
-  or percent encoding. The only query forms are numeric EQInterface
+  or percent encoding. The only landing page query forms are numeric EQInterface
   /downloads/fileinfo.php?id=N and Project 1999 /forums/showthread.php?t=N.
   Built-in page domains include the EQ Maps, EQInterface, RedGuides and
   Project 1999 www hosts, wiki.project1999.com, github.com and drive.google.com.
@@ -240,7 +240,9 @@ layers retain their metadata.
 * Each component allows up to 16 distinct archive URLs. Direct ZIPs must
   end in .zip on www.eqmaps.info or www.eqinterface.com, or use
   https://codeload.github.com/OWNER/REPO/zip/FULL_COMMIT with 40 lowercase
-  hex digits. Require a byte size from 1 through 8 GiB and a lowercase
+  hex digits. Google Drive ZIPs use the exact download form
+  `https://drive.usercontent.google.com/download?id=FILE_ID&export=download&confirm=t`.
+  Require a byte size from 1 through 8 GiB and a lowercase
   SHA-256 digest for each complete ZIP. Redirects and authentication
   parameters have no representation.
 * Strip the exact *strip_prefix* folder, using an empty string for the ZIP
@@ -249,7 +251,7 @@ layers retain their metadata.
   or uifiles/FOLDER directory. Multiple archives may contribute to the
   same directory. Only files listed for that component qualify. Stock
   UI replacements, executables and settings are excluded.
-* A future downloader must reject redirects and nonpublic addresses,
-  verify the archive before extraction, reject links and duplicate paths
-  across archives, and verify every selected file by size and SHA-256.
+* Downloads use approved HTTPS hosts and reject redirects. The launcher
+  verifies the archive before extraction and checks selected files against
+  their manifest sizes and SHA-256 values before installation.
   URL syntax checks alone cannot establish the identity of a publisher.

@@ -129,6 +129,13 @@ fn hex(s: &str, len: usize) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
+impl Archive {
+    /// Recheck the URL and archive pin immediately before use.
+    pub fn validate(&self) -> Result<()> {
+        archive(self)
+    }
+}
+
 fn archive(a: &Archive) -> Result<()> {
     let url = https(&a.url)?;
     let path = url.path();

@@ -179,7 +179,8 @@ fn donor_source(
     control: &Control<'_>,
 ) -> Result<Entry> {
     if plan.donor.is_none() {
-        let root = Root::open(donor.context("Select a source for uncached graphics")?)?;
+        let root =
+            Root::open(donor.context("Install the graphics pack before switching textures")?)?;
         ensure!(
             !root.contains(&plan.target)? && !plan.target.contains(&root)?,
             "Target and donor overlap"

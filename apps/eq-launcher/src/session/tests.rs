@@ -14,7 +14,7 @@ fn proxy_toggle_preserves_play_layout_and_never_launches() {
         s.use_sso = checked;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(545.);
-            assert_eq!(s.draw(ui, "Not checked", true, None), Action::Stay);
+            assert_eq!(s.draw(ui, "Not checked", true, None, None), Action::Stay);
         });
         out.textures_delta.clear();
         let find = |label: &str| {
@@ -75,7 +75,10 @@ fn inline_proxy_settings_reopens_controls_without_starting_a_process() {
                 ..Default::default()
             },
             |ui| {
-                assert_eq!(session.draw(ui, "Not checked", true, None), Action::Stay);
+                assert_eq!(
+                    session.draw(ui, "Not checked", true, None, None),
+                    Action::Stay
+                );
             },
         );
         out.textures_delta.clear();
@@ -116,7 +119,7 @@ fn resume_shows_play_without_restoring_readiness_or_starting_a_launch() -> Resul
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         ui.set_width(545.);
         assert_eq!(
-            session.draw(ui, "Not checked yet", false, None),
+            session.draw(ui, "Not checked yet", false, None, None),
             Action::Stay
         );
     });

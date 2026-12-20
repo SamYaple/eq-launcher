@@ -460,8 +460,12 @@ impl Dialog {
                 job.draw(ui);
                 return Action::Stay;
             }
+            // The preceding progress view can be only a few lines tall.
+            // Recompute the available viewport before shrinking to content.
+            let available = (ctx.content_rect().height() - 80.).max(120.);
             egui::ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 80.).max(120.))
+                .min_scrolled_height(available)
+                .max_height(available)
                 .show(ui, |ui| self.choices(ui))
                 .inner
         });
@@ -516,7 +520,7 @@ mod tests {
             },
             |ui| {
                 assert_eq!(
-                    s.draw(ui, "Not checked", false, None),
+                    s.draw(ui, "Not checked", false, None, None),
                     crate::session::Action::Stay
                 );
             },
@@ -544,6 +548,40 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }));
         events
+    }
+
+    #[test]
+    fn short_progress_view_does_not_clip_the_client_actions() {
+        let mut s = Session {
+            ma_dialog: Some(local_dialog()),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        crate::view::theme(&ctx);
+        let (_tx, result) = mpsc::channel();
+        s.ma_dialog.as_mut().unwrap().job = Some(Job {
+            title: "Checking",
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Mutex::new((0, 0))),
+            result,
+        });
+        for _ in 0..4 {
+            frame(&mut s, &ctx, vec![]);
+        }
+        s.ma_dialog.as_mut().unwrap().job = None;
+        for _ in 0..4 {
+            frame(&mut s, &ctx, vec![]);
+        }
+        let output = frame(&mut s, &ctx, vec![]);
+        for label in ["Use installed version", "Choose a local executable"] {
+            assert!(
+                output.shapes.iter().any(|shape| matches!(
+                    &shape.shape, egui::Shape::Text(t) if t.galley.text() == label
+                    && shape.clip_rect.contains_rect(t.visual_bounding_rect())
+                )),
+                "Clipped {label}"
+            );
+        }
     }
 
     #[test]

@@ -29,10 +29,10 @@ cargo run --locked --release -p eq-launcher
    establish publisher authenticity.
 2. Choose an existing parent folder and a new folder name. Even an empty
    existing destination is refused. Use a trusted, private local volume.
-3. Optionally choose **Include Project 1999 server files** and check the
-   current package. See below for source, contents and trust details.
+3. **Include P99 Files** starts checked. Clear the box for stock Titanium.
 4. Select **Review installation** to see the source, destination and peak
-   storage estimate. No downloads or writes take place during preview.
+   storage estimate. With P99 selected, review also obtains and verifies
+   the 32 MiB patch. No game files are installed during review.
    Approve **Download and install** or **Install from media** to continue.
 5. Setup verifies and stages the full game group, including the original
    executable, then checks every file before moving the folder into place.
@@ -94,17 +94,12 @@ build are untested. Partial media installs are unsupported.
 
 ### Project 1999 server files
 
-Choose a destination, then check P99 files. The launcher checks the
-[official homepage](https://www.project1999.com/) for a version link. It
-looks in its working directory for a matching `P99FilesV<number>.zip`
-and otherwise requests that version from the official site. If the site
-requires a browser, select **Open Project 1999 in browser**. Complete the
-site's check there. Use **Copy folder path** to save the official ZIP in
-the displayed working directory with its original name, then retry the
-check. If version discovery fails, the launcher can
-offer the highest local version with a warning. Never use a ZIP you don't
-trust. Version 62 has a built-in SHA-256 pin. For later releases the hash
-identifies the reviewed bytes and cannot establish publisher authenticity.
+Setup and Play use the same P99 release entry in the trusted resource
+manifest. It supplies the version, download URL, file size and SHA-256.
+The bundled [release entry](manifests/p99.json) uses the v62 ZIP on Google
+Drive. A matching filename in the working directory takes precedence.
+Both sources must match the manifest before the launcher inspects the ZIP.
+The reviewed bytes stay in memory until you approve or cancel.
 
 Review the version, source, package contents and hash before approving.
 The package includes a DLL that the game can load. The launcher never runs
@@ -112,8 +107,8 @@ the supplied batch file. Setup keeps the displaced stock files and five
 conflicting files from the [P99 setup guide](https://www.project1999.com/forums/showthread.php?nojs=1&p=2905654)
 in `Titanium.stock` inside the new installation.
 
-For managed P99 installations, opening Play checks the official listing for
-updates. Fetch a newer version for review and approve it to let the launcher
+For managed P99 installations, Play offers an update only when the manifest
+lists a newer version. Fetch it for review and approve it to let the launcher
 back up and replace changed files. Close the game and proxy first. Updates
 preserve `eqhost.txt` and stop if other managed files have been edited or
 the package layout has changed. An interrupted update may require manual
@@ -134,8 +129,7 @@ The launcher saves just the local game folder in `installation.json`
 under the per-user configuration directory. If the drive is unavailable,
 the setup screen returns and the saved path is preserved. Restarting
 loads the local inventory if present. It does not start a scan, a
-download, the proxy or the game. Use the P99 check button to look for
-updates after resuming.
+download, the proxy or the game.
 
 ## Play and optional SSO
 
@@ -178,7 +172,7 @@ builds may lack these modes. The launcher never supplies login credentials.
 
 Without a configured repair bundle, the built-in demo uses synthetic files. It cannot establish
 whether a real EQ installation is complete. Follow the
-[demo instructions](manifests/README.md) to create two disposable folders.
+[demo instructions](manifests/README.md) to create a disposable installation.
 
 1. Open **Manage files** and choose the installation folder. For a demo, pick an existing
    empty directory. Select a profile and optional components.
@@ -186,20 +180,21 @@ whether a real EQ installation is complete. Follow the
    see a missing zone and its shared dependency. Choose any combination of
    compatible map packs and UI skins. Skin selection controls installation
    only. Conflicting files must be resolved by deselecting a pack.
-3. **Torrent** is the default source on builds with a pinned repair bundle.
-   For offline repair, select **Local folder**, pick a separate source
-   folder and choose **Preview repair**. Inspect the
-   additions, peak space needed on each drive and unresolved items. If there
-   is too little space, free space or change the destination and preview again.
-   A partial donor is fine. By default repair fills only missing files.
+3. For new packs, use **Zones & packs**. Choose the packs and select
+   **Install packs**. Review download sizes, file paths and free space,
+   then confirm **Download and install**. The launcher uses HTTPS for
+   approved publisher ZIPs, verifies the archive and each selected file,
+   and preserves existing files. Packs without a verified archive cannot
+   be fetched this way.
+4. Use **Preview repair** for torrent repairs. Inspect additions, peak
+   space and unresolved issues. By default repair fills only missing files.
    **Include damaged files** also previews replacements for eligible game
    data with a different size or SHA-256. This can include intentional
    edits. Review the list before approving. Allowed differences are skipped.
    Setup backs up originals before replacing them.
-4. Choose **Review repair** to check the source, destination, file count,
+5. Choose **Review repair** to check the source, destination, file count,
    bytes and unresolved issues. **Cancel** or Escape returns to the preview
-   without writing. Choose **Add verified files** for a local source
-   or **Download and repair** for torrents. The app
+   without writing. Choose **Download and repair** to proceed. The app
    checks each staged file and scans the destination again. Repeat the preview
    after interruption. Files already added remain in place.
 
@@ -247,8 +242,7 @@ additional private IPv4 seed address and port. It appears in the confirmation
 dialog and works alongside public discovery. This is useful when the router
 cannot loop traffic back to a local seed. Leave it unset for distribution.
 
-Only open local manifests and sources you trust. Scans and donor repairs work
-offline. Donor repair cannot install executables.
+Verification runs offline. The launcher uses torrents for repairs.
 Existing maps, skins and settings are preserved. Close the game before
 making changes. Use stable, trusted directories without links or concurrent
 writers. Space checks cannot reserve a drive against other programs. A crash can leave a temporary
@@ -267,8 +261,8 @@ support in the client. The Titanium Client uses one pack at a time.
 
 1. In **classic-original**, verify the stock installation before the first
    switch. Select one graphics pack or clear the selection to restore stock.
-2. Choose **Preview graphics change**. New textures can come from the
-   source folder's matching pack directory or from loose files. The launcher
+2. Choose **Preview graphics change**. First install the pack into its
+   separate folder. The launcher
    checks the active files, backups, pack contents and available space.
 3. Close the game. Inspect the proposed replacements, then choose
    **Review graphics change** and **Apply graphics change**. The launcher

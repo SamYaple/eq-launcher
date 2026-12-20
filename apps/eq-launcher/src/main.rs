@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod brand;
+mod https_packs;
 mod install;
 mod job;
 mod proxy_setup;
@@ -433,12 +434,11 @@ struct Launcher {
     install: Option<install::Wizard>,
     catalog: Catalog,
     bundle: Option<torrents::Bundle>,
+    p99_release: Option<manifest::P99Release>,
     refresh: Option<signed_inventory::Pending>,
     inventory_error: Option<String>,
     sharing: Option<sharing::Sharing>,
     target: Option<PathBuf>,
-    donor: Option<PathBuf>,
-    local_repair: bool,
     include_damaged: bool,
     unfinished: Vec<String>,
     job: Option<Job>,
@@ -460,12 +460,15 @@ impl Launcher {
             install: None,
             catalog: Catalog::demo()?,
             bundle: None,
+            p99_release: if eq_install::trust::data::configured() {
+                None
+            } else {
+                Some(manifest::bundled_p99()?)
+            },
             refresh: None,
             inventory_error: None,
             sharing: None,
             target: None,
-            donor: None,
-            local_repair: false,
             include_damaged: false,
             unfinished: Vec::new(),
             job: None,
@@ -478,6 +481,9 @@ impl Launcher {
     }
 
     fn enable_torrents(&mut self, bundle: Option<torrents::Bundle>) -> Result<()> {
+        if let Some(source) = &bundle {
+            self.p99_release = source.p99_release()?;
+        }
         if let Some(source) = &bundle
             && (self.catalog.name == DEMO_NAME || self.catalog.profiles.is_empty())
             && self.error.is_none()
@@ -519,7 +525,10 @@ impl Launcher {
         let Some(target) = self.target.clone() else {
             return;
         };
-        let selection = if matches!(&request, Request::Preview(_) | Request::PreviewTorrent(_)) {
+        let selection = if matches!(
+            &request,
+            Request::PreviewPacks(_) | Request::PreviewTorrent(_)
+        ) {
             self.catalog.repair_selection()
         } else {
             self.catalog.selection()
@@ -528,9 +537,9 @@ impl Launcher {
             Ok(selection) => {
                 if matches!(
                     &request,
-                    Request::Apply(_) | Request::ApplyGraphics(_) | Request::ApplyTorrent(_)
+                    Request::ApplyPacks(_) | Request::ApplyGraphics(_) | Request::ApplyTorrent(_)
                 ) && (self.session.root() == target
-                    || matches!(&request, Request::ApplyTorrent(_)))
+                    || matches!(&request, Request::ApplyTorrent(_) | Request::ApplyPacks(_)))
                     && let Some(sharing) = &mut self.sharing
                 {
                     sharing.refresh();
@@ -558,24 +567,24 @@ impl Launcher {
         }
     }
 
-    fn ready_plan(&self) -> Option<&eq_install::repair::Plan> {
-        let Outcome::Preview(plan) = self.output.as_ref()? else {
+    fn ready_packs(&self) -> Option<&https_packs::Preview> {
+        let Outcome::Packs(preview) = self.output.as_ref()? else {
             return None;
         };
         (self.target.is_some()
-            && self.donor.is_some()
+            && self.bundle.is_some()
             && self.job.is_none()
             && self.error.is_none()
-            && (!plan.additions().is_empty() || !plan.replacements().is_empty())
-            && !plan.budgets().is_empty()
-            && plan.space_error().is_none())
-        .then_some(plan)
+            && !preview.plan.additions().is_empty()
+            && !preview.budgets().is_empty()
+            && preview.space_error().is_none())
+        .then_some(preview)
     }
 
     fn preview_graphics(&mut self) {
         let extras = self.catalog.extras.iter().cloned().collect::<Vec<_>>();
         match manifest::texture_changes(&self.catalog.bytes, &self.catalog.profile, &extras) {
-            Ok(files) => self.start(Request::PreviewGraphics(self.donor.clone(), files)),
+            Ok(files) => self.start(Request::PreviewGraphics(files)),
             Err(e) => {
                 self.output = None;
                 self.confirming = false;
@@ -604,7 +613,6 @@ impl Launcher {
         let plan = &preview.plan;
         (self.target.is_some()
             && self.bundle.is_some()
-            && !self.local_repair
             && self.job.is_none()
             && self.error.is_none()
             && preview.layers > 0
@@ -615,7 +623,7 @@ impl Launcher {
     }
 
     fn request_confirmation(&mut self) {
-        self.confirming = self.ready_plan().is_some()
+        self.confirming = self.ready_packs().is_some()
             || self.ready_graphics().is_some()
             || self.ready_torrent().is_some();
     }
@@ -632,10 +640,10 @@ impl Launcher {
             && let Some(Outcome::Graphics(plan)) = self.output.take()
         {
             self.start(Request::ApplyGraphics(plan));
-        } else if self.ready_plan().is_some()
-            && let Some(Outcome::Preview(plan)) = self.output.take()
+        } else if self.ready_packs().is_some()
+            && let Some(Outcome::Packs(plan)) = self.output.take()
         {
-            self.start(Request::Apply(plan));
+            self.start(Request::ApplyPacks(plan));
         }
     }
 
@@ -682,7 +690,6 @@ impl Launcher {
                 } else {
                     self.set_inventory(&root);
                     self.target = Some(root);
-                    self.donor = None;
                 }
             }
             let mut changed = false;
@@ -701,8 +708,6 @@ impl Launcher {
                                 Ok(catalog) => {
                                     self.catalog = catalog;
                                     self.review = None;
-                                    self.donor = None;
-                                    self.local_repair = false;
                                     changed = true;
                                 }
                                 Err(e) => self.error = Some(format!("{e:#}")),
@@ -724,32 +729,15 @@ impl Launcher {
             }
             if !self.catalog.profiles.is_empty() {
                 ui.separator();
-                field(ui, "Repair source", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if choice(ui, !self.local_repair, "Torrent").clicked() && self.local_repair
-                        {
-                            self.local_repair = false;
-                            self.donor = None;
-                            changed = true;
-                        }
-                        if choice(ui, self.local_repair, "Local folder").clicked()
-                            && !self.local_repair
-                        {
-                            self.local_repair = true;
-                            changed = true;
-                        }
-                        if !self.local_repair && self.bundle.is_none() {
-                            ui.colored_label(MUTED, "No torrent catalog in this build.");
-                        } else {
-                            changed |= ui.checkbox(&mut self.include_damaged, "Include damaged files")
-                                .on_hover_text("Preview replacements for modified game data. You can review each file before approving. Originals are backed up.")
-                                .changed();
-                        }
-                    })
+                field(ui, "Torrent repair", |ui| {
+                    if self.bundle.is_none() {
+                        ui.colored_label(MUTED, "No torrent catalog in this build.");
+                    } else {
+                        changed |= ui.checkbox(&mut self.include_damaged, "Include damaged files")
+                            .on_hover_text("Preview replacements for modified game data. Review them before approving. Originals are backed up.")
+                            .changed();
+                    }
                 });
-                if self.local_repair {
-                    changed |= folder(ui, "Source folder", &mut self.donor);
-                }
             }
             if changed {
                 self.confirming = false;
@@ -767,20 +755,35 @@ impl Launcher {
             if primary(ui, "Verify files", ready) {
                 self.start(Request::Scan);
             }
-            if ui
-                .add_enabled(
-                    ready
-                        && (self.donor.is_some() || (!self.local_repair && self.bundle.is_some())),
-                    egui::Button::new("Preview repair").min_size(egui::vec2(132., BUTTON_HEIGHT)),
-                )
-                .clicked()
-            {
-                if !self.local_repair
-                    && let Some(bundle) = self.bundle.clone()
+            let packs = self.catalog.name == torrents::NAME
+                && self.catalog.options.iter().any(|o| {
+                    self.catalog.extras.contains(&o.id)
+                        && o.publisher.as_ref().is_some_and(|p| !p.archives.is_empty())
+                });
+            if let Some(bundle) = &self.bundle {
+                let bundle = bundle.clone();
+                if ui
+                    .add_enabled(
+                        ready && packs,
+                        egui::Button::new("Install packs")
+                            .min_size(egui::vec2(120., BUTTON_HEIGHT)),
+                    )
+                    .on_hover_text("Preview HTTPS downloads for missing pack files.")
+                    .on_disabled_hover_text("Select a pack with an HTTPS download.")
+                    .clicked()
+                {
+                    self.start(Request::PreviewPacks(bundle.clone()));
+                }
+                if ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new("Preview repair")
+                            .min_size(egui::vec2(132., BUTTON_HEIGHT)),
+                    )
+                    .on_hover_text("Find missing files to repair using torrents.")
+                    .clicked()
                 {
                     self.start(Request::PreviewTorrent(bundle));
-                } else if let Some(donor) = self.donor.clone() {
-                    self.start(Request::Preview(donor));
                 }
             }
             if original
@@ -896,9 +899,9 @@ impl Launcher {
                         self.request_confirmation();
                     }
                 }
-                Some(Outcome::Preview(plan)) => {
-                    repair_issues(ui, plan);
-                    if primary(ui, "Review repair", self.ready_plan().is_some()) {
+                Some(Outcome::Packs(plan)) => {
+                    pack_issues(ui, plan);
+                    if primary(ui, "Review downloads", self.ready_packs().is_some()) {
                         self.request_confirmation();
                     }
                 }
@@ -932,8 +935,6 @@ impl Launcher {
     fn set_inventory(&mut self, root: &Path) {
         self.include_damaged = false;
         self.unfinished.clear();
-        self.local_repair = false;
-        self.donor = None;
         self.output = None;
         self.review = None;
         self.error = None;
@@ -1068,7 +1069,7 @@ impl Launcher {
             "New install",
             false,
         ) {
-            self.install = Some(install::Wizard::default());
+            self.install = Some(install::Wizard::for_release(self.p99_release.clone()));
         }
         ui.add_space(6.);
         if entry(
@@ -1149,6 +1150,7 @@ impl Launcher {
                 &health,
                 self.can_verify_game(),
                 self.sharing.as_ref().map(sharing::Sharing::status),
+                self.p99_release.as_ref(),
             );
             if self.session.take_inventory_change() {
                 let root = self.session.root().to_owned();
@@ -1174,7 +1176,9 @@ impl Launcher {
                     }
                 }
                 session::Action::Change => self.choose_game(),
-                session::Action::Install => self.install = Some(install::Wizard::default()),
+                session::Action::Install => {
+                    self.install = Some(install::Wizard::for_release(self.p99_release.clone()))
+                }
             }
             return;
         }
@@ -1184,7 +1188,7 @@ impl Launcher {
             // Never carry a pending repair plan across a game session.
             if matches!(
                 self.output,
-                Some(Outcome::Preview(_) | Outcome::Graphics(_) | Outcome::Torrent(_))
+                Some(Outcome::Packs(_) | Outcome::Graphics(_) | Outcome::Torrent(_))
             ) {
                 self.output = None;
                 self.review = None;
@@ -1193,7 +1197,6 @@ impl Launcher {
                 let root = self.session.root().to_owned();
                 self.set_inventory(&root);
                 self.target = Some(root);
-                self.donor = None;
             }
             return;
         }
@@ -1323,12 +1326,10 @@ impl Launcher {
             {
                 confirm_torrent(ui.ctx(), preview, target)
             } else if let Some(plan) = self.ready_graphics() {
-                confirm_graphics(ui.ctx(), plan, self.donor.as_deref())
+                confirm_graphics(ui.ctx(), plan)
             } else {
-                match (self.ready_plan(), &self.target, &self.donor) {
-                    (Some(plan), Some(target), Some(donor)) => {
-                        confirm_repair(ui.ctx(), plan, target, donor)
-                    }
+                match (self.ready_packs(), &self.target) {
+                    (Some(preview), Some(target)) => confirm_packs(ui.ctx(), preview, target),
                     _ => Some(false),
                 }
             };

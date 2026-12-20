@@ -1,19 +1,15 @@
 //! Review an optional server package before changing an installation.
-mod download;
-pub use download::latest;
 mod archive;
+mod download;
 pub mod update;
 use super::{
-    Allocation, Control, Entry, File, Path, PathBuf, Read, Result, active, ensure, fs, manifest,
-    space,
+    Allocation, Control, Entry, File, Path, PathBuf, Result, active, ensure, fs, manifest, space,
 };
-use crate::{Kind, transfers::Settings};
+use crate::{Kind, manifest::P99Release, transfers::Settings};
 use anyhow::Context;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt::Write, sync::Arc};
 
-const SIZE: u64 = 33_569_567;
-const HASH: &str = "9d9a427663b04f93d6ac82e674aaef09ca225f1da587c3625f966866c4af7fac";
 const LIMIT: u64 = 64 * 1024 * 1024;
 pub(super) const REQUIRED: [&str; 2] = ["dsetup.dll", "spells_us.txt"];
 const EXCLUDE: [&str; 5] = [
@@ -64,7 +60,7 @@ impl Package {
         version: u32,
         bytes: Vec<u8>,
         source: String,
-        warning: Option<String>,
+        pin: Option<(u64, &str)>,
     ) -> Result<Self> {
         ensure!(
             version >= 62 && bytes.len() <= LIMIT as usize,
@@ -74,10 +70,10 @@ impl Package {
         for byte in Sha256::digest(&bytes) {
             write!(digest, "{byte:02x}")?;
         }
-        if version == 62 {
+        if let Some((size, sha256)) = pin {
             ensure!(
-                bytes.len() == SIZE as usize && digest == HASH,
-                "This ZIP does not match the verified v62 copy."
+                bytes.len() as u64 == size && digest == sha256,
+                "The P99 v{version} ZIP does not match its expected size and SHA-256."
             );
         }
         let items = archive::inspect(&bytes)?;
@@ -93,17 +89,40 @@ impl Package {
             items: items.into(),
             source,
             digest,
-            warning,
+            warning: pin
+                .is_none()
+                .then(|| "Local package has no built-in checksum.".into()),
         })
     }
 
+    /// Direct file callers have only the bundled release as a trust source.
     pub fn local(path: &Path) -> Result<Self> {
+        let release = manifest::bundled_p99()?;
         let version = version_of(path).context("Expected P99FilesV<number>.zip")?;
-        ensure!(super::local_size(path)? <= LIMIT, "Oversized P99 package");
-        let mut bytes = vec![];
-        File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
-        Self::review(version, bytes, path.display().to_string(), None)
+        ensure!(
+            version == release.version,
+            "No bundled checksum for P99 v{version}"
+        );
+        let control = Control {
+            cancel: &false.into(),
+            progress: &|_, _| {},
+        };
+        let bytes = local_bytes(path, &release, &control)?;
+        Self::review(
+            version,
+            bytes,
+            path.display().to_string(),
+            Some((release.size, &release.sha256)),
+        )
     }
+}
+
+fn local_bytes(path: &Path, release: &P99Release, control: &Control<'_>) -> Result<Vec<u8>> {
+    ensure!(
+        super::local_size(path)? == release.size,
+        "Unexpected local P99 ZIP size"
+    );
+    download::read_local(File::open(path)?, release.size, control)
 }
 
 fn version_of(path: &Path) -> Option<u32> {
@@ -113,18 +132,19 @@ fn version_of(path: &Path) -> Option<u32> {
     (v >= 62 && v.to_string() == n).then_some(v)
 }
 
-fn cached(directory: &Path) -> Result<Option<(u32, PathBuf)>> {
-    let mut candidates = BTreeMap::new();
+fn cached(directory: &Path, version: u32, control: &Control<'_>) -> Result<Option<PathBuf>> {
+    let mut candidate = None;
     for entry in fs::read_dir(directory)? {
+        active(control)?;
         let path = entry?.path();
-        if let Some(version) = version_of(&path) {
+        if version_of(&path) == Some(version) {
             ensure!(
-                candidates.insert(version, path).is_none(),
+                candidate.replace(path).is_none(),
                 "Duplicate P99 ZIP versions in working directory"
             );
         }
     }
-    Ok(candidates.pop_last())
+    Ok(candidate)
 }
 
 fn reserve(plan: &mut space::Plan, parent: &Path, total: u64, count: usize) {
@@ -147,53 +167,61 @@ pub(super) fn budget(plan: &mut space::Plan, parent: &Path, package: &Package) {
     );
 }
 
-/// The ZIP is held in memory through approval. No temporary ZIP is written.
+/// Only the release selected from the authenticated manifest can be reviewed.
+/// Hold that exact ZIP in memory through approval. Never rediscover a version
+/// or reopen a working-directory path after the user has reviewed it.
 pub fn check(
     directory: &Path,
     installed: Option<u32>,
+    release: &P99Release,
     settings: Settings,
     control: &Control<'_>,
 ) -> Result<Option<Package>> {
-    let cwd = std::env::current_dir()?;
-    let cache = cached(&cwd)?;
     active(control)?;
-    let latest = download::latest_with_settings(settings, control);
-    active(control)?;
-    let (version, warning) = match latest {
-        Ok(v) => {
-            ensure!(v >= 62, "The advertised P99 files are too old.");
-            if installed.is_some_and(|current| current >= v) {
-                return Ok(None);
-            }
-            (v, None)
-        }
-        Err(err) => {
-            let Some((v, _)) = cache.as_ref() else {
-                return Err(err);
-            };
-            if installed.is_some_and(|current| current >= *v) {
-                return Err(err);
-            }
-            (*v,Some("Could not confirm the latest website version. Review the local ZIP before continuing.".into()))
-        }
-    };
-    if let Some((v, path)) = cache
-        && version == v
-    {
-        let mut package = Package::local(&path)?;
-        package.warning = warning;
-        return Ok(Some(package));
+    release.validate()?;
+    if installed.is_some_and(|v| v >= release.version) {
+        return Ok(None);
     }
+    settings.validate()?;
     let mut plan = space::Plan::default();
     reserve(&mut plan, directory, 256 * 1024 * 1024, 5000);
     space::check(&plan)?;
-    let bytes = download::fetch(version, settings, control)?;
-    Ok(Some(Package::review(
+    let cwd = std::env::current_dir()?;
+    acquire(&cwd, release, control, || {
+        download::fetch(release, settings, control)
+    })
+    .map(Some)
+}
+
+fn acquire(
+    cwd: &Path,
+    release: &P99Release,
+    control: &Control<'_>,
+    download: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Package> {
+    active(control)?;
+    let version = release.version;
+    let (bytes, source) = if let Some(path) = cached(cwd, version, control)? {
+        // A corrupt local match must fail visibly, never silently fall back.
+        let bytes = local_bytes(&path, release, control)?;
+        (bytes, path.display().to_string())
+    } else {
+        let origin = if release.url.starts_with("https://www.project1999.com/") {
+            "Project 1999"
+        } else {
+            "Google Drive"
+        };
+        (download()?, format!("{origin} · P99FilesV{version}.zip"))
+    };
+    active(control)?;
+    let package = Package::review(
         version,
         bytes,
-        format!("https://www.project1999.com/files/P99FilesV{version}.zip"),
-        warning,
-    )?))
+        source,
+        Some((release.size, &release.sha256)),
+    )?;
+    active(control)?;
+    Ok(package)
 }
 
 fn save_stock(root: &Path, file: &mut Entry) -> Result<()> {
@@ -309,9 +337,69 @@ fn cwd_packages_are_exact_and_numeric() -> Result<()> {
     ] {
         fs::write(dir.path().join(name), b"x")?;
     }
-    let (v, path) = cached(dir.path())?.unwrap();
-    assert_eq!(v, 100);
+    let control = Control {
+        cancel: &false.into(),
+        progress: &|_, _| {},
+    };
+    let path = cached(dir.path(), 62, &control)?.unwrap();
+    assert_eq!(path.file_name().unwrap(), "P99FilesV62.zip");
+    assert!(cached(dir.path(), 99, &control)?.is_none());
     assert!(Package::local(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn selected_release_is_pinned_before_inspection_for_both_sources() -> Result<()> {
+    use std::io::{Cursor, Write as _};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let dir = tempfile::tempdir()?;
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for name in REQUIRED {
+        zip.start_file(name, SimpleFileOptions::default())?;
+        zip.write_all(b"sample")?;
+    }
+    let bytes = zip.finish()?.into_inner();
+    let mut release = P99Release {
+        version: 63,
+        url: "https://www.project1999.com/files/P99FilesV63.zip".into(),
+        size: bytes.len() as u64,
+        sha256: Sha256::digest(&bytes)
+            .iter()
+            .fold(String::new(), |mut s, byte| {
+                write!(s, "{byte:02x}").unwrap();
+                s
+            }),
+    };
+    release.validate()?;
+    let control = Control {
+        cancel: &false.into(),
+        progress: &|_, _| {},
+    };
+    fs::write(dir.path().join("P99FilesV100.zip"), b"ignored")?;
+    let remote = acquire(dir.path(), &release, &control, || Ok(bytes.clone()))?;
+    assert_eq!(remote.version(), 63);
+    assert_eq!(remote.digest(), release.sha256);
+    let path = dir.path().join("P99FilesV63.zip");
+    fs::write(&path, &bytes)?;
+    let local = || -> Result<Vec<u8>> { panic!("must use exact working-directory match") };
+    let package = acquire(dir.path(), &release, &control, local)?;
+    assert_eq!(package.digest(), remote.digest());
+    let mut corrupt = bytes.clone();
+    corrupt[4] ^= 1;
+    fs::write(&path, &corrupt)?;
+    let error = acquire(dir.path(), &release, &control, local).unwrap_err();
+    assert!(error.to_string().contains("SHA-256"));
+    assert_eq!(package.bytes.as_ref(), bytes);
+    release.size += 1;
+    assert!(acquire(dir.path(), &release, &control, local).is_err());
+    release.size -= 1;
+    fs::remove_file(&path)?;
+    let error = acquire(dir.path(), &release, &control, || Ok(corrupt)).unwrap_err();
+    assert!(error.to_string().contains("SHA-256"));
+    let settings = Settings::default();
+    assert!(check(dir.path(), Some(64), &release, settings, &control)?.is_none());
+    release.url = "http://example.invalid/".into();
+    assert!(check(dir.path(), None, &release, settings, &control).is_err());
     Ok(())
 }
 
