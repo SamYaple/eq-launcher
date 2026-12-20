@@ -1221,7 +1221,11 @@ impl Launcher {
             return;
         }
         if let Some(message) = &self.inventory_error {
-            ui.colored_label(GOLD, message);
+            ui.colored_label(
+                GOLD,
+                "Couldn’t verify the list of zones and packs. Check your connection and system clock, then retry.",
+            )
+            .on_hover_text(message);
             let idle = self.job.is_none()
                 && !self.confirming
                 && self

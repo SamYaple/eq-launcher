@@ -49,9 +49,7 @@ impl Launcher {
             // A verified offline fallback is a successful refresh. On a hard
             // failure a previously loaded DLL pin must no longer be offered.
             self.update_p99(None);
-            self.inventory_error = Some(format!(
-                "Cannot verify zones and packs. Check your connection and system clock, then retry. {e:#}"
-            ));
+            self.inventory_error = Some(format!("{e:#}"));
         }
     }
 
@@ -130,6 +128,48 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_inventory_shows_one_verification_warning_and_retry() -> Result<()> {
+        use eframe::egui;
+
+        let mut app = Launcher::new()?;
+        let ctx = egui::Context::default();
+        crate::theme(&ctx);
+        let labels = |app: &mut Launcher, diagnostic: &str| {
+            app.inventory_error = Some(diagnostic.into());
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    crate::DEFAULT_SIZE,
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for diagnostic in ["Request failed. No cached file list.", "Invalid signature"] {
+            let visible = labels(&mut app, diagnostic);
+            assert_eq!(
+                visible
+                    .iter()
+                    .filter(|s| s.starts_with("Couldn’t verify"))
+                    .count(),
+                1
+            );
+            assert!(visible.iter().any(|s| s == "Retry file list"));
+            assert!(!visible.iter().any(|s| s.contains(diagnostic)));
+            assert_eq!(app.inventory_error.as_deref(), Some(diagnostic));
+        }
+        Ok(())
+    }
 
     #[test]
     fn changed_release_requires_fresh_review_and_resets_replacement_consent() -> Result<()> {
