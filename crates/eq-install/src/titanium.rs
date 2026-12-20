@@ -23,7 +23,8 @@ use std::{
     sync::atomic::Ordering,
 };
 
-pub const URL: &str = "https://archive.org/download/EverQuestTitanium/EverQuest%20Titanium.zip";
+// Keep preview and local installation offline. The extractor supports one
+// qualified layout. Remote media must also match the signed resource list.
 pub const ZIP_SIZE: u64 = 3_632_472_747;
 pub const FILE_COUNT: usize = 4867;
 pub const GAME_BYTES: u64 = 3_777_223_461;

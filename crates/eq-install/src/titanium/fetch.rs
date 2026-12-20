@@ -1,9 +1,9 @@
-//! The fixed Internet Archive item only. The caller verifies the complete
-//! ZIP digest before opening the archive after a resumable transfer.
+//! Download only the Internet Archive ZIP authorized by the signed resource
+//! list. The caller also checks compatibility before opening the ZIP.
 //! The optional byte rate limits response body reads. TLS and socket buffers
 //! may read ahead, and headers, retransmissions and other traffic are extra.
 pub(super) mod resume;
-use super::{URL, ZIP_SIZE};
+use super::{ZIP_HASH, ZIP_SIZE};
 use crate::Control;
 use anyhow::{Context, Result, ensure};
 use reqwest::{
@@ -85,13 +85,34 @@ enum Reply<R> {
     Body(R, Option<String>),
 }
 
-fn request(client: &Client, start: u64, validator: Option<&str>) -> Result<Reply<Response>> {
-    let url = Url::parse(URL)?;
+fn archive_url(raw: &str, size: u64, digest: &str) -> Result<Url> {
+    // The offline preview, resume checkpoint and unpacker all describe the
+    // same five-disc layout. A signed URL change cannot change that contract.
     ensure!(
-        permitted(&url) && start < ZIP_SIZE,
+        size == ZIP_SIZE && digest == ZIP_HASH,
+        "This Titanium archive requires a newer launcher"
+    );
+    let url = Url::parse(raw)?;
+    ensure!(
+        permitted(&url) && url.as_str() == raw && url.query().is_none() && url.fragment().is_none(),
+        "Invalid Titanium archive URL"
+    );
+    Ok(url)
+}
+
+fn request(
+    client: &Client,
+    url: &Url,
+    start: u64,
+    validator: Option<&str>,
+) -> Result<Reply<Response>> {
+    ensure!(
+        permitted(url) && start < ZIP_SIZE,
         "invalid archive request"
     );
-    let mut req = client.get(url).header(header::ACCEPT_ENCODING, "identity");
+    let mut req = client
+        .get(url.clone())
+        .header(header::ACCEPT_ENCODING, "identity");
     if start > 0 {
         req = req.header(header::RANGE, format!("bytes={start}-{}", ZIP_SIZE - 1));
         if let Some(value) = validator {
@@ -320,6 +341,12 @@ pub(super) fn download(
 ) -> Result<()> {
     let pace = Pace::new(plan.settings.bytes_per_second())?;
     pace.check(control)?;
+    // Reauthorize each approved job, including a complete saved download.
+    // Keep this one signed URL through all range requests and retries.
+    (stage)("Checking signed Titanium download");
+    let media = crate::resources::load(control)?.archive;
+    pace.check(control)?;
+    let url = archive_url(&media.url, media.size, &media.sha256)?;
     let client = client()?;
     resume::Job {
         parent: &plan.parent,
@@ -327,12 +354,12 @@ pub(super) fn download(
         dest,
         control,
         stage,
-        size: ZIP_SIZE,
-        expected: super::ZIP_HASH,
+        size: media.size,
+        expected: &media.sha256,
     }
     .run(pace, |offset, validator| {
         plan.archive_budget(offset)?;
-        request(&client, offset, validator)
+        request(&client, &url, offset, validator)
     })
 }
 
@@ -482,8 +509,34 @@ mod tests {
     }
 
     #[test]
+    fn signed_location_can_change_but_media_must_match_the_reviewed_layout() -> Result<()> {
+        for location in [
+            "https://archive.org/download/demo/discs.zip",
+            "https://archive.org/download/moved/Five%20Discs.zip",
+        ] {
+            assert_eq!(
+                archive_url(location, ZIP_SIZE, ZIP_HASH)?.as_str(),
+                location
+            );
+            assert!(archive_url(location, ZIP_SIZE - 1, ZIP_HASH).is_err());
+            assert!(archive_url(location, ZIP_SIZE, &"0".repeat(64)).is_err());
+        }
+        for raw in [
+            "https://archive.org/download/demo/a.zip?mirror=1",
+            "https://archive.org/download/demo/a.zip#other",
+            "https://archive.org/download/x/../demo/a.zip",
+            "https://example.invalid/download/demo/a.zip",
+        ] {
+            assert!(archive_url(raw, ZIP_SIZE, ZIP_HASH).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_archive_https_and_credential_free_mirrors_are_permitted() {
-        assert!(permitted(&Url::parse(URL).unwrap()));
+        assert!(permitted(
+            &Url::parse("https://archive.org/download/demo/media.zip").unwrap()
+        ));
         assert!(permitted(
             &Url::parse("https://ia123.us.archive.org/data").unwrap()
         ));
