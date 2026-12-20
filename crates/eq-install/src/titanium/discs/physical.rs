@@ -12,6 +12,9 @@ use cabriolet::{cab::mszip::decode_folder_limited, installshield::parse_header_d
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
+#[cfg(test)]
+mod tests;
+
 pub(in crate::titanium) type NextDisc<'a> =
     dyn FnMut(usize, Option<&str>, u64) -> Result<PathBuf> + 'a;
 

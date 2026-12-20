@@ -5,13 +5,13 @@ use cabriolet::installshield::{FILE_COMPRESSED, FILE_DESCRIPTOR_SIZE_V6, FILE_SP
 
 const SECTOR: usize = 2048;
 const ROOT: usize = 18;
-const TEXT: &[u8] = b"hello world";
+pub(super) const TEXT: &[u8] = b"hello world";
 // Little-endian chunk size, then a single final DEFLATE stored block.
-const STREAM: &[u8] = b"\x10\x00\x01\x0b\x00\xf4\xffhello world";
+pub(super) const STREAM: &[u8] = b"\x10\x00\x01\x0b\x00\xf4\xffhello world";
 const MD5: [u8; 16] = [
     0x5e, 0xb6, 0x3b, 0xbb, 0xe0, 0x1e, 0xee, 0xd0, 0x93, 0xcb, 0x22, 0xbb, 0x8f, 0x5a, 0xcd, 0xc3,
 ];
-const SHA256: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+pub(super) const SHA256: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
 
 fn put(buf: &mut [u8], offset: usize, value: &[u8]) {
     buf[offset..offset + value.len()].copy_from_slice(value);
@@ -22,7 +22,7 @@ fn common(buf: &mut [u8]) {
     put(buf, 4, &0x0200_02bc_u32.to_le_bytes()); // 700 = version 7
 }
 
-fn header() -> Vec<u8> {
+pub(super) fn header() -> Vec<u8> {
     let mut hdr = vec![0; 1024];
     common(&mut hdr);
     put(&mut hdr, 12, &20u32.to_le_bytes());
@@ -55,7 +55,7 @@ fn header() -> Vec<u8> {
 
 // Volume 2 ends with record 1. Volume 3 begins with the continuation.
 // Sizes in the volume header describe just the local portion of the stream.
-fn volume(last: bool, part: &[u8]) -> Vec<u8> {
+pub(super) fn volume(last: bool, part: &[u8]) -> Vec<u8> {
     let mut cab = vec![0; 84];
     common(&mut cab);
     let vol = &mut cab[20..];
@@ -122,7 +122,7 @@ fn image(members: &[(&str, &[u8])]) -> Vec<u8> {
     disc
 }
 
-fn control() -> Control<'static> {
+pub(super) fn control() -> Control<'static> {
     static CANCEL: AtomicBool = AtomicBool::new(false);
     Control {
         cancel: &CANCEL,
