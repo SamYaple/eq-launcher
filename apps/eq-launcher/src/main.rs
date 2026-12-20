@@ -114,24 +114,43 @@ impl Catalog {
             DEMO_NAME.into(),
         )
     }
+    fn profile_options(
+        bytes: &[u8],
+        profile: &str,
+    ) -> Result<(Vec<manifest::Choice>, BTreeSet<String>)> {
+        let mut options = manifest::choices(bytes, profile)?;
+        let order = |item: &manifest::Choice| match (item.graphics, &item.kind, item.id.as_str()) {
+            (false, Kind::Required, "kunark") => 0,
+            (false, Kind::Required, "velious") => 1,
+            (false, Kind::Required, "luclin") => 2,
+            _ => 3,
+        };
+        // Stable sorting preserves the publisher's ordering of independent packs.
+        options.sort_by_key(order);
+        let defaults = options
+            .iter()
+            .filter(|o| order(o) < 2)
+            .map(|o| o.id.clone())
+            .collect();
+        Ok((options, defaults))
+    }
     fn load(bytes: Vec<u8>, name: String) -> Result<Self> {
         let profiles = manifest::profiles(&bytes)?;
         let profile = profiles.first().context("No profiles available")?.clone();
-        let options = manifest::choices(&bytes, &profile)?;
+        let (options, extras) = Self::profile_options(&bytes, &profile)?;
         let single_graphics = manifest::single_graphics(&bytes, &profile)?;
-        let conflict = manifest::resolve(&bytes, &profile, &[])
-            .err()
-            .map(|e| e.to_string());
-        Ok(Self {
+        let mut catalog = Self {
             bytes,
             name,
             profiles,
             profile,
             single_graphics,
             options,
-            extras: BTreeSet::new(),
-            conflict,
-        })
+            extras,
+            conflict: None,
+        };
+        catalog.conflict = catalog.selection().err().map(|e| e.to_string());
+        Ok(catalog)
     }
 
     fn installed(root: &Path) -> Result<Option<Self>> {
@@ -184,12 +203,12 @@ impl Catalog {
     }
 
     fn switch_profile(&mut self, profile: String) -> Result<()> {
-        let options = manifest::choices(&self.bytes, &profile)?;
+        let (options, extras) = Self::profile_options(&self.bytes, &profile)?;
         let single_graphics = manifest::single_graphics(&self.bytes, &profile)?;
         self.profile = profile;
         self.options = options;
         self.single_graphics = single_graphics;
-        self.extras.clear();
+        self.extras = extras;
         Ok(())
     }
 

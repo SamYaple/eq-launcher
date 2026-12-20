@@ -753,6 +753,65 @@ fn installer_blocks_unaffordable_or_unknown_transfers_before_start() -> Result<(
 }
 
 #[test]
+fn expansions_start_in_release_order_with_kunark_and_velious_only() -> Result<()> {
+    let mut doc: serde_json::Value = serde_json::from_slice(&Catalog::demo()?.bytes)?;
+    for id in ["velious", "kunark"] {
+        doc["components"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"id":id}));
+        doc["profiles"][0]["optional"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(id));
+        doc["files"].as_array_mut().unwrap().push(serde_json::json!({
+            "component":id,"kind":"required","size":1,"sha256":"0".repeat(64),"path":format!("{id}.s3d")
+        }));
+    }
+    let mut catalog = Catalog::load(serde_json::to_vec(&doc)?, "Synthetic differences".into())?;
+    let defaults = BTreeSet::from(["kunark".to_string(), "velious".to_string()]);
+    assert_eq!(
+        catalog
+            .options
+            .iter()
+            .filter(|o| o.kind == Kind::Required && !o.graphics)
+            .map(|o| o.id.as_str())
+            .collect::<Vec<_>>(),
+        ["kunark", "velious", "luclin"]
+    );
+    assert_eq!(catalog.extras, defaults);
+    let selection = catalog.repair_selection()?;
+    assert!(
+        defaults
+            .iter()
+            .all(|id| selection.files.iter().any(|f| &f.component == id))
+    );
+    assert!(!selection.files.iter().any(|f| f.component == "luclin"));
+    catalog.set_extra(0, false);
+    catalog.set_extra(2, true);
+    render_catalog_choices(&mut catalog);
+    assert_eq!(
+        catalog.extras,
+        BTreeSet::from(["luclin".into(), "velious".into()])
+    );
+    catalog.switch_profile("classic-original".into())?;
+    assert!(catalog.extras.is_empty());
+    catalog.switch_profile("classic".into())?;
+    assert_eq!(catalog.extras, defaults);
+    Ok(())
+}
+
+fn render_catalog_choices(catalog: &mut Catalog) {
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    ctx.run_ui(Default::default(), |ui| {
+        catalog.controls(ui).unwrap();
+    })
+    .textures_delta
+    .clear();
+}
+
+#[test]
 fn a_full_map_row_wraps_options_as_complete_checkboxes() -> Result<()> {
     let mut catalog = Catalog::demo()?;
     catalog.name = "Synthetic layer layout".into();
