@@ -21,7 +21,7 @@ use std::{
 };
 
 fn matches_release(release: Option<&P99Release>, version: u32, digest: &str) -> bool {
-    release.is_some_and(|r| r.version == version && r.sha256 == digest)
+    release.is_some_and(|r| r.enabled && r.version == version && r.sha256 == digest)
 }
 
 // A review can outlive its signed authorization. The cache read verifies
@@ -205,6 +205,7 @@ impl Updates {
         let Some(current) = self.version else {
             return false;
         };
+        let release = release.filter(|r| r.enabled);
         let newer = release.filter(|r| r.version > current);
         card(ui, |ui| {
             ui.strong(format!("Project 1999   /   v{current} installed"));
@@ -229,6 +230,11 @@ impl Updates {
                 return;
             }
             let Some(release) = newer else {
+                self.confirm = false;
+                if release.is_none() {
+                    ui.add_enabled(false, egui::Button::new("Fetch files for review"))
+                        .on_disabled_hover_text("The current file list has no P99 download.");
+                }
                 return;
             };
             if !proxy_closed {
@@ -312,6 +318,7 @@ impl Updates {
 #[cfg(test)]
 pub(crate) fn synthetic_release() -> P99Release {
     P99Release {
+        enabled: true,
         version: 62,
         size: 123,
         sha256: "a".repeat(64),
@@ -328,6 +335,11 @@ fn only_the_reviewed_p99_version_and_digest_are_authorized() {
     assert!(!matches_release(None, version, digest));
     assert!(!matches_release(Some(&release), version + 1, digest));
     assert!(!matches_release(Some(&release), version, &"0".repeat(64)));
+    let disabled = P99Release {
+        enabled: false,
+        ..release.clone()
+    };
+    assert!(!matches_release(Some(&disabled), version, digest));
 }
 
 #[test]
@@ -361,11 +373,14 @@ fn play_only_offers_newer_manifest_releases_and_never_fetches_on_open() -> Resul
     let ctx = egui::Context::default();
     for version in [None, Some(61), Some(62), Some(63)] {
         let release = version.map(|version| P99Release {
+            enabled: true,
             version,
             url: format!("https://example.invalid/P99FilesV{version}.zip"),
             sha256: "0".repeat(64),
             size: 100,
         });
+        // Losing the release must also dismiss any pending approval.
+        updates.confirm = version.is_none();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(!updates.draw(ui, temp.path(), true, release.as_ref()));
         });
@@ -376,7 +391,10 @@ fn play_only_offers_newer_manifest_releases_and_never_fetches_on_open() -> Resul
             )
         };
         assert!(visible("Project 1999   /   v62 installed"));
-        assert_eq!(visible("Fetch files for review"), version == Some(63));
+        assert_eq!(
+            visible("Fetch files for review"),
+            version.is_none() || version == Some(63)
+        );
         assert_eq!(
             visible("Project 1999 v63 is available."),
             version == Some(63)

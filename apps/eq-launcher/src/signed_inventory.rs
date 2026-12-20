@@ -28,16 +28,23 @@ impl Launcher {
     }
 
     pub(super) fn poll_inventory(&mut self) {
-        let result = match self.job.as_ref().unwrap().result.try_recv() {
+        let (result, downloads) = match self.job.as_ref().unwrap().result.try_recv() {
             Err(TryRecvError::Empty) => return,
-            Ok(Ok((Outcome::Inventory(bundle), _, _))) => Ok(*bundle),
-            Ok(Err(e)) => Err(e),
-            _ => Err(anyhow::anyhow!("File list check stopped")),
+            Ok(Ok((Outcome::Inventory(bundle, downloads), _, _))) => (*bundle, downloads),
+            Ok(Err(e)) => (Err(e), Default::default()),
+            _ => (
+                Err(anyhow::anyhow!("File list check stopped")),
+                Default::default(),
+            ),
         };
         self.job = None;
         let Pending { request, retry } = self.refresh.take().unwrap();
         if self.closing {
             return;
+        }
+        self.session.set_downloads(downloads);
+        if request.is_none() {
+            self.session.start_auto_update();
         }
         if retry && let Some(sharing) = &mut self.sharing {
             sharing.refresh();
@@ -50,13 +57,17 @@ impl Launcher {
             // failure a previously loaded DLL pin must no longer be offered.
             self.update_p99(None);
             self.session.set_map_options(None);
+            self.bundle = None;
+            if matches!(self.catalog.name.as_str(), torrents::NAME | DEMO_NAME) {
+                self.catalog = super::Catalog::unavailable();
+            }
             self.inventory_error = Some(format!("{e:#}"));
         }
     }
 
     fn update_p99(&mut self, release: Option<eq_install::manifest::P99Release>) {
         if let Some(wizard) = &mut self.install {
-            wizard.set_release(release.clone());
+            wizard.set_availability(self.session.downloads.archive, release.clone());
         }
         self.p99_release = release;
     }

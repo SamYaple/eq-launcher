@@ -64,7 +64,6 @@ fn main() -> eframe::Result {
             theme(&cc.egui_ctx);
             let mut launcher = Launcher::startup(installation::settings_path())?;
             launcher.refresh_inventory(None);
-            launcher.session.start_auto_update();
             launcher.updates.start(cc.egui_ctx.clone());
             Ok(Box::new(launcher))
         }),
@@ -611,6 +610,7 @@ impl Launcher {
                     self.versions = Some(versions::Check::start(
                         target.clone(),
                         self.session.manual_client(&target),
+                        self.session.downloads,
                     ));
                 }
                 self.job = Some(Job::start(
@@ -941,7 +941,7 @@ impl Launcher {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         } else {
             match &mut self.output {
-                None | Some(Outcome::Inventory(_)) => {}
+                None | Some(Outcome::Inventory(..)) => {}
                 Some(Outcome::Scanned(result, added)) => {
                     ui.strong(format!("Scan results   /   {}", result.revision));
                     if let Some(check) = &mut self.versions {
@@ -1165,7 +1165,10 @@ impl Launcher {
             "New install",
             false,
         ) {
-            self.install = Some(install::Wizard::for_release(self.p99_release.clone()));
+            self.install = Some(install::Wizard::for_availability(
+                self.session.downloads.archive,
+                self.p99_release.clone(),
+            ));
         }
         ui.add_space(6.);
         if entry(
@@ -1286,8 +1289,12 @@ impl Launcher {
                     }
                 }
                 session::Action::Change => self.choose_game(),
+                session::Action::Refresh => self.refresh_inventory(None),
                 session::Action::Install => {
-                    self.install = Some(install::Wizard::for_release(self.p99_release.clone()))
+                    self.install = Some(install::Wizard::for_availability(
+                        self.session.downloads.archive,
+                        self.p99_release.clone(),
+                    ))
                 }
             }
             return;
@@ -1337,6 +1344,7 @@ impl Launcher {
 
     fn can_verify_game(&self) -> bool {
         self.target.as_deref() == Some(self.session.root())
+            && !self.catalog.profiles.is_empty()
             && self.catalog.name != DEMO_NAME
             && self.catalog.conflict.is_none()
             && self.error.is_none()

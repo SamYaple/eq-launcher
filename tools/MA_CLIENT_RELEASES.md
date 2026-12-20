@@ -12,9 +12,9 @@ Select **MA Client** in Play and read the risk warning. Choosing **I accept
 the risk** starts the first download and verification. The launcher stores
 the client in your user profile, separate from the EQ folder.
 Use a current MA Client build and a separate EQ installation. Windows x64
-requires the Visual C++ runtime. Until a compatible release appears in the
-signed index, use **More** → **MA Client options** to choose a trusted
-local build. Local executables stay outside managed updates.
+requires the Visual C++ runtime. The signed index must offer the host target
+to enable both **MA Client** and **More → MA Client options**. Local
+executables selected there stay outside managed updates.
 
 Every supported build accepts one `--map-pack ID` argument per selected
 pack, in draw order. Each ID is an exact directory name under `maps/packs/`.
@@ -114,8 +114,9 @@ review. Both targets use the same launch arguments.
 | `version` | Increasing positive integer for each index change |
 | `issued_at`, `expires_at` | UTC Unix seconds, lifetime at most 31 days |
 | `release` | Stable X.Y.Z without leading v or build metadata |
+| `enabled` | Optional boolean, defaults to true. Set false to pause all MA targets while retaining the package records. |
 | `notes` | Plain text, up to 2,048 bytes |
-| `assets` | Use the verified targets above with unique `target` and `name`, integer byte `size` up to 512 MiB and lowercase `sha256` |
+| `assets` | Use the verified targets above with unique `target` and `name`, integer byte `size` up to 512 MiB and lowercase `sha256`. Omit a target to disable it. An empty or omitted list disables all targets. |
 
 3. Sign the exact JSON bytes offline with the dedicated MA Client key.
    Preserve any final newline. Place the 64 raw Ed25519 signature bytes

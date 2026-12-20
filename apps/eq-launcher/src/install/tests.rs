@@ -36,15 +36,17 @@ fn retry_restores_p99_in_place_without_overriding_a_stock_choice() -> Result<()>
     let temp = tempfile::tempdir()?;
     let mut wizard = Wizard::with_preferences(Ok(temp.path().join("limits.json")));
     wizard.parent = Some(temp.path().to_owned());
-    wizard.set_release(None);
+    wizard.set_availability(false, None);
     assert!(!wizard.p99 && wizard.release.is_none());
     let mut release = crate::server_files::synthetic_release();
-    wizard.set_release(Some(release.clone()));
+    wizard.set_availability(false, Some(release.clone()));
     assert!(wizard.p99 && wizard.can_refresh());
     assert_eq!(wizard.parent.as_deref(), Some(temp.path()));
     wizard.p99 = false;
     release.version += 1;
-    wizard.set_release(Some(release.clone()));
+    wizard.set_availability(false, None);
+    wizard.set_availability(true, Some(release.clone()));
+    assert!(matches!(wizard.media, Media::Archive));
     assert!(!wizard.p99 && wizard.release.as_ref() == Some(&release));
     assert_eq!(fs::read_dir(temp.path())?.count(), 0);
     Ok(())
@@ -56,7 +58,7 @@ fn opening_setup_and_choosing_a_parent_never_starts_a_download() -> Result<()> {
     let ctx = egui::Context::default();
     let mut wizard = Wizard::default();
     assert!(!wizard.p99 && wizard.release.is_none());
-    assert!(matches!(wizard.media, Media::Archive));
+    assert!(matches!(wizard.media, Media::Choose));
     assert!(wizard.preview().is_err());
     frame(&ctx, &mut wizard, None);
     frame(&ctx, &mut wizard, Some(Enter));
@@ -76,8 +78,7 @@ fn download_limit_is_frozen_at_review_and_unreadable_preferences_block_network()
     let mut wizard = Wizard {
         parent: Some(temp.path().canonicalize()?),
         limits: Editor::load(Err(anyhow::anyhow!("Unavailable preferences"))),
-        p99: false,
-        ..Default::default()
+        ..Wizard::for_availability(true, None)
     };
     assert!(wizard.preview().is_err());
     let file = temp.path().join("limits.json");
@@ -107,7 +108,7 @@ fn review_uses_metadata_only_and_cancel_does_not_download() -> Result<()> {
     let mut release = crate::server_files::synthetic_release();
     release.version = 123456;
     release.url = "https://www.project1999.com/files/P99FilesV123456.zip".into();
-    let mut wizard = Wizard::for_release(Some(release.clone()));
+    let mut wizard = Wizard::for_availability(true, Some(release.clone()));
     wizard.parent = Some(temp.path().canonicalize()?);
     if let Err(error) = wizard.start_review() {
         if error.to_string().contains("Insufficient disk space") {
@@ -135,8 +136,15 @@ fn review_uses_metadata_only_and_cancel_does_not_download() -> Result<()> {
         button(&out, label);
     }
     click(&mut app, &ctx, "Cancel");
-    let wizard = app.install.unwrap();
+    let mut wizard = app.install.unwrap();
     assert!(wizard.plan.is_none() && wizard.worker.is_none());
+    wizard.start_review()?;
+    wizard.set_availability(true, None);
+    assert!(wizard.plan.is_none() && !wizard.p99);
+    wizard.start_review()?;
+    wizard.set_availability(false, None);
+    assert!(wizard.plan.is_none() && wizard.worker.is_none());
+    assert!(wizard.start_review().is_err());
     assert_eq!(fs::read_dir(temp.path())?.count(), 0);
     Ok(())
 }
@@ -161,6 +169,7 @@ fn saved_zip_review_is_independent_of_install_and_rejects_selection_changes() ->
         message: Some("Insufficient disk space".into()),
         ..Wizard::with_preferences(Ok(parent.join("limits.json")))
     };
+    wizard.set_availability(true, None);
     let ctx = egui::Context::default();
     for key in [Escape, Enter] {
         wizard.review_discard()?;
@@ -172,6 +181,12 @@ fn saved_zip_review_is_independent_of_install_and_rejects_selection_changes() ->
         assert_eq!(fs::read(&part)?, b"tail");
         frame(&ctx, &mut wizard, None);
     }
+    wizard.review_discard()?;
+    wizard.set_availability(false, None);
+    assert!(wizard.discard_review.is_none());
+    assert!(wizard.discard_reviewed().is_err());
+    assert_eq!(fs::read(&part)?, b"tail");
+    wizard.set_availability(true, None);
     wizard.review_discard()?;
     wizard.name = "other".into();
     assert!(wizard.discard_reviewed().is_err());
@@ -195,8 +210,7 @@ fn invalid_names_never_reach_confirmation() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut wizard = Wizard {
         parent: Some(temp.path().canonicalize()?),
-        p99: false,
-        ..Default::default()
+        ..Wizard::for_availability(true, None)
     };
     for name in [
         "", ".", "..", "one/two", r"one\two", "C:drive", "AUX", "EQ.",
@@ -217,9 +231,8 @@ fn stale_dialog(keys: &[Key], approved: bool) -> Result<()> {
     let ctx = egui::Context::default();
     let mut wizard = Wizard {
         parent: Some(root.clone()),
-        release: Some(crate::server_files::synthetic_release()),
         p99: false,
-        ..Default::default()
+        ..Wizard::for_availability(true, Some(crate::server_files::synthetic_release()))
     };
     let plan = match wizard.preview() {
         Ok(plan) => plan,
@@ -234,8 +247,9 @@ fn stale_dialog(keys: &[Key], approved: bool) -> Result<()> {
     assert!(!target.exists());
     wizard.plan = Some(plan);
     assert!(!wizard.can_refresh());
-    wizard.set_release(None);
-    assert!(wizard.release.is_some());
+    wizard.set_availability(true, None);
+    // A stock-only review never depended on the removed P99 package.
+    assert!(wizard.release.is_none() && wizard.plan.is_some());
     fs::create_dir(&target)?;
     let sentinel = target.join("local.ini");
     fs::write(&sentinel, "keep")?;
@@ -330,7 +344,7 @@ fn media_through_desktop_worker(include_patch: bool) -> Result<()> {
         })?;
         let release = eq_install::manifest::p99_release(signed.manifest())?
             .ok_or_else(|| anyhow::anyhow!("Signed release has no P99 package"))?;
-        wizard.set_release(Some(release));
+        wizard.set_availability(false, Some(release));
     }
     let file = temp.path().join("limits.json");
     transfers::save(
@@ -411,6 +425,7 @@ fn compact_install_shows_the_whole_review_button_for_each_medium() -> Result<()>
         .collect();
     for media in [Media::Archive, Media::Isos(isos), Media::Cds(None)] {
         let mut wizard = Wizard::with_preferences(Ok(temp.path().join("transfers.json")));
+        wizard.set_availability(true, None);
         wizard.media = media;
         app.install = Some(wizard);
         render_compact(&mut app, &ctx, vec![]);
@@ -496,11 +511,57 @@ fn compact_limits_open_on_play_and_files_and_share_setup_settings() -> Result<()
 }
 
 #[test]
+fn disabled_downloads_ignore_clicks_and_keep_local_media_on_refresh() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut app = crate::Launcher::new()?;
+    let mut wizard = Wizard::with_preferences(Ok(temp.path().join("transfers.json")));
+    wizard.parent = Some(temp.path().to_owned());
+    app.install = Some(wizard);
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    render_compact(&mut app, &ctx, vec![]);
+    for label in [
+        "Internet Archive",
+        "Include P99 Files",
+        "Review installation",
+    ] {
+        click(&mut app, &ctx, label);
+    }
+    let wizard = app.install.as_ref().unwrap();
+    assert!(!wizard.p99 && wizard.plan.is_none() && wizard.worker.is_none());
+    assert!(matches!(wizard.media, Media::Choose));
+    click(&mut app, &ctx, "Physical CDs");
+    let wizard = app.install.as_mut().unwrap();
+    assert!(matches!(wizard.media, Media::Cds(None)));
+    let release = crate::server_files::synthetic_release();
+    wizard.set_availability(
+        false,
+        Some(eq_install::manifest::P99Release {
+            enabled: false,
+            ..release.clone()
+        }),
+    );
+    assert!(!wizard.p99 && wizard.release.is_none());
+    wizard.set_availability(false, Some(release.clone()));
+    assert!(wizard.p99 && matches!(wizard.media, Media::Cds(None)));
+    wizard.set_availability(true, None);
+    assert!(!wizard.p99 && matches!(wizard.media, Media::Cds(None)));
+    wizard.media = Media::Isos(vec![temp.path().join("test.iso")]);
+    wizard.set_availability(false, None);
+    wizard.set_availability(true, Some(release));
+    assert!(matches!(&wizard.media, Media::Isos(paths) if paths.len() == 1));
+    assert!(wizard.p99 && wizard.worker.is_none());
+    assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn compact_media_and_inline_limits_persist_without_starting_installation() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let prefs = temp.path().join("transfers.json");
     let mut app = crate::Launcher::new()?;
     app.install = Some(Wizard::with_preferences(Ok(prefs.clone())));
+    app.install.as_mut().unwrap().set_availability(true, None);
     let ctx = egui::Context::default();
     theme(&ctx);
     let out = render_compact(&mut app, &ctx, vec![]);
@@ -545,7 +606,7 @@ fn compact_media_and_inline_limits_persist_without_starting_installation() -> Re
     app.install
         .as_mut()
         .unwrap()
-        .set_release(Some(crate::server_files::synthetic_release()));
+        .set_availability(true, Some(crate::server_files::synthetic_release()));
     assert!(app.install.as_ref().unwrap().p99);
     render_compact(&mut app, &ctx, vec![]);
     click(&mut app, &ctx, "Include P99 Files");

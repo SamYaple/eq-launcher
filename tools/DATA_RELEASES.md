@@ -5,6 +5,33 @@ contains metadata only. The launcher pins its HTTPS location, Ed25519
 public keys and minimum version in [trust/data.rs](../crates/eq-install/src/trust/data.rs).
 A data release cannot authorize MA Client updates.
 
+## Pause and restore download options
+
+The launcher checks three independent signed lists at startup and when
+the player chooses **More → Refresh downloads** on Play.
+
+| Control | File in eq-launcher-data | Field to set to false |
+| --- | --- | --- |
+| MA Client and MA Client options | `ma-client/ma-client-index.json` | `enabled` |
+| P99 Login Proxy | `resources/index.json` | `proxy.enabled` |
+| Proxy for one system | `resources/index.json` | `proxy.windows.enabled`, `proxy.linux.enabled` or `proxy.macos.enabled` |
+| Internet Archive | `resources/index.json` | `archive.enabled` |
+| P99 Files for setup and updates | `stable/manifest.json` | `p99.enabled` |
+
+Each flag is an optional JSON boolean that defaults to true. Retain valid
+fields and checksums when pausing an entry. To restore it, remove the flag
+or set it to true. Omitting the entire `p99`, `archive`, `proxy` or platform
+entry also disables that option. For MA, omit the corresponding target from
+`assets` or publish an empty list. Keep the MA release and index fields.
+Turning off P99 ZIP delivery leaves the separate repair inventory intact.
+
+For every change, including reactivation, advance that list's index version
+and use the corresponding signing key. For P99 Files, regenerate the stable
+index over the changed manifest before signing. Publish the changed data,
+index and signature together. See [MA releases](MA_CLIENT_RELEASES.md) for
+the separate client procedure. Deleting an index or its signature is not a
+withdrawal. A network outage can leave an unexpired verified copy in use.
+
 ## Verify stable version 2
 
 Run from the launcher checkout with a sibling `eq-launcher-data` checkout

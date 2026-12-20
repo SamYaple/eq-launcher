@@ -44,7 +44,7 @@ pub struct Check {
 }
 
 impl Check {
-    pub fn start(root: PathBuf, manual: Option<PathBuf>) -> Self {
+    pub fn start(root: PathBuf, manual: Option<PathBuf>, downloads: crate::job::Downloads) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
         let pending = thread::Builder::new()
@@ -55,13 +55,13 @@ impl Check {
                     progress: &|_, _| {},
                 };
                 let mut lines = Lines::new();
-                if crate::proxy_setup::SUPPORTED {
+                if downloads.proxy && crate::proxy_setup::SUPPORTED {
                     lines.extend(describe(
                         "P99 Login Proxy",
                         proxy_install::check_version(&root, &control),
                     ));
                 }
-                if ma_update::configured() && !cancel.load(Ordering::Relaxed) {
+                if downloads.ma && ma_update::configured() && !cancel.load(Ordering::Relaxed) {
                     if let Some(path) = manual {
                         lines.extend(describe(
                             "Local MA Client",

@@ -362,6 +362,7 @@ fn cwd_packages_are_exact_and_numeric() -> Result<()> {
     assert_eq!(path.file_name().unwrap(), "P99FilesV62.zip");
     assert!(cached(dir.path(), 99, &control)?.is_none());
     let synthetic = P99Release {
+        enabled: true,
         version: 62,
         size: 2,
         sha256: "a".repeat(64),
@@ -383,6 +384,7 @@ fn selected_release_is_pinned_before_inspection_for_both_sources() -> Result<()>
     }
     let bytes = zip.finish()?.into_inner();
     let mut release = P99Release {
+        enabled: true,
         version: 63,
         url: "https://www.project1999.com/files/P99FilesV63.zip".into(),
         size: bytes.len() as u64,

@@ -47,6 +47,7 @@ pub(super) enum Trigger {
 
 pub(super) enum Action {
     Stay,
+    Unavailable,
     Close,
     Select(PathBuf, bool),
     Managed(PathBuf, Trigger, Option<String>),
@@ -59,6 +60,7 @@ struct Offer {
 }
 
 enum Outcome {
+    Unavailable,
     Local(Local),
     Update(Box<Offer>),
     Selected(PathBuf),
@@ -302,12 +304,22 @@ impl Dialog {
         };
         dialog.begin(Job::start(title, move |control| {
             let installed = ma_update::current(control)?;
-            check(trigger, installed, control, || {
+            let result = check(trigger, installed, control, || {
                 if !ma_update::begin_check(trigger == Trigger::Launch)? {
                     return Ok(None);
                 }
-                ma_update::check(control).map(Some)
-            })
+                if trigger == Trigger::Startup {
+                    ma_update::check_cached(control).map(Some)
+                } else {
+                    ma_update::check(control).map(Some)
+                }
+            });
+            // A newer signed withdrawal can arrive during Switch or Launch.
+            // Never turn it into the offline fallback for an installed client.
+            if !matches!(ma_update::cached_availability(), Ok(Some(true))) {
+                return Ok(Outcome::Unavailable);
+            }
+            result
         }));
         dialog
     }
@@ -460,6 +472,7 @@ impl Dialog {
 
     fn finish(&mut self, result: Result<Outcome>) -> Action {
         match result {
+            Ok(Outcome::Unavailable) => return Action::Unavailable,
             Ok(Outcome::Local(local)) => self.local = Some(local),
             Ok(Outcome::Update(offer)) => self.offer = Some(offer),
             Ok(Outcome::Selected(path)) => {
@@ -611,6 +624,28 @@ mod tests {
         let out = frame(s, ctx, vec![]);
         assert!(s.native.is_none() && !s.active() && s.proxy_child.is_none());
         frame(s, ctx, click(&out, "I accept the risk"));
+    }
+
+    #[test]
+    fn disabled_downloads_ignore_clicks_until_a_refresh() {
+        let mut s = Session::default();
+        let ctx = egui::Context::default();
+        crate::view::theme(&ctx);
+        frame(&mut s, &ctx, vec![]);
+        let out = frame(&mut s, &ctx, vec![]);
+        frame(&mut s, &ctx, click(&out, "MA Client"));
+        assert!(s.selection.is_none() && s.ma_dialog.is_none());
+        frame(&mut s, &ctx, click(&out, "Use P99 Login Proxy"));
+        assert!(!s.use_sso && s.managed.is_none());
+        s.downloads.ma = true;
+        let enabled = frame(&mut s, &ctx, vec![]);
+        frame(&mut s, &ctx, click(&enabled, "MA Client"));
+        assert!(s.selection.is_some());
+        s.set_downloads(Default::default());
+        assert!(s.selection.is_none());
+        s.downloads.ma = true;
+        s.client_action(Dialog::default().finish(Ok(Outcome::Unavailable)));
+        assert!(!s.downloads.ma && !s.active());
     }
 
     #[test]
@@ -884,6 +919,7 @@ mod tests {
         };
         ensure!(ma_update::current(&control)?.is_none());
         let mut session = Session::default();
+        session.downloads.ma = ma_update::refresh_availability(&control)?;
         let ctx = egui::Context::default();
         crate::view::theme(&ctx);
         frame(&mut session, &ctx, vec![]);
@@ -919,6 +955,7 @@ mod tests {
         // releases independently of whichever client the player uses.
         let mut startup = Session {
             visible: true,
+            downloads: session.downloads,
             ..Default::default()
         };
         startup.start_auto_update();

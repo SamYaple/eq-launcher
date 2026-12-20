@@ -344,7 +344,8 @@ pub(super) fn download(
     // Reauthorize each approved job, including a complete saved download.
     // Keep this one signed URL through all range requests and retries.
     (stage)("Checking signed Titanium download");
-    let media = crate::resources::load(control)?.archive;
+    let resources = crate::resources::load(control)?;
+    let media = resources.archive()?;
     pace.check(control)?;
     let url = archive_url(&media.url, media.size, &media.sha256)?;
     let client = client()?;

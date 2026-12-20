@@ -25,19 +25,21 @@ fn live_ma_client_index() -> Result<()> {
             cancel: &AtomicBool::new(false),
             progress: &|_, _| {},
         };
-        let plan = check(&control)?;
-        ensure!(
-            preferences::load::<Checkpoint>(&crate::ma_update::root()?.join("stable.json"))?
-                .as_ref()
-                == Some(&plan.checkpoint)
-        );
-        ensure!(plan.is_first_install() && !plan.can_auto_update());
+        let available = refresh_availability(&control)?;
+        ensure!(cached_availability()? == Some(available));
         ensure!(current(&control)?.is_none());
-        eprintln!(
-            "Verified signed MA Client {} ({} bytes).",
-            plan.release(),
-            plan.size()
-        );
+        if available {
+            let plan = check_cached(&control)?;
+            ensure!(plan.is_first_install() && !plan.can_auto_update());
+            eprintln!(
+                "Verified signed MA Client {} ({} bytes).",
+                plan.release(),
+                plan.size()
+            );
+        } else {
+            ensure!(check_cached(&control).is_err());
+            eprintln!("Verified signed MA Client withdrawal for this platform.");
+        }
         return Ok(());
     }
     let dir = tempfile::tempdir()?;
@@ -432,5 +434,102 @@ fn missing_or_invalid_index_cannot_offer_a_first_download() -> Result<()> {
     };
     assert!(check_with(&root, &control, || Ok(Some(invalid))).is_err());
     assert!(!root.exists());
+    Ok(())
+}
+
+#[test]
+fn signed_availability_survives_restart_and_invalidates_earlier_plans() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = &dir.path().join("ma-client");
+    let path = root.join("stable.json");
+    let control = Control {
+        cancel: &AtomicBool::new(false),
+        progress: &|_, _| {},
+    };
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[68; 32]).unwrap();
+    let keys = [TrustedKey {
+        id: "test",
+        public_key: pair.public_key().as_ref().try_into()?,
+    }];
+    let target = ma_store::host_target()?;
+    let other = if target == trust::WINDOWS_TARGET {
+        trust::LINUX_TARGET
+    } else {
+        trust::WINDOWS_TARGET
+    };
+    let packages = |host: &str| json!([{"target":host, "name":filename("0.2.0", host), "size":3, "sha256":digest(b"new")}]);
+    let sign = |version: u64, enabled: Option<bool>, assets: Option<serde_json::Value>| {
+        let mut doc = json!({"schema":1, "key_id":"test", "channel":"stable",
+            "version":version, "issued_at":100, "expires_at":200,
+            "release":"0.2.0", "notes":"Test"});
+        if let Some(enabled) = enabled {
+            doc["enabled"] = json!(enabled);
+        }
+        if let Some(assets) = assets {
+            doc["assets"] = assets;
+        }
+        let doc = serde_json::to_vec(&doc).unwrap();
+        SignedIndex {
+            sig: pair.sign(&doc).as_ref().to_vec(),
+            doc,
+        }
+    };
+    let refresh = |response| availability_with(root, &control, &keys, 101, None, response);
+    let cached = || cached_at(root, &keys, 101, None)?.context("Missing test cache");
+    let plan = || plan_for(root, &control, cached()?);
+    assert!(cached_at(root, &keys, 101, None)?.is_none());
+    assert!(refresh(None).is_err());
+    assert!(refresh(Some(sign(1, None, Some(packages(target)))))?);
+    assert!(refresh(None)?);
+    let initial = plan()?;
+    assert_eq!(initial.release(), "0.2.0");
+    // A pre-cache checkpoint enforces its floor but supplies no availability.
+    std::fs::write(&path, serde_json::to_vec(&initial.checkpoint)?)?;
+    assert!(cached_at(root, &keys, 101, None)?.is_none());
+    assert!(refresh(Some(sign(1, Some(false), None))).is_err());
+    assert!(refresh(Some(sign(1, None, Some(packages(target)))))?);
+    let mut invalid = sign(2, Some(false), Some(packages(target)));
+    invalid.sig[0] ^= 1;
+    assert!(refresh(Some(invalid)).is_err());
+    assert!(refresh(None)?);
+
+    // A direct check must commit the withdrawal even though it cannot return a plan.
+    let off = sign(2, Some(false), Some(packages(target)));
+    assert!(authenticate(root, &control, &keys, 101, &off.doc, &off.sig, None).is_err());
+    assert!(!refresh(None)?);
+    assert!(plan().is_err());
+    assert!(explicit(root, &initial, &control, &b"new"[..], || Ok(110)).is_err());
+    assert!(ma_store::current(root, &control)?.is_none());
+    assert!(refresh(Some(sign(1, None, Some(packages(target))))).is_err());
+    assert!(refresh(Some(sign(2, Some(true), Some(packages(target))))).is_err());
+    for withdrawn in [
+        sign(3, None, None),
+        sign(4, None, Some(json!([]))),
+        sign(5, Some(true), Some(packages(other))),
+    ] {
+        assert!(!refresh(Some(withdrawn))?);
+        assert!(!refresh(None)?);
+        assert!(plan().is_err());
+    }
+    assert!(refresh(Some(sign(6, Some(true), Some(packages(target)))))?);
+    let restored = plan()?;
+    assert_eq!(restored.release(), initial.release());
+    assert!(explicit(root, &initial, &control, &b"new"[..], || Ok(110)).is_err());
+    explicit(root, &restored, &control, &b"new"[..], || Ok(110))?;
+    assert!(!refresh(Some(sign(7, None, None)))?);
+    assert_eq!(
+        managed_version(root, &control, || cached()?.asset.context("Unavailable"))?,
+        Some(("0.2.0".into(), None))
+    );
+    assert!(!root.join("last-check.json").exists());
+    assert!(cached_at(root, &keys, 200, None).is_err());
+    assert!(cached_at(root, &[], 101, None).is_err());
+    let mut record = preferences::load::<SavedIndex>(&path)?.unwrap();
+    if let SavedIndex::Signed { sig, .. } = &mut record {
+        sig[0] ^= 1;
+    }
+    preferences::save(&path, &record)?;
+    assert!(refresh(None).is_err());
+    assert!(refresh(Some(sign(6, Some(true), Some(packages(target))))).is_err());
     Ok(())
 }

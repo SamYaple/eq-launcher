@@ -11,6 +11,7 @@ fn proxy_choice_preserves_play_layout_and_has_no_setup_dialog() {
     let ctx = egui::Context::default();
     theme(&ctx);
     let mut session = Session::default();
+    session.downloads.proxy = true;
     let frame = |s: &mut Session, checked| {
         s.use_sso = checked;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -54,6 +55,39 @@ fn proxy_choice_preserves_play_layout_and_has_no_setup_dialog() {
 }
 
 #[test]
+fn missing_downloads_preserve_saved_choices_without_launching_them() {
+    let mut session = Session::default();
+    let saved = PathBuf::from("saved-client.exe");
+    let downloads = Downloads {
+        ma: true,
+        proxy: true,
+        archive: false,
+    };
+    session.set_downloads(downloads);
+    session.resume(Path::new("first"));
+    assert_eq!(session.downloads, downloads);
+    session.select_client(saved.clone());
+    session.use_sso = true;
+    session.set_downloads(Downloads::default());
+    assert!(session.launch_game().is_err());
+    assert!(session.managed.is_none() && !session.active());
+    assert!(session.native.as_ref() == Some(&saved) && session.use_sso);
+    session.set_downloads(Downloads {
+        proxy: false,
+        ..downloads
+    });
+    assert!(session.launch_game().is_err());
+    session.set_downloads(downloads);
+    assert!(session.check_downloads().is_ok());
+    assert_eq!(session.native, Some(saved));
+    assert!(session.use_sso);
+    session.set_downloads(Downloads::default());
+    session.resume(Path::new("second"));
+    assert!(session.check_downloads().is_ok());
+    assert_eq!(session.downloads, Downloads::default());
+}
+
+#[test]
 fn checkbox_starts_worker_without_opening_any_dialog() {
     if !crate::proxy_setup::SUPPORTED {
         return;
@@ -62,6 +96,7 @@ fn checkbox_starts_worker_without_opening_any_dialog() {
     theme(&ctx);
     // No selected game directory, so the worker cannot install or run anything.
     let mut session = Session::default();
+    session.downloads.proxy = true;
     let mut frame = |events| {
         ctx.run_ui(
             egui::RawInput {
@@ -253,6 +288,11 @@ fn main() {
             format!("[LoginServer]\nHost=127.0.0.1:{port}\n"),
         )?;
         let session = Session {
+            downloads: Downloads {
+                ma: true,
+                proxy: true,
+                archive: false,
+            },
             root,
             native: None,
             use_sso: true,

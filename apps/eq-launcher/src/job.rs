@@ -25,9 +25,17 @@ pub enum Request {
     ApplyGraphics(graphics::Plan),
 }
 
+/// Which downloads the independently signed lists currently offer on this host.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Downloads {
+    pub ma: bool,
+    pub proxy: bool,
+    pub archive: bool,
+}
+
 #[derive(Debug)]
 pub enum Outcome {
-    Inventory(Box<crate::torrents::Bundle>),
+    Inventory(Box<Result<crate::torrents::Bundle>>, Downloads),
     Torrent(Box<crate::torrents::Preview>),
     Scanned(Report, usize),
     Packs(Box<crate::https_packs::Preview>),
@@ -101,15 +109,41 @@ pub struct Job {
 impl Job {
     pub fn inventory() -> Self {
         Self::spawn("Checking signed file lists", None, |control| {
-            let release = eq_install::trust::data::refresh(control)?;
-            // The independent resources feed must not block offline play.
-            // Without verified exclusions the scanner checks the full inventory.
-            let _ = eq_install::resources::refresh(control);
-            Ok((
-                Outcome::Inventory(Box::new(crate::torrents::Bundle::signed(release))),
-                Vec::new(),
-                None,
-            ))
+            // A failed list cannot enable its downloads or disable unrelated
+            // sources. Each worker verifies its own cache when offline.
+            let cancel = control.cancel;
+            thread::scope(|scope| {
+                let resources = scope.spawn(|| {
+                    let control = Control {
+                        cancel,
+                        progress: &|_, _| {},
+                    };
+                    eq_install::resources::refresh(&control)
+                        .and_then(|()| eq_install::resources::availability())
+                        .ok()
+                        .flatten()
+                });
+                let ma = scope.spawn(|| {
+                    let control = Control {
+                        cancel,
+                        progress: &|_, _| {},
+                    };
+                    eq_install::ma_update::refresh_availability(&control).unwrap_or(false)
+                });
+                let inventory =
+                    eq_install::trust::data::refresh(control).map(crate::torrents::Bundle::signed);
+                let resources = resources.join().ok().flatten();
+                let downloads = Downloads {
+                    ma: ma.join().unwrap_or(false),
+                    proxy: resources.is_some_and(|r| r.proxy),
+                    archive: resources.is_some_and(|r| r.archive),
+                };
+                Ok((
+                    Outcome::Inventory(Box::new(inventory), downloads),
+                    Vec::new(),
+                    None,
+                ))
+            })
         })
     }
 

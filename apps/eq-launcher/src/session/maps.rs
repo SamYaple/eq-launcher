@@ -294,6 +294,7 @@ mod tests {
         let mut app = crate::Launcher::new().unwrap();
         app.session.resume(std::path::Path::new("Game"));
         app.session.select_client("local".into());
+        app.session.downloads.ma = true;
         app.session.map_packs = (0..6)
             .map(|n| format!("map-{n}-{}", "w".repeat(90)))
             .collect();
@@ -319,6 +320,7 @@ mod tests {
     #[test]
     fn map_selection_works_for_local_ma_clients_but_is_hidden_for_titanium() -> Result<()> {
         let mut session = Session::default();
+        session.downloads.ma = true;
         let temp = tempfile::tempdir()?;
         let pack = temp.path().join("maps/packs/Atlas");
         std::fs::create_dir_all(&pack)?;

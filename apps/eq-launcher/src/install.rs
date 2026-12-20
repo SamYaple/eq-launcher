@@ -154,13 +154,16 @@ impl Drop for Worker {
 }
 
 enum Media {
+    Choose,
     Archive,
     Isos(Vec<PathBuf>),
     Cds(Option<PathBuf>),
 }
 
 pub struct Wizard {
+    archive: bool,
     p99: bool,
+    prefer_stock: bool,
     release: Option<eq_install::manifest::P99Release>,
     completed: Option<History>,
     parent: Option<PathBuf>,
@@ -182,36 +185,64 @@ impl Default for Wizard {
 }
 
 impl Wizard {
-    pub fn for_release(release: Option<eq_install::manifest::P99Release>) -> Self {
-        Self {
-            p99: release.is_some(),
-            release,
-            ..Self::default()
-        }
+    pub fn for_availability(
+        archive: bool,
+        release: Option<eq_install::manifest::P99Release>,
+    ) -> Self {
+        let mut wizard = Self::default();
+        wizard.set_availability(archive, release);
+        wizard
     }
 
     pub(super) fn can_refresh(&self) -> bool {
         self.worker.is_none() && self.plan.is_none() && self.discard_review.is_none()
     }
 
-    pub(super) fn set_release(&mut self, release: Option<eq_install::manifest::P99Release>) {
-        if self.can_refresh() && self.release != release {
-            // Restore the first-run default if no choice was previously available.
-            self.p99 = release.is_some() && (self.release.is_none() || self.p99);
-            self.release = release;
-            self.message = None;
+    pub(super) fn set_availability(
+        &mut self,
+        archive: bool,
+        release: Option<eq_install::manifest::P99Release>,
+    ) {
+        let release = release.filter(|r| r.enabled);
+        if self.archive == archive && self.release == release {
+            return;
         }
+        // Remember an explicit stock choice through a missing or withdrawn entry.
+        if self.release.is_some() {
+            self.prefer_stock = !self.p99;
+        }
+        let include = release.is_some() && !self.prefer_stock;
+        let archive_lost = !archive && matches!(self.media, Media::Archive);
+        let patch_changed = self.release != release && (self.p99 || include);
+        if archive_lost {
+            self.media = Media::Choose;
+            self.discard_review = None;
+        } else if archive && matches!(self.media, Media::Choose) {
+            self.media = Media::Archive;
+        }
+        if archive_lost || patch_changed {
+            self.message = self
+                .plan
+                .take()
+                .map(|_| "Downloads changed. Review the installation again.".into());
+            self.discard_saved = false;
+        }
+        self.archive = archive;
+        self.p99 = include;
+        self.release = release;
     }
 
     fn with_preferences(preferences: Result<PathBuf>) -> Self {
         Self {
+            archive: false,
             p99: false,
+            prefer_stock: false,
             release: None,
             completed: None,
             limits: Editor::load(preferences),
             parent: None,
             name: "EverQuest Titanium".into(),
-            media: Media::Archive,
+            media: Media::Choose,
             plan: None,
             discard_review: None,
             discard_saved: false,
@@ -245,7 +276,10 @@ impl Wizard {
         titanium::preview_with_settings(
             &destination,
             match &self.media {
-                Media::Archive => Source::Archive,
+                Media::Archive if self.archive => Source::Archive,
+                Media::Choose | Media::Archive => {
+                    anyhow::bail!("Choose local ISOs or physical CDs.")
+                }
                 Media::Isos(paths) => Source::Isos(paths.clone()),
                 Media::Cds(Some(path)) => Source::Cds(path.clone()),
                 Media::Cds(None) => anyhow::bail!("Choose the root folder of disc 1."),
@@ -270,7 +304,7 @@ impl Wizard {
 
     fn review_discard(&mut self) -> Result<()> {
         ensure!(
-            self.can_refresh() && matches!(self.media, Media::Archive),
+            self.can_refresh() && self.archive && matches!(self.media, Media::Archive),
             "Select Internet Archive and review the saved ZIP again."
         );
         self.discard_review = Some(titanium::review_archive_discard(&self.destination()?)?);
@@ -284,6 +318,7 @@ impl Wizard {
             .ok_or_else(|| anyhow::anyhow!("Review the saved ZIP first."))?;
         ensure!(
             self.can_refresh()
+                && self.archive
                 && matches!(self.media, Media::Archive)
                 && std::path::absolute(self.destination()?)? == review.destination(),
             "Installation selection changed. Review the saved ZIP again."
@@ -295,7 +330,12 @@ impl Wizard {
         form_card(ui, |ui| {
             field(ui, "Media", |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if choice(ui, matches!(self.media, Media::Archive), "Internet Archive")
+                    if !self.archive {
+                        ui.add_enabled(false, egui::Button::new("Internet Archive"))
+                            .on_disabled_hover_text(
+                                "The current file list has no Titanium download.",
+                            );
+                    } else if choice(ui, matches!(self.media, Media::Archive), "Internet Archive")
                         .clicked()
                     {
                         self.media = Media::Archive;
@@ -341,7 +381,7 @@ impl Wizard {
                             }
                         });
                     }
-                    Media::Cds(_) => (),
+                    Media::Choose | Media::Cds(_) => (),
                 }
             });
             if let Media::Cds(drive) = &mut self.media
@@ -377,7 +417,7 @@ impl Wizard {
             ui.separator();
             field(ui, "Server files", |ui| {
                 if ui.add_enabled(self.release.is_some(), egui::Checkbox::new(&mut self.p99, "Include P99 Files"))
-                    .on_disabled_hover_text("No P99 package is listed in the trusted manifest.")
+                    .on_disabled_hover_text("The current file list has no P99 download.")
                     .on_hover_text("Install the Project 1999 server files with the game. Clear for stock Titanium.")
                     .changed() {
                     self.message = None;
@@ -390,7 +430,9 @@ impl Wizard {
                 });
             });
         });
-        let needed = if matches!(self.media, Media::Cds(None)) {
+        let needed = if matches!(self.media, Media::Choose) {
+            Some("Choose local ISOs or physical CDs.")
+        } else if matches!(self.media, Media::Cds(None)) {
             Some("Choose the drive with disc 1. Setup will ask for each CD.")
         } else if matches!(&self.media,Media::Isos(paths) if paths.len()!=5) {
             Some("Couldn’t find a full set. Select all five ISOs together.")

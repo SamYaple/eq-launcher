@@ -65,6 +65,41 @@ impl Preference for Checkpoint {
     }
 }
 
+// Commit the signed bytes and rollback floor in one atomic write. A previous
+// checkpoint alone can still reject replays but cannot tell us availability.
+#[derive(serde::Serialize, serde::Deserialize, Eq, PartialEq)]
+#[serde(untagged, deny_unknown_fields)]
+enum SavedIndex {
+    Signed {
+        checkpoint: Checkpoint,
+        doc: String,
+        sig: Vec<u8>,
+    },
+    Checkpoint(Checkpoint),
+}
+
+impl SavedIndex {
+    fn checkpoint(&self) -> &Checkpoint {
+        match self {
+            Self::Signed { checkpoint, .. } | Self::Checkpoint(checkpoint) => checkpoint,
+        }
+    }
+}
+
+impl Preference for SavedIndex {
+    const MAX_BYTES: u64 = 16384;
+
+    fn validate(&self) -> Result<()> {
+        if let Self::Signed { doc, sig, .. } = self {
+            ensure!(
+                (1..=trust::MAX_INDEX_BYTES).contains(&doc.len()) && sig.len() == 64,
+                "Invalid MA Client cache"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, Default, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateMode {
@@ -226,12 +261,21 @@ fn authenticate(
     sig: &[u8],
     pin: Option<&Pin>,
 ) -> Result<Plan> {
+    let offer = remember(root, control, keys, time, doc, sig, pin)?;
+    plan_for(root, control, offer)
+}
+
+struct Offer {
+    asset: Option<Asset>,
+    index: trust::VerifiedClient,
+}
+
+fn plan_for(root: &Path, control: &Control<'_>, offer: Offer) -> Result<Plan> {
     active(control)?;
-    let path = root.join("stable.json");
-    let previous = preferences::load(&path)?;
-    let (asset, index) = verified_asset(previous.as_ref(), keys, time, doc, sig, pin)?;
+    let Offer { asset, index } = offer;
+    let asset = asset.context("MA Client downloads are unavailable for this platform")?;
     ma_store::preflight(root, &asset)?;
-    let plan = Plan {
+    Ok(Plan {
         name: index
             .asset(&asset.target)
             .context("Missing signed MA Client asset")?
@@ -242,17 +286,44 @@ fn authenticate(
         notes: index.notes().into(),
         checkpoint: index.checkpoint().clone(),
         expires: index.expires_at(),
+    })
+}
+
+// All online observations, including a signed withdrawal, advance the same
+// checkpoint. A withdrawal invalidates previously reviewed plans immediately.
+fn remember(
+    root: &Path,
+    control: &Control<'_>,
+    keys: &[TrustedKey<'_>],
+    time: u64,
+    doc: &[u8],
+    sig: &[u8],
+    pin: Option<&Pin>,
+) -> Result<Offer> {
+    active(control)?;
+    let path = root.join("stable.json");
+    let previous = preferences::load::<SavedIndex>(&path)?;
+    let verified = verified_asset(
+        previous.as_ref().map(SavedIndex::checkpoint),
+        keys,
+        time,
+        doc,
+        sig,
+        pin,
+    )?;
+    let record = SavedIndex::Signed {
+        checkpoint: verified.index.checkpoint().clone(),
+        doc: std::str::from_utf8(doc)?.into(),
+        sig: sig.to_vec(),
     };
     let _lock = ma_store::lock(root)?;
     active(control)?;
-    ensure!(
-        preferences::load::<Checkpoint>(&path)? == previous,
-        "Another check completed. Check again."
-    );
-    if previous.as_ref() != Some(index.checkpoint()) {
-        preferences::save(&path, index.checkpoint())?;
+    let current = preferences::load::<SavedIndex>(&path)?;
+    if current.as_ref() != Some(&record) {
+        ensure!(current == previous, "Another check completed. Check again.");
+        preferences::save(&path, &record)?;
     }
-    Ok(plan)
+    Ok(verified)
 }
 
 fn verified_asset(
@@ -262,7 +333,7 @@ fn verified_asset(
     doc: &[u8],
     sig: &[u8],
     pin: Option<&Pin>,
-) -> Result<(Asset, trust::VerifiedClient)> {
+) -> Result<Offer> {
     let policy = trust::Policy {
         keys,
         channel: "stable",
@@ -272,9 +343,9 @@ fn verified_asset(
     };
     let index = trust::verify_client(&policy, doc, sig)?;
     let target = ma_store::host_target()?;
-    let file = index
-        .asset(target)
-        .context("No verified MA Client for this platform")?;
+    let Some(file) = index.asset(target) else {
+        return Ok(Offer { asset: None, index });
+    };
     ensure!(
         file.name() == filename(index.release(), target),
         "Unexpected MA Client asset name"
@@ -294,7 +365,10 @@ fn verified_asset(
             "Signed MA Client conflicts with the pinned release"
         );
     }
-    Ok((asset, index))
+    Ok(Offer {
+        asset: Some(asset),
+        index,
+    })
 }
 
 use github::SignedIndex;
@@ -309,29 +383,98 @@ pub fn check(control: &Control<'_>) -> Result<Plan> {
     check_with(&root()?, control, || fetch_index(control))
 }
 
+/// Build a normal review plan using the signed bytes already fetched by
+/// refresh_availability. Never request a second copy of the index.
+pub fn check_cached(control: &Control<'_>) -> Result<Plan> {
+    active(control)?;
+    let root = root()?;
+    let offer =
+        cached_at(&root, KEYS, now()?, host_pin()?)?.context("No signed MA Client index cached")?;
+    plan_for(&root, control, offer)
+}
+
+fn host_pin() -> Result<Option<&'static Pin>> {
+    let target = ma_store::host_target()?;
+    Ok(PINS.iter().find(|p| p.target == target))
+}
+
 fn check_with(
     root: &Path,
     control: &Control<'_>,
     read: impl FnOnce() -> Result<Option<SignedIndex>>,
 ) -> Result<Plan> {
     active(control)?;
-    let target = ma_store::host_target()?;
-    let pin = PINS.iter().find(|p| p.target == target);
+    let pin = host_pin()?;
     let SignedIndex { doc, sig } = read()?.context(
         "No signed MA Client index available. Check your connection or choose a local executable.",
     )?;
     authenticate(root, control, KEYS, now()?, &doc, &sig, pin)
 }
 
-// Verify files only observes the signed index. In particular it cannot create
-// a checkpoint or consume a launch check.
+/// Refresh the signed offer without requesting an executable or consuming a
+/// launch check. Only an unavailable transport can reuse verified cached bytes.
+pub fn refresh_availability(control: &Control<'_>) -> Result<bool> {
+    if !signed_updates_available() {
+        return Ok(false);
+    }
+    let response = fetch_index(control)?;
+    availability_with(&root()?, control, KEYS, now()?, host_pin()?, response)
+}
+
+fn availability_with(
+    root: &Path,
+    control: &Control<'_>,
+    keys: &[TrustedKey<'_>],
+    time: u64,
+    pin: Option<&Pin>,
+    response: Option<SignedIndex>,
+) -> Result<bool> {
+    active(control)?;
+    let offer = match response {
+        Some(SignedIndex { doc, sig }) => remember(root, control, keys, time, &doc, &sig, pin)?,
+        None => cached_at(root, keys, time, pin)?.context("Signed MA Client index unavailable")?,
+    };
+    Ok(offer.asset.is_some())
+}
+
+/// Local only. None means no signed document was cached. Expiry, tampering
+/// and removed signing keys are errors, never evidence of an available build.
+pub fn cached_availability() -> Result<Option<bool>> {
+    if !signed_updates_available() {
+        return Ok(Some(false));
+    }
+    Ok(cached_at(&root()?, KEYS, now()?, host_pin()?)?.map(|offer| offer.asset.is_some()))
+}
+
+fn cached_at(
+    root: &Path,
+    keys: &[TrustedKey<'_>],
+    time: u64,
+    pin: Option<&Pin>,
+) -> Result<Option<Offer>> {
+    let Some(SavedIndex::Signed {
+        checkpoint,
+        doc,
+        sig,
+    }) = preferences::load(&root.join("stable.json"))?
+    else {
+        return Ok(None);
+    };
+    let offer = verified_asset(Some(&checkpoint), keys, time, doc.as_bytes(), &sig, pin)?;
+    ensure!(
+        offer.index.checkpoint() == &checkpoint,
+        "Invalid MA Client cache checkpoint"
+    );
+    Ok(Some(offer))
+}
+
 fn latest(control: &Control<'_>) -> Result<Asset> {
-    let target = ma_store::host_target()?;
-    let pin = PINS.iter().find(|p| p.target == target);
+    active(control)?;
+    let pin = host_pin()?;
     let index = fetch_index(control)?.context("Signed MA Client index unavailable")?;
-    let previous = preferences::load(&root()?.join("stable.json"))?;
-    let (asset, _) = verified_asset(previous.as_ref(), KEYS, now()?, &index.doc, &index.sig, pin)?;
-    Ok(asset)
+    remember(&root()?, control, KEYS, now()?, &index.doc, &index.sig, pin)?
+        .asset
+        .context("MA Client downloads are unavailable for this platform")
 }
 
 // Keep the original file open across the metadata request to detect a
@@ -525,7 +668,9 @@ fn apply(
             "MA Client release expired. Check again."
         );
         ensure!(
-            preferences::load::<Checkpoint>(&root.join("stable.json"))?.as_ref()
+            preferences::load::<SavedIndex>(&root.join("stable.json"))?
+                .as_ref()
+                .map(SavedIndex::checkpoint)
                 == Some(&plan.checkpoint),
             "MA Client release changed. Check again."
         );

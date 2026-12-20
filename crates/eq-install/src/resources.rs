@@ -25,9 +25,30 @@ const KEYS: &[TrustedKey<'static>] = &[TrustedKey {
     ],
 }];
 
+/// Only a fresh, verified resource list can advertise a download.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Availability {
+    pub archive: bool,
+    pub proxy: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+// Omission disables an entry. A present entry, even when disabled, must be
+// a complete and valid object. Do not silently accept an explicit null.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Resource {
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
     pub url: String,
     pub size: u64,
     pub sha256: String,
@@ -36,74 +57,46 @@ pub(crate) struct Resource {
 
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Proxy {
-    pub version: String,
-    windows: Resource,
-    linux: Resource,
-    macos: Resource,
+struct Proxy {
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
+    version: String,
+    #[serde(default, deserialize_with = "present")]
+    windows: Option<Resource>,
+    #[serde(default, deserialize_with = "present")]
+    linux: Option<Resource>,
+    #[serde(default, deserialize_with = "present")]
+    macos: Option<Resource>,
 }
+
 impl Proxy {
-    pub fn current(&self) -> &Resource {
-        if cfg!(windows) {
+    fn current(&self) -> Option<&Resource> {
+        if !self.enabled || !crate::proxy_install::supported() {
+            return None;
+        }
+        let package = if cfg!(windows) {
             &self.windows
         } else if cfg!(target_os = "macos") {
             &self.macos
         } else {
             &self.linux
-        }
+        };
+        package.as_ref().filter(|file| file.enabled)
     }
-}
-#[derive(Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
-struct Lite {
-    stock_paths_sha256: String,
-    omit: Vec<[usize; 2]>,
-}
 
-#[derive(Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Resources {
-    pub archive: Resource,
-    pub proxy: Proxy,
-    p99_lite: Lite,
-}
-
-fn digest(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
-impl Resources {
     fn validate(&self) -> Result<()> {
-        let archive = &self.archive;
-        let url = reqwest::Url::parse(&archive.url)?;
-        ensure!(
-            url.scheme() == "https"
-                && url.host_str() == Some("archive.org")
-                && url.path().starts_with("/download/")
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.port().is_none()
-                && url.fragment().is_none()
-                && url.query().is_none()
-                && archive.executable_sha256.is_none()
-                && digest(&archive.sha256)
-                && archive.size > 0,
-            "Invalid Titanium resource"
-        );
-        let proxy = &self.proxy;
-        let v = &proxy.version;
+        let v = &self.version;
         trust::validate_release(v, "preview")?;
         ensure!(
             semver::Version::parse(v)?.major == 2,
             "Unsupported proxy release"
         );
         for (file, suffix) in [
-            (&proxy.windows, ".zip"),
-            (&proxy.linux, "-x86_64.AppImage"),
-            (&proxy.macos, "-universal.dmg"),
+            (&self.windows, ".zip"),
+            (&self.linux, "-x86_64.AppImage"),
+            (&self.macos, "-universal.dmg"),
         ] {
+            let Some(file) = file else { continue };
             let expected = format!(
                 "https://github.com/eq-p99-tools/p99-login-proxy/releases/download/v{v}/P99LoginProxy-{v}{suffix}"
             );
@@ -116,9 +109,81 @@ impl Resources {
             );
         }
         ensure!(
-            proxy.linux.executable_sha256.as_ref() == Some(&proxy.linux.sha256),
+            self.linux
+                .as_ref()
+                .is_none_or(|file| file.executable_sha256.as_ref() == Some(&file.sha256)),
             "Invalid AppImage digest"
         );
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct Lite {
+    stock_paths_sha256: String,
+    omit: Vec<[usize; 2]>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Resources {
+    #[serde(default, deserialize_with = "present")]
+    archive: Option<Resource>,
+    #[serde(default, deserialize_with = "present")]
+    proxy: Option<Proxy>,
+    p99_lite: Lite,
+}
+
+fn digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+impl Resources {
+    pub(crate) fn archive(&self) -> Result<&Resource> {
+        self.archive
+            .as_ref()
+            .filter(|file| file.enabled)
+            .context("Internet Archive is unavailable. Choose Local ISOs or CDs.")
+    }
+
+    pub(crate) fn proxy(&self) -> Result<(&str, &Resource)> {
+        self.proxy
+            .as_ref()
+            .and_then(|proxy| proxy.current().map(|file| (proxy.version.as_str(), file)))
+            .context("P99 Login Proxy is unavailable for this platform.")
+    }
+
+    fn availability(&self) -> Availability {
+        Availability {
+            archive: self.archive().is_ok(),
+            proxy: self.proxy().is_ok(),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(archive) = &self.archive {
+            let url = reqwest::Url::parse(&archive.url)?;
+            ensure!(
+                url.scheme() == "https"
+                    && url.host_str() == Some("archive.org")
+                    && url.path().starts_with("/download/")
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.port().is_none()
+                    && url.fragment().is_none()
+                    && url.query().is_none()
+                    && archive.executable_sha256.is_none()
+                    && digest(&archive.sha256)
+                    && archive.size > 0,
+                "Invalid Titanium resource"
+            );
+        }
+        if let Some(proxy) = &self.proxy {
+            proxy.validate()?;
+        }
         let mut last = 0;
         ensure!(
             digest(&self.p99_lite.stock_paths_sha256),
@@ -171,9 +236,10 @@ pub(crate) fn verify(
 fn directory() -> Result<PathBuf> {
     Ok(crate::config_dir()?.join("resources"))
 }
-fn cached() -> Result<Resources> {
-    let record = preferences::load::<Record>(&directory()?.join("stable.json"))?
-        .context("No verified resources cached")?;
+fn cached() -> Result<Option<Resources>> {
+    let Some(record) = preferences::load::<Record>(&directory()?.join("stable.json"))? else {
+        return Ok(None);
+    };
     let (resources, checkpoint) = verify(
         record.index.as_bytes(),
         &record.signature,
@@ -183,11 +249,19 @@ fn cached() -> Result<Resources> {
         record.checkpoint == checkpoint,
         "Mismatched resource checkpoint"
     );
-    Ok(resources)
+    Ok(Some(resources))
 }
+
+/// No network or writes. Missing cache is unknown. Expired, damaged or
+/// untrusted records are errors, never authorization to start a download.
+pub fn availability() -> Result<Option<Availability>> {
+    Ok(cached()?.map(|resources| resources.availability()))
+}
+
 pub(crate) fn load(control: &Control<'_>) -> Result<Resources> {
     let Some(signed) = github::fetch_index(INDEX, control)? else {
-        return cached().context("Cannot check the signed resource list. Reconnect and try again.");
+        return cached()?
+            .context("Cannot check the signed resource list. Reconnect and try again.");
     };
     let root = directory()?;
     let _lock = crate::ma_store::lock(&root)?;
@@ -221,7 +295,7 @@ pub fn refresh(control: &Control<'_>) -> Result<()> {
 /// explicitly selected packs. Never change the installer or recovery receipt.
 pub fn apply_p99_scope(selection: &mut Selection) {
     if selection.revision.starts_with("titanium-p99-v")
-        && let Ok(resources) = cached()
+        && let Ok(Some(resources)) = cached()
     {
         resources.p99_lite.apply(selection);
     }
@@ -266,50 +340,145 @@ impl Lite {
 mod tests {
     use super::*;
 
+    fn fixture() -> serde_json::Value {
+        let file = |suffix: &str| {
+            serde_json::json!({
+                "url": format!("https://github.com/eq-p99-tools/p99-login-proxy/releases/download/v2.9.0-rc.1/P99LoginProxy-2.9.0-rc.1{suffix}"),
+                "size": 100, "sha256": "a".repeat(64), "executable_sha256": "a".repeat(64)
+            })
+        };
+        serde_json::json!({
+            "schema": 1, "version": 1, "issued_at": 100, "expires_at": 200,
+            "key_id": "test", "channel": "stable",
+            "archive": {"url": "https://archive.org/download/demo/discs.zip",
+                        "size": 100, "sha256": "a".repeat(64)},
+            "proxy": {
+                "version": "2.9.0-rc.1", "windows": file(".zip"),
+                "linux": file("-x86_64.AppImage"), "macos": file("-universal.dmg")
+            },
+            "p99_lite": {"stock_paths_sha256": "0".repeat(64), "omit": [[0,5],[8,10]]}
+        })
+    }
+
+    fn signed(
+        doc: &serde_json::Value,
+        previous: Option<&Checkpoint>,
+    ) -> Result<(Resources, Checkpoint)> {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let key = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
+        let keys = [TrustedKey {
+            id: "test",
+            public_key: key.public_key().as_ref().try_into().unwrap(),
+        }];
+        let policy = Policy {
+            keys: &keys,
+            channel: "stable",
+            now: 150,
+            max_lifetime: 100,
+            previous,
+        };
+        let bytes = serde_json::to_vec(doc)?;
+        let (resources, checkpoint) =
+            trust::verify_resources(&policy, &bytes, key.sign(&bytes).as_ref())?;
+        resources.validate()?;
+        Ok((resources, checkpoint))
+    }
+
     #[test]
-    fn validate_all_platforms_and_scope_before_accepting_resources() -> Result<()> {
-        let file = |suffix: &str| Resource {
-            url: format!(
-                "https://github.com/eq-p99-tools/p99-login-proxy/releases/download/v2.9.0-rc.1/P99LoginProxy-2.9.0-rc.1{suffix}"
-            ),
-            size: 100,
-            sha256: "a".repeat(64),
-            executable_sha256: Some("a".repeat(64)),
+    fn disabled_and_omitted_downloads_can_return_with_new_signed_versions() -> Result<()> {
+        let mut doc = fixture();
+        let (original, first) = signed(&doc, None)?;
+        let expected = Availability {
+            archive: true,
+            proxy: crate::proxy_install::supported(),
         };
-        let mut resources = Resources {
-            archive: Resource {
-                url: "https://archive.org/download/demo/discs.zip".into(),
-                executable_sha256: None,
-                ..file("")
-            },
-            proxy: Proxy {
-                version: "2.9.0-rc.1".into(),
-                windows: file(".zip"),
-                linux: file("-x86_64.AppImage"),
-                macos: file("-universal.dmg"),
-            },
-            p99_lite: Lite {
-                stock_paths_sha256: "0".repeat(64),
-                omit: vec![[0, 5], [8, 10]],
-            },
-        };
-        resources.validate()?;
-        resources.proxy.macos.url.push_str("?redirect");
-        assert!(resources.validate().is_err());
-        resources.proxy.macos = file("-universal.dmg");
-        resources.proxy.linux.executable_sha256 = Some("b".repeat(64));
-        assert!(resources.validate().is_err());
-        resources.proxy.linux = file("-x86_64.AppImage");
-        resources.proxy.windows.url = file(".exe").url;
-        assert!(resources.validate().is_err());
-        resources.proxy.windows = file(".zip");
-        resources.validate()?;
-        resources.p99_lite.omit.push([9, 11]);
-        assert!(resources.validate().is_err());
-        resources.p99_lite.omit.clear();
-        resources.archive.url = "https://archive.org.example/download/demo/discs.zip".into();
-        assert!(resources.validate().is_err());
+        assert_eq!(original.availability(), expected);
+        doc["version"] = 2.into();
+        doc["archive"]["enabled"] = false.into();
+        let (disabled, second) = signed(&doc, Some(&first))?;
+        assert!(disabled.archive().is_err());
+        assert_eq!(
+            disabled.availability(),
+            Availability {
+                archive: false,
+                ..expected
+            }
+        );
+        assert!(signed(&fixture(), Some(&second)).is_err());
+        doc["version"] = 3.into();
+        doc["archive"]["enabled"] = true.into();
+        doc["proxy"]["enabled"] = false.into();
+        let (disabled, third) = signed(&doc, Some(&second))?;
+        assert!(disabled.proxy().is_err());
+        assert_eq!(
+            disabled.availability(),
+            Availability {
+                archive: true,
+                proxy: false
+            }
+        );
+        doc["version"] = 4.into();
+        doc.as_object_mut().unwrap().remove("archive");
+        doc.as_object_mut().unwrap().remove("proxy");
+        let (none, fourth) = signed(&doc, Some(&third))?;
+        assert!(none.archive().is_err() && none.proxy().is_err());
+        assert_eq!(
+            none.availability(),
+            Availability {
+                archive: false,
+                proxy: false
+            }
+        );
+        assert_eq!(none.p99_lite.omit, [[0, 5], [8, 10]]);
+        let mut restored = fixture();
+        restored["version"] = 5.into();
+        restored["proxy"]["enabled"] = true.into();
+        assert_eq!(signed(&restored, Some(&fourth))?.0.availability(), expected);
         Ok(())
+    }
+
+    #[test]
+    fn proxy_availability_is_per_platform() -> Result<()> {
+        for platform in ["windows", "linux", "macos"] {
+            let mut doc = fixture();
+            let expected = crate::proxy_install::supported() && platform != std::env::consts::OS;
+            doc["proxy"][platform]["enabled"] = false.into();
+            let (disabled, _) = signed(&doc, None)?;
+            assert_eq!(disabled.availability().proxy, expected);
+            assert!(disabled.availability().archive);
+            doc["proxy"].as_object_mut().unwrap().remove(platform);
+            let (omitted, _) = signed(&doc, None)?;
+            assert_eq!(omitted.proxy().is_ok(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_all_present_entries_and_require_p99_even_when_downloads_are_off() {
+        for (path, invalid) in [
+            ("/proxy/macos/url", "https://example.com/other.dmg".into()),
+            ("/proxy/linux/executable_sha256", "b".repeat(64).into()),
+            ("/proxy/windows/url", "https://example.com/other.exe".into()),
+            ("/proxy/version", "1.1.0".into()),
+            (
+                "/archive/url",
+                "https://archive.org.example/download/demo/discs.zip".into(),
+            ),
+            ("/archive/sha256", "bad".into()),
+            ("/p99_lite/omit", serde_json::json!([[0, 5], [4, 8]])),
+            ("/p99_lite/stock_paths_sha256", "bad".into()),
+            ("/proxy/windows", serde_json::Value::Null),
+            ("/archive/enabled", "false".into()),
+        ] {
+            let mut doc = fixture();
+            doc["archive"]["enabled"] = false.into();
+            doc["proxy"]["enabled"] = false.into();
+            *doc.pointer_mut(path).unwrap() = invalid;
+            assert!(signed(&doc, None).is_err(), "{path}");
+        }
+        let mut doc = fixture();
+        doc.as_object_mut().unwrap().remove("p99_lite");
+        assert!(signed(&doc, None).is_err());
     }
 
     #[test]

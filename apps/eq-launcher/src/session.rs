@@ -1,5 +1,5 @@
 //! Explicit Play and standalone proxy handoff. No credentials or automatic login.
-use crate::{proxy_setup::Job, view::*};
+use crate::{job::Downloads, proxy_setup::Job, view::*};
 use anyhow::{Result, ensure};
 use eframe::egui::{self, Ui};
 use eq_install::play::choice::Choice;
@@ -23,6 +23,7 @@ pub enum Action {
     Files,
     Verify,
     Change,
+    Refresh,
     Install,
 }
 
@@ -34,6 +35,7 @@ enum ClientSelection {
 #[derive(Default)]
 pub struct Session {
     pub visible: bool,
+    pub(super) downloads: Downloads,
     root: PathBuf,
     updates: crate::server_files::Updates,
     updating: bool,
@@ -59,6 +61,33 @@ pub struct Session {
 }
 
 impl Session {
+    pub(super) fn set_downloads(&mut self, downloads: Downloads) {
+        self.downloads = downloads;
+        if !downloads.ma {
+            self.automatic = None;
+            self.ma_dialog = None;
+            self.selection = None;
+        }
+    }
+
+    // Never silently switch a saved client or bypass the selected login route.
+    fn unavailable_selection(&self) -> Option<&'static str> {
+        if self.native.is_some() && !self.downloads.ma {
+            Some("MA Client is unavailable. Select Titanium Client or refresh downloads.")
+        } else if self.use_sso && !self.downloads.proxy {
+            Some("P99 Login Proxy is unavailable. Turn it off or refresh downloads.")
+        } else {
+            None
+        }
+    }
+
+    fn check_downloads(&self) -> Result<()> {
+        if let Some(reason) = self.unavailable_selection() {
+            anyhow::bail!(reason);
+        }
+        Ok(())
+    }
+
     pub(super) fn can_restart(&self) -> bool {
         self.can_refresh_inventory()
             && self.automatic.is_none()
@@ -68,7 +97,8 @@ impl Session {
     }
 
     pub fn start_auto_update(&mut self) {
-        if eq_install::ma_update::configured()
+        if self.downloads.ma
+            && eq_install::ma_update::configured()
             && self.visible
             && !self.active()
             && (self.native.is_none() || self.managed_client)
@@ -118,7 +148,7 @@ impl Session {
         if self.root != root {
             *self = Self {
                 root: root.to_owned(),
-                // Only the verified list of choices is common to installations.
+                downloads: self.downloads,
                 map_options: std::mem::take(&mut self.map_options),
                 ..Default::default()
             };
@@ -137,6 +167,7 @@ impl Session {
     }
 
     fn preview_game(&self) -> Result<play::Plan> {
+        self.check_downloads()?;
         self.check_remembered_client()?;
         ensure!(!self.active(), "A game launch is already active.");
         ensure!(
@@ -163,6 +194,7 @@ impl Session {
     }
 
     fn launch_game(&mut self) -> Result<()> {
+        self.check_downloads()?;
         ensure!(
             self.can_refresh_inventory() && !self.active(),
             "Finish the current setup first."
@@ -183,6 +215,7 @@ impl Session {
     }
 
     fn begin_proxy(&mut self, launch: bool) -> Result<()> {
+        ensure!(self.downloads.proxy, "P99 Login Proxy is unavailable.");
         self.message = None;
         self.managed = Some(Job::managed(self.root.clone())?);
         self.launch_after_proxy = launch;
@@ -275,6 +308,10 @@ impl Session {
         self.ma_dialog = None;
         match action {
             Action::Stay | Action::Close => (),
+            Action::Unavailable => {
+                self.downloads.ma = false;
+                self.message = Some("MA Client is unavailable. Refresh downloads in More.".into());
+            }
             Action::Error(message) => self.message = Some(message),
             Action::Select(path, managed) => self.select_ma(ClientSelection::Local(path, managed)),
             Action::Managed(path, trigger, notice) => {
@@ -315,12 +352,14 @@ impl Session {
                     self.remember(Choice::Original);
                     self.offline = false;
                 }
-                if choice(ui, self.native.is_some(), MA_CLIENT).clicked() {
-                    if eq_install::ma_update::configured() {
-                        self.select_ma(ClientSelection::Managed);
-                    } else {
-                        self.ma_dialog = Some(ma_client::Dialog::open());
-                    }
+                if ui
+                    .add_enabled(self.downloads.ma, |ui: &mut Ui| {
+                        choice(ui, self.native.is_some(), MA_CLIENT)
+                    })
+                    .on_disabled_hover_text("No MA Client download is available for this system.")
+                    .clicked()
+                {
+                    self.select_ma(ClientSelection::Managed);
                 }
             });
             if !self.managed_client
@@ -329,7 +368,7 @@ impl Session {
                 Self::path_line(ui, path);
             }
         });
-        if self.native.is_some() {
+        if self.native.is_some() && self.downloads.ma {
             field(ui, "Start in", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if choice(ui, !self.offline, "Project 1999").clicked() {
@@ -347,19 +386,16 @@ impl Session {
 
     fn proxy_ui(&mut self, ui: &mut Ui) {
         field(ui, "Single sign-on", |ui| {
-            if !crate::proxy_setup::SUPPORTED {
-                ui.colored_label(
-                    MUTED,
-                    "P99 Login Proxy is unavailable for this architecture.",
-                );
-                return;
-            }
-            if ui.add_enabled(!self.offline,egui::Checkbox::new(&mut self.use_sso,"Use P99 Login Proxy"))
+            let available = self.downloads.proxy && crate::proxy_setup::SUPPORTED;
+            if ui.add_enabled(available && !self.offline,egui::Checkbox::new(&mut self.use_sso,"Use P99 Login Proxy"))
                 .on_hover_text("Installs P99 Login Proxy in this EQ folder if missing and starts it if needed.")
-                .on_disabled_hover_text("Unavailable offline")
+                .on_disabled_hover_text(if available { "Unavailable offline" } else { "No P99 Login Proxy download is available for this system." })
                 .changed() && self.use_sso && let Err(error)=self.begin_proxy(false) {
                     self.finish_proxy(Err(error));
                 }
+            if self.use_sso && !available && ui.link("Turn off proxy").clicked() {
+                self.use_sso = false;
+            }
             #[cfg(target_os = "macos")]
             ui.small(
                 "Choose this EQ folder in the proxy on first use. Mac proxy settings are shared.",
@@ -369,9 +405,17 @@ impl Session {
 
     fn launch_ui(&mut self, ui: &mut Ui) {
         ui.add_space(4.);
+        let unavailable = self.unavailable_selection();
+        if let Some(reason) = unavailable {
+            ui.colored_label(GOLD, reason);
+        }
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary(ui, "Launch EQ", self.can_refresh_inventory()) {
+                if primary(
+                    ui,
+                    "Launch EQ",
+                    unavailable.is_none() && self.can_refresh_inventory(),
+                ) {
                     if self.managed_client {
                         self.automatic = None;
                         self.ma_dialog = Some(ma_client::Dialog::start(ma_client::Trigger::Launch));
@@ -432,7 +476,14 @@ impl Session {
                         return;
                     }
                     self.transfer_editor = crate::transfer_limits::play_menu(ui, previous);
-                    if ui.button("MA Client options").clicked() {
+                    if ui.button("Refresh downloads").clicked() {
+                        action = Action::Refresh;
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(self.downloads.ma, egui::Button::new("MA Client options"))
+                        .clicked()
+                    {
                         self.automatic = None;
                         self.ma_dialog = Some(ma_client::Dialog::open());
                         ui.close();

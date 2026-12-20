@@ -7,9 +7,15 @@ use serde::Deserialize;
 const DRIVE: &str = "https://drive.usercontent.google.com/download?id=";
 const QUERY: &str = "&export=download&confirm=t";
 
+fn default_enabled() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct P99Release {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     pub version: u32,
     pub url: String,
     pub size: u64,
@@ -58,7 +64,7 @@ impl P99Release {
 
 /// Parse a complete manifest. Authenticate its source before using any URL.
 pub fn p99_release(json: &[u8]) -> Result<Option<P99Release>> {
-    Ok(Manifest::parse(json)?.p99)
+    Ok(Manifest::parse(json)?.p99.filter(|release| release.enabled))
 }
 
 #[cfg(test)]
@@ -92,6 +98,25 @@ mod tests {
             63
         );
         doc["schema"] = json!(2);
+        assert!(p99_release(&serde_json::to_vec(&doc)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn paused_p99_is_unavailable_without_removing_or_relaxing_pins() -> Result<()> {
+        let mut doc: Value = serde_json::from_slice(DEMO)?;
+        doc["p99"] = example();
+        doc["p99"]["enabled"] = json!(false);
+        assert!(p99_release(&serde_json::to_vec(&doc)?)?.is_none());
+        doc["p99"]["enabled"] = json!(true);
+        assert_eq!(
+            p99_release(&serde_json::to_vec(&doc)?)?.unwrap().version,
+            62
+        );
+        doc["p99"]["enabled"] = json!("true");
+        assert!(p99_release(&serde_json::to_vec(&doc)?).is_err());
+        doc["p99"]["enabled"] = json!(false);
+        doc["p99"]["url"] = json!("http://example.invalid");
         assert!(p99_release(&serde_json::to_vec(&doc)?).is_err());
         Ok(())
     }

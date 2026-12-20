@@ -26,7 +26,7 @@ cargo run --locked --release -p eq-launcher
 | Launcher | Extract ZIP | Make AppImage executable | Copy the app from the DMG |
 | Install, verify, packs and torrent repair | Native | Native | Native |
 | Titanium Client | Native | Requires Wine | Requires compatible Wine |
-| MA Client | Managed release or local | Local until a Linux release is available | Local native build only |
+| MA Client | Requires a listed Windows build | Requires a listed Linux build | Unavailable until DMG support is ready |
 | P99 Login Proxy | Portable EXE | AppImage | Universal app from signed DMG |
 
 The launcher does not include Wine or either game client. The Linux
@@ -183,6 +183,18 @@ under the per-user configuration directory. If the drive is unavailable,
 the setup screen returns and the saved path is preserved. Restarting
 loads the local inventory if present and refreshes the signed file list.
 Opening the launcher does not start a game scan, the proxy or the game.
+
+### When an option is greyed out
+
+The launcher checks signed download lists at startup. Choose **More →
+Refresh downloads** on Play to check again. MA Client, P99 Login Proxy,
+Internet Archive and P99 Files need an enabled entry for your system.
+Local ISOs, physical CDs and Titanium Client remain available independently.
+
+If a saved client or proxy becomes unavailable, the launcher keeps your
+files and waits for you to choose another client or turn off the proxy.
+You can refresh again when the download returns. The standalone proxy
+manages its own updates after it starts.
 
 ## Play and optional SSO
 

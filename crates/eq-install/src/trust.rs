@@ -280,7 +280,14 @@ pub const MAX_CLIENT_BYTES: u64 = 512 * 1024 * 1024;
 struct Client {
     release: String,
     notes: String,
+    #[serde(default = "client_enabled")]
+    enabled: bool,
+    #[serde(default)]
     assets: Vec<Asset>,
+}
+
+fn client_enabled() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -417,7 +424,8 @@ fn valid_name(asset: &Asset, release: &str) -> bool {
 }
 
 /// Authenticate a signed schema 1 MA Client index. A release may cover a
-/// subset of platforms. Always look up the exact platform before downloading.
+/// subset of platforms, or none while downloads are disabled. Always look up
+/// the exact platform before downloading.
 pub fn verify_client(
     policy: &Policy<'_>,
     index_bytes: &[u8],
@@ -428,6 +436,7 @@ pub fn verify_client(
     let Client {
         release,
         notes,
+        enabled,
         assets,
     } = index.content;
     validate_release(&release, &index.channel)?;
@@ -438,10 +447,7 @@ pub fn verify_client(
                 .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')),
         "Invalid client release notes"
     );
-    ensure!(
-        (1..=4).contains(&assets.len()),
-        "Expected one to four client assets"
-    );
+    ensure!(assets.len() <= 4, "Expected at most four client assets");
     for (i, asset) in assets.iter().enumerate() {
         ensure!(
             valid_name(asset, &release),
@@ -465,7 +471,13 @@ pub fn verify_client(
         expires_at: index.expires_at,
         release,
         notes,
-        assets: assets.into_iter().map(ClientAsset).collect(),
+        // Retained package records must still be valid, but cannot authorize
+        // a download while this signed release is disabled.
+        assets: if enabled {
+            assets.into_iter().map(ClientAsset).collect()
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -731,8 +743,18 @@ mod tests {
         doc["assets"][1] = doc["assets"][0].clone();
         doc["assets"][1]["name"] = "second.exe".into();
         assert!(signed_client(&pair, &p, &doc).is_err());
-        doc["assets"] = json!([]);
+        for value in [json!(null), json!({}), json!(false)] {
+            doc["assets"] = value;
+            assert!(signed_client(&pair, &p, &doc).is_err());
+        }
+        doc["enabled"] = json!(false);
+        doc["assets"] = json!([{"target":"untrusted"}]);
         assert!(signed_client(&pair, &p, &doc).is_err());
+        for value in [json!(null), json!(1), json!("false")] {
+            let mut doc = client();
+            doc["enabled"] = value;
+            assert!(signed_client(&pair, &p, &doc).is_err());
+        }
         for tag in [
             "v1.0.0",
             "1.0",

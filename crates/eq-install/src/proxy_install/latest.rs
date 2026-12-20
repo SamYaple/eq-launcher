@@ -37,13 +37,12 @@ pub(super) fn executable(folder: &Path) -> PathBuf {
 }
 
 fn latest(control: &Control<'_>) -> Result<Package> {
-    let proxy = crate::resources::load(control)?.proxy;
-    selected(&proxy)
+    selected(&crate::resources::load(control)?)
 }
-fn selected(proxy: &crate::resources::Proxy) -> Result<Package> {
-    let file = proxy.current();
+fn selected(resources: &crate::resources::Resources) -> Result<Package> {
+    let (version, file) = resources.proxy()?;
     Ok(Package {
-        version: proxy.version.clone(),
+        version: version.to_owned(),
         name: file
             .url
             .rsplit('/')
@@ -501,7 +500,7 @@ fn rehearse_proxy_install() -> Result<()> {
         &fs::read(root.join("index.sig"))?,
         None,
     )?;
-    let package = selected(&resources.proxy)?;
+    let package = selected(&resources)?;
     let temp = tempfile::tempdir()?;
     let game = temp.path().join("game");
     let config = temp.path().join("config");
