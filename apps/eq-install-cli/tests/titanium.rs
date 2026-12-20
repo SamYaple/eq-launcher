@@ -68,7 +68,7 @@ fn archive_source_requires_explicit_confirmation() {
     assert_eq!(status, 0);
     assert!(err.is_empty());
     for detail in [
-        "https://archive.org/download/EverQuestTitanium/",
+        "Internet Archive",
         "3632472747",
         "4867",
         "executables",

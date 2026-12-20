@@ -265,6 +265,53 @@ impl Lite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_all_platforms_and_scope_before_accepting_resources() -> Result<()> {
+        let file = |suffix: &str| Resource {
+            url: format!(
+                "https://github.com/eq-p99-tools/p99-login-proxy/releases/download/v2.9.0-rc.1/P99LoginProxy-2.9.0-rc.1{suffix}"
+            ),
+            size: 100,
+            sha256: "a".repeat(64),
+            executable_sha256: Some("a".repeat(64)),
+        };
+        let mut resources = Resources {
+            archive: Resource {
+                url: "https://archive.org/download/demo/discs.zip".into(),
+                executable_sha256: None,
+                ..file("")
+            },
+            proxy: Proxy {
+                version: "2.9.0-rc.1".into(),
+                windows: file(".zip"),
+                linux: file("-x86_64.AppImage"),
+                macos: file("-universal.dmg"),
+            },
+            p99_lite: Lite {
+                stock_paths_sha256: "0".repeat(64),
+                omit: vec![[0, 5], [8, 10]],
+            },
+        };
+        resources.validate()?;
+        resources.proxy.macos.url.push_str("?redirect");
+        assert!(resources.validate().is_err());
+        resources.proxy.macos = file("-universal.dmg");
+        resources.proxy.linux.executable_sha256 = Some("b".repeat(64));
+        assert!(resources.validate().is_err());
+        resources.proxy.linux = file("-x86_64.AppImage");
+        resources.proxy.windows.url = file(".exe").url;
+        assert!(resources.validate().is_err());
+        resources.proxy.windows = file(".zip");
+        resources.validate()?;
+        resources.p99_lite.omit.push([9, 11]);
+        assert!(resources.validate().is_err());
+        resources.p99_lite.omit.clear();
+        resources.archive.url = "https://archive.org.example/download/demo/discs.zip".into();
+        assert!(resources.validate().is_err());
+        Ok(())
+    }
+
     #[test]
     fn scope_only_omits_known_stock_and_never_server_files() {
         let file = |s: &str, c: &str| crate::Entry {
@@ -289,6 +336,10 @@ mod tests {
             stock_paths_sha256: trust::sha256(b"a\nz\n"),
             omit: vec![[1, 2]],
         };
+        let mut unknown = selection.clone();
+        unknown.revision = "titanium".into();
+        rule.apply(&mut unknown);
+        assert_eq!(unknown.files.len(), 4);
         let mut unknown = selection.clone();
         unknown.files[0].path = "changed".into();
         rule.apply(&mut unknown);
