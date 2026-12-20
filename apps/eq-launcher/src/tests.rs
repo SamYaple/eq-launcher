@@ -60,10 +60,9 @@ fn finishing_setup_remembers_the_folder_before_any_follow_up_click() -> Result<(
     managed_folder(&second)?;
     let mut app = Launcher::startup(Ok(file.clone()))?;
     app.select_game(&first, SelectionSource::Play)?;
-    app.donor = Some(temp.path().to_owned());
     app.install = Some(install::Wizard::default());
     app.installer_action(install::Action::Installed(second.clone()));
-    assert!(app.install.is_some() && app.donor.is_none() && app.job.is_none());
+    assert!(app.install.is_some() && app.job.is_none());
     let resumed = Launcher::startup(Ok(file.clone()))?;
     assert_eq!(resumed.session.root(), second);
     app.installer_action(install::Action::Verify(second));
@@ -169,15 +168,14 @@ fn foreign_generations_cannot_become_a_titanium_pack_source() -> Result<()> {
 }
 
 #[test]
-fn source_and_inventory_follow_the_target_without_a_file_picker() -> Result<()> {
+fn inventory_follows_the_target_and_resets_replacement_consent() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let managed = temp.path().join("managed");
     managed_folder(&managed)?;
     let mut app = Launcher::new()?;
-    app.local_repair = true;
-    app.donor = Some(temp.path().to_owned());
+    app.include_damaged = true;
     app.set_inventory(&managed);
-    assert!(!app.local_repair && app.donor.is_none());
+    assert!(!app.include_damaged);
     assert_eq!(app.catalog.selection()?.files[1].path, "test.dat");
     let other = temp.path().join("unmanaged");
     fs::create_dir(&other)?;
@@ -357,8 +355,13 @@ fn compact_home_and_setup_keep_actions_visible() -> Result<()> {
     let out = frame(&mut app, DEFAULT_SIZE);
     visible(&out, "Back to launcher");
     visible(&out, "Verify files");
-    visible(&out, "Preview repair");
     visible(&out, "Highres 4X HD");
+    assert_single_installation(&out, false);
+    app.enable_torrents(Some(repair_bundle()))?;
+    let out = frame(&mut app, DEFAULT_SIZE);
+    visible(&out, "Preview repair");
+    visible(&out, "Include damaged files");
+    assert_single_installation(&out, true);
     app.files = false;
     app.install = Some(install::Wizard::default());
     for size in [DEFAULT_SIZE, larger] {
@@ -395,29 +398,52 @@ fn finish(app: &mut Launcher) -> &Outcome {
     app.output.as_ref().unwrap()
 }
 
-#[test]
-fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let source = temp.path().join("EQ donor");
-    let target = temp.path().join("EQ target");
-    fs::create_dir_all(source.join("maps"))?;
-    fs::create_dir_all(target.join("maps"))?;
-    for path in [
-        "core.dat",
-        "classic.dat",
-        "luclin.dat",
-        "shared.dat",
-        "maps/demo.txt",
-        "maps/demo_1.txt",
-        "uifiles/demo-duxaui/demo.xml",
-        "uifiles/demo-rustle/demo.xml",
-        "uifiles/demo-rustle-4k/demo.xml",
-        "graphics/packs/eq-classic-hd/demo.dds",
-        "graphics/packs/highres-4x-hd/demo.dds",
-    ] {
-        fs::create_dir_all(source.join(path).parent().unwrap())?;
-        fs::write(source.join(path), path)?;
+fn assert_single_installation(out: &egui::FullOutput, bundle: bool) {
+    let labels = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(labels.iter().filter(|&&label| label == "Browse").count(), 1);
+    for action in ["Include damaged files", "Preview repair", "Install packs"] {
+        assert_eq!(labels.contains(&action), bundle, "{action}");
     }
+    for label in labels {
+        let label = label.to_ascii_lowercase();
+        for forbidden in [
+            "local folder",
+            "source folder",
+            "second eq",
+            "another eq folder",
+            "donor",
+        ] {
+            assert!(
+                !label.contains(forbidden),
+                "Unexpected second installation control: {label}"
+            );
+        }
+    }
+}
+
+// Metadata for one file only. Missing metainfo prevents any peer discovery,
+// even when the confirmation test explicitly approves the preview.
+fn repair_bundle() -> torrents::Bundle {
+    const INDEX:&[u8]=br#"{"schema":1,"layers":[{"id":"base","version":"1","torrent":"base.torrent","sha256":"1111111111111111111111111111111111111111111111111111111111111111","infohash":"2222222222222222222222222222222222222222","files":[{"path":"classic.dat","component":"titanium","kind":"required","size":11,"sha256":"518e652f2e96cb49796457ebc8cfdc9e4f1fff2790162684c6d53465498dc1cd"}]}]}"#;
+    torrents::Bundle::Builtin {
+        manifest: include_bytes!("../../../manifests/demo.json"),
+        pin: "caa32be37f297407c5a8efba3696c397bef7819404398f8854d72d9273ccc903",
+        files: &[("catalog.json", INDEX)],
+    }
+}
+
+#[test]
+fn desktop_scan_preserves_customizations_and_rescans_without_repair_source() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let target = temp.path().join("EQ target");
+    fs::create_dir_all(target.join("maps"))?;
     fs::write(target.join("maps/demo.txt"), "personal map")?;
     fs::write(target.join("local.ini"), "preserve me")?;
     let mut app = Launcher::new()?;
@@ -426,7 +452,6 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
         app.catalog.extras.insert(option.id.clone());
     }
     app.target = Some(target.clone());
-    app.donor = Some(source.clone());
     app.start(Request::Scan);
     let Outcome::Scanned(report, 0) = finish(&mut app) else {
         panic!("expected scan")
@@ -439,28 +464,23 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
             .count(),
         10
     );
-    app.start(Request::Preview(source.clone()));
-    let Outcome::Preview(plan) = finish(&mut app) else {
-        panic!("expected preview")
-    };
-    assert_eq!(plan.additions().len(), 10);
-    assert!(plan.space_error().is_none());
-    assert_eq!(plan.budgets().len(), 1);
-    assert!(plan.budgets()[0].required >= plan.bytes());
-    assert!(!target.join("core.dat").exists());
+    assert!(report.findings.iter().any(|f| f.state == State::Customized));
     app.request_confirmation();
-    assert!(app.confirming);
-    render(&mut app);
-    assert!(app.job.is_none());
+    app.answer_confirmation(true);
+    assert!(!app.confirming && app.job.is_none());
     assert!(!target.join("core.dat").exists());
-    app.answer_confirmation(true);
-    assert!(!app.confirming);
-    assert!(app.output.is_none());
-    assert!(app.job.is_some());
-    // A repeated answer must not consume or restart the in-flight repair.
-    app.answer_confirmation(true);
-    let Outcome::Scanned(report, 10) = finish(&mut app) else {
-        panic!("expected verified additions")
+
+    // Simulate a separate install finishing between two read-only scans.
+    for entry in app.catalog.selection()?.files {
+        if entry.path != "maps/demo.txt" {
+            let path = target.join(&entry.path);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, entry.path.as_bytes())?;
+        }
+    }
+    app.start(Request::Scan);
+    let Outcome::Scanned(report, 0) = finish(&mut app) else {
+        panic!("expected a rescan")
     };
     assert_eq!(
         report
@@ -476,41 +496,28 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
         "personal map"
     );
     assert_eq!(fs::read_to_string(target.join("local.ini"))?, "preserve me");
-    app.start(Request::Preview(source));
-    let Outcome::Preview(plan) = finish(&mut app) else {
-        panic!("expected repeat preview")
-    };
-    assert!(plan.additions().is_empty());
-    app.request_confirmation();
-    assert!(!app.confirming);
-    app.answer_confirmation(true);
-    assert!(app.job.is_none());
-    assert!(matches!(app.output, Some(Outcome::Preview(_))));
     Ok(())
 }
 
 #[test]
 fn cancellation_keeps_the_preview_but_a_new_scan_invalidates_confirmation() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let source = temp.path().join("source");
-    let target = temp.path().join("target");
-    fs::create_dir(&source)?;
-    fs::create_dir(&target)?;
-    for name in ["core.dat", "classic.dat"] {
-        fs::write(source.join(name), name)?;
-    }
+    let target = temp.path();
     let mut app = Launcher::new()?;
-    app.target = Some(target.clone());
-    app.donor = Some(source.clone());
+    let bundle = repair_bundle();
+    app.enable_torrents(Some(bundle.clone()))?;
+    app.target = Some(target.to_owned());
     app.request_confirmation();
     assert!(!app.confirming);
-
-    app.start(Request::Preview(source));
-    let Outcome::Preview(plan) = finish(&mut app) else {
+    app.start(Request::PreviewTorrent(bundle.clone()));
+    let Outcome::Torrent(preview) = finish(&mut app) else {
         panic!("expected a preview");
     };
-    let additions = plan.additions().to_vec();
-    assert_eq!(additions.len(), 2);
+    let additions = preview.plan.additions().to_vec();
+    assert_eq!(additions.len(), 1);
+    assert_eq!(additions[0].path, "classic.dat");
+    assert_eq!(preview.plan.unresolved().len(), 1);
+    assert!(!preview.plan.budgets().is_empty());
 
     // A positive answer without a pending question is never an approval.
     app.answer_confirmation(true);
@@ -521,11 +528,11 @@ fn cancellation_keeps_the_preview_but_a_new_scan_invalidates_confirmation() -> R
     assert!(!app.confirming);
     assert!(app.job.is_none());
     render(&mut app);
-    let Some(Outcome::Preview(plan)) = &app.output else {
+    let Some(Outcome::Torrent(preview)) = &app.output else {
         panic!("cancel should return to the preview");
     };
-    assert_eq!(plan.additions(), additions);
-    assert_eq!(fs::read_dir(&target)?.count(), 0);
+    assert_eq!(preview.plan.additions(), additions);
+    assert_eq!(fs::read_dir(target)?.count(), 0);
 
     app.request_confirmation();
     assert!(app.confirming);
@@ -538,21 +545,25 @@ fn cancellation_keeps_the_preview_but_a_new_scan_invalidates_confirmation() -> R
     app.answer_confirmation(true);
     assert!(app.job.is_none());
     assert!(matches!(app.output, Some(Outcome::Scanned(_, 0))));
-    assert_eq!(fs::read_dir(&target)?.count(), 0);
+    assert_eq!(fs::read_dir(target)?.count(), 0);
+
+    fs::write(target.join("classic.dat"), "classic.dat")?;
+    app.start(Request::PreviewTorrent(bundle));
+    let Outcome::Torrent(preview) = finish(&mut app) else {
+        panic!("expected preview")
+    };
+    assert!(preview.plan.additions().is_empty());
+    app.request_confirmation();
+    assert!(!app.confirming);
     Ok(())
 }
 
 #[test]
-fn keyboard_repair_recovers_without_unreviewed_replacements() -> Result<()> {
+fn keyboard_verifies_and_previews_repairs_with_one_folder() -> Result<()> {
     use egui::Key;
     let base = tempfile::tempdir()?;
-    let source = base.path().join("Source folder");
     let target = base.path().join("Tést folder");
-    fs::create_dir(&source)?;
     fs::create_dir(&target)?;
-    for path in ["core.dat", "classic.dat"] {
-        fs::write(source.join(path), path)?;
-    }
     let frame = |app: &mut Launcher, ctx: &egui::Context, key: Option<Key>| {
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, DEFAULT_SIZE)),
@@ -575,12 +586,24 @@ fn keyboard_repair_recovers_without_unreviewed_replacements() -> Result<()> {
     };
     for recovery in [false, true] {
         let mut app = Launcher::new()?;
+        app.enable_torrents(Some(repair_bundle()))?;
+        if recovery {
+            fs::write(target.join("core.dat"), "core.dat")?;
+            fs::write(target.join("classic.dat"), "damaged")?;
+            let dir = target.join(".eq-launcher-repair-fixture");
+            fs::create_dir(&dir)?;
+            let files = app.catalog.selection()?.files;
+            fs::write(
+                dir.join("journal.json"),
+                serde_json::to_vec(&serde_json::json!({"version":1,"files":files,"originals":{}}))?,
+            )?;
+        }
         let ctx = egui::Context::default();
         theme(&ctx);
         ctx.all_styles_mut(|s| s.animation_time = 0.);
         // Exercise all controls with Tab/Enter. Only the native dialog's
         // returned folder is supplied by the fixture.
-        TEST_FOLDERS.with(|q| q.borrow_mut().extend([target.clone(), source.clone()]));
+        TEST_FOLDERS.with(|q| q.borrow_mut().push_back(target.clone()));
         let activate = |app: &mut Launcher, name: &str, occurrence: usize| {
             for _ in 0..50 {
                 // Allow the scroll offset and previous-frame response to settle.
@@ -614,73 +637,37 @@ fn keyboard_repair_recovers_without_unreviewed_replacements() -> Result<()> {
         activate(&mut app, "Manage files", 0);
         activate(&mut app, "Browse", 0);
         assert_eq!(app.target.as_ref(), Some(&target));
-        activate(&mut app, "Local folder", 0);
-        activate(&mut app, "Browse", 1);
-        assert_eq!(app.donor.as_ref(), Some(&source));
+        assert_single_installation(&frame(&mut app, &ctx, None), true);
+        activate(&mut app, "Verify files", 0);
+        assert!(matches!(finish(&mut app), Outcome::Scanned(_, 0)));
         if recovery {
+            assert_eq!(app.unfinished, ["classic.dat"]);
             activate(&mut app, "Preview repair", 0);
-            let Outcome::Preview(plan) = finish(&mut app) else {
+            let Outcome::Torrent(preview) = finish(&mut app) else {
                 panic!()
             };
-            assert!(plan.replacements().is_empty());
-            assert_eq!(app.unfinished, ["classic.dat"]);
+            assert!(preview.plan.replacements().is_empty());
+            assert!(app.ready_torrent().is_none());
             activate(&mut app, "Include damaged files", 0);
             assert!(app.include_damaged && app.output.is_none());
         }
         activate(&mut app, "Preview repair", 0);
-        let Outcome::Preview(plan) = finish(&mut app) else {
+        let Outcome::Torrent(preview) = finish(&mut app) else {
             panic!()
         };
-        assert_eq!(plan.replacements().len(), usize::from(recovery));
-        for cancel in [true, false] {
-            activate(&mut app, "Review repair", 0);
-            assert!(app.confirming);
-            if cancel {
-                frame(&mut app, &ctx, None);
-                frame(&mut app, &ctx, Some(Key::Escape));
-                assert!(!app.confirming && app.job.is_none());
-                if recovery {
-                    assert_eq!(fs::read(target.join("classic.dat"))?, b"damaged");
-                } else {
-                    assert!(!target.join("classic.dat").exists());
-                }
-            } else {
-                activate(
-                    &mut app,
-                    if recovery {
-                        "Back up and repair"
-                    } else {
-                        "Add verified files"
-                    },
-                    0,
-                );
-            }
-        }
-        let Outcome::Scanned(report, changed) = finish(&mut app) else {
-            panic!()
-        };
-        assert_eq!(*changed, if recovery { 1 } else { 2 });
-        assert_eq!(
-            report
-                .findings
-                .iter()
-                .filter(|f| f.state == State::Verified)
-                .count(),
-            2
-        );
-        assert!(app.unfinished.is_empty());
-        if !recovery {
-            fs::write(target.join("classic.dat"), "damaged")?;
-            let dir = target.join(".eq-launcher-repair-fixture");
-            fs::create_dir(&dir)?;
-            let files = app.catalog.selection()?.files;
-            fs::write(
-                dir.join("journal.json"),
-                serde_json::to_vec(&serde_json::json!({"version":1,"files":files,"originals":{}}))?,
-            )?;
+        assert_eq!(preview.plan.replacements().len(), usize::from(recovery));
+        assert_eq!(preview.plan.additions().len(), 1);
+        activate(&mut app, "Review repair", 0);
+        assert!(app.confirming);
+        frame(&mut app, &ctx, None);
+        frame(&mut app, &ctx, Some(Key::Escape));
+        assert!(!app.confirming && app.job.is_none() && app.ready_torrent().is_some());
+        if recovery {
+            assert_eq!(fs::read(target.join("classic.dat"))?, b"damaged");
+        } else {
+            assert!(!target.join("classic.dat").exists());
         }
     }
-    assert_eq!(fs::read(target.join("classic.dat"))?, b"classic.dat");
     Ok(())
 }
 
@@ -688,20 +675,13 @@ fn keyboard_repair_recovers_without_unreviewed_replacements() -> Result<()> {
 fn repair_dialog_escapes_safely_and_requires_moving_focus_to_approve() -> Result<()> {
     use egui::Key::{Enter, Escape, Tab};
     let temp = tempfile::tempdir()?;
-    let source = temp.path().join("source");
-    let target = temp.path().join("target");
-    fs::create_dir(&source)?;
-    fs::create_dir(&target)?;
-    fs::write(source.join("core.dat"), "core.dat")?;
+    let target = temp.path();
     let mut app = Launcher::new()?;
-    app.target = Some(target.clone());
-    app.donor = Some(source.clone());
-    app.start(Request::Preview(source));
-    let Outcome::Preview(plan) = finish(&mut app) else {
-        panic!("expected preview")
-    };
-    assert_eq!(plan.unresolved().len(), 1);
-    assert_eq!(plan.additions().len(), 1);
+    let bundle = repair_bundle();
+    app.enable_torrents(Some(bundle.clone()))?;
+    app.target = Some(target.to_owned());
+    app.start(Request::PreviewTorrent(bundle));
+    assert!(matches!(finish(&mut app), Outcome::Torrent(_)));
     let ctx = egui::Context::default();
     let frame = |app: &mut Launcher, key: Option<egui::Key>| {
         let mut input = egui::RawInput::default();
@@ -726,7 +706,7 @@ fn repair_dialog_escapes_safely_and_requires_moving_focus_to_approve() -> Result
         frame(&mut app, Some(key));
         assert!(!app.confirming, "{key:?} should dismiss the dialog");
         assert!(app.job.is_none());
-        assert_eq!(fs::read_dir(&target)?.count(), 0);
+        assert_eq!(fs::read_dir(target)?.count(), 0);
         frame(&mut app, None);
     }
     app.request_confirmation();
@@ -736,9 +716,22 @@ fn repair_dialog_escapes_safely_and_requires_moving_focus_to_approve() -> Result
     frame(&mut app, None);
     assert!(app.confirming && app.job.is_none());
     frame(&mut app, Some(Enter));
-    assert!(matches!(finish(&mut app), Outcome::Scanned(_, 1)));
-    assert_eq!(fs::read(target.join("core.dat"))?, b"core.dat");
-    assert!(!target.join("classic.dat").exists());
+    assert!(!app.confirming && app.job.is_some() && app.output.is_none());
+    app.answer_confirmation(true);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while app.job.is_some() {
+        app.poll();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|e| e.contains("Missing bundled metadata")),
+        "{:?}",
+        app.error
+    );
+    assert_eq!(fs::read_dir(target)?.count(), 0);
     Ok(())
 }
 
@@ -914,15 +907,13 @@ fn invalid_component_cannot_start_installation() -> Result<()> {
 #[test]
 fn graphics_review_needs_approval_and_can_restore_offline() -> Result<()> {
     let target = tempfile::tempdir()?;
-    let source = tempfile::tempdir()?;
     let texture = target.path().join("demo.dds");
     let pack = "graphics/packs/eq-classic-hd/demo.dds";
     fs::write(&texture, "demo.dds")?;
-    fs::create_dir_all(source.path().join(pack).parent().unwrap())?;
-    fs::write(source.path().join(pack), pack)?;
+    fs::create_dir_all(target.path().join(pack).parent().unwrap())?;
+    fs::write(target.path().join(pack), pack)?;
     let mut app = Launcher::new()?;
     app.target = Some(target.path().to_owned());
-    app.donor = Some(source.path().to_owned());
     app.catalog.switch_profile("classic-original".into())?;
     app.catalog.extras.insert("legacy-eq-classic-hd".into());
     assert!(
@@ -941,15 +932,13 @@ fn graphics_review_needs_approval_and_can_restore_offline() -> Result<()> {
     assert!(app.confirming);
     app.answer_confirmation(false);
     assert!(app.job.is_none());
-    assert_eq!(fs::read_dir(target.path())?.count(), 1);
+    assert!(!target.path().join(".eq-launcher-graphics").exists());
     assert_eq!(fs::read(&texture)?, b"demo.dds");
     app.request_confirmation();
     app.answer_confirmation(true);
     assert!(matches!(finish(&mut app), Outcome::GraphicsApplied(_, 1)));
     assert_eq!(fs::read(&texture)?, pack.as_bytes());
     assert_eq!(fs::read(target.path().join(pack))?, pack.as_bytes());
-    app.donor = None;
-    source.close()?;
     app.catalog.extras.clear();
     app.preview_graphics();
     finish(&mut app);

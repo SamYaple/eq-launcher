@@ -143,3 +143,65 @@ fn rustle_skins_toggle_independently_on_both_clients() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn install_packs_requires_a_selected_archive_and_target() -> Result<()> {
+    let target = tempfile::tempdir()?;
+    let mut app = Launcher::new()?;
+    app.enable_torrents(Some(torrents::Bundle::test_only()))?;
+    let mut doc: serde_json::Value = serde_json::from_slice(&app.catalog.bytes)?;
+    let skin = doc["components"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|item| item["id"] == "skin-rustle")
+        .unwrap();
+    skin["publisher"] = json!({
+        "page": "https://www.eqinterface.com/downloads/fileinfo.php?id=1234",
+        "archives": [{
+            "url": "https://www.eqinterface.com/example.zip", "size": 123,
+            "sha256": "a".repeat(64), "strip_prefix": "demo",
+            "destination": "uifiles/demo-rustle"
+        }]
+    });
+    app.catalog = Catalog::load(serde_json::to_vec(&doc)?, torrents::NAME.into())?;
+    // Inspect keyboard focus without clicking or starting a transfer.
+    let accessible = |app: &mut Launcher| {
+        let ctx = egui::Context::default();
+        for step in 0..50 {
+            let mut input = egui::RawInput::default();
+            if step > 0 {
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+            let mut out = ctx.run_ui(input, |ui| app.settings(ui));
+            out.textures_delta.clear();
+            let pos = label(&out, "Install packs");
+            if let Some(button) = ctx
+                .memory(|memory| memory.focused())
+                .and_then(|id| ctx.read_response(id))
+                && button.rect.contains(pos)
+                && button.enabled()
+            {
+                return true;
+            }
+        }
+        false
+    };
+    app.catalog.extras.insert("skin-rustle".into());
+    assert!(!accessible(&mut app));
+    app.target = Some(target.path().to_owned());
+    assert!(accessible(&mut app));
+    app.catalog.extras.clear();
+    app.catalog.extras.insert("skin-rustle-4k".into());
+    assert!(!accessible(&mut app));
+    assert!(app.job.is_none());
+    Ok(())
+}
