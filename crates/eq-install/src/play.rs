@@ -28,7 +28,6 @@ struct FileSnapshot {
     handle: Arc<Handle>,
     digest: String,
     managed: bool,
-    map_packs: bool,
 }
 
 // Compare directory identities to cover aliases and Windows case differences.
@@ -42,13 +41,13 @@ fn contains(directory: &Path, child: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn managed_asset(
+fn managed_digest(
     store: &Path,
     game: &Path,
     parent: &Path,
     selected: &Handle,
     control: &Control<'_>,
-) -> Result<Option<ma_store::Asset>> {
+) -> Result<Option<String>> {
     if !store.try_exists()? || !contains(store, parent)? {
         return Ok(None);
     }
@@ -62,7 +61,7 @@ fn managed_asset(
         *selected == Handle::from_path(path)?,
         "Select the current managed MA Client release"
     );
-    Ok(Some(asset))
+    Ok(Some(asset.sha256))
 }
 
 fn check_path(path: &Path) -> Result<()> {
@@ -133,12 +132,12 @@ impl FileSnapshot {
         };
         // current() has already hashed the managed file. Bind that result
         // to our open handle rather than reading the whole binary twice.
-        let (digest, managed, map_packs) = if let Some((store, game)) = native
-            && let Some(asset) = managed_asset(store, game, &parent, &handle, &control)?
+        let (digest, managed) = if let Some((store, game)) = native
+            && let Some(digest) = managed_digest(store, game, &parent, &handle, &control)?
         {
-            (asset.sha256, true, asset.map_packs)
+            (digest, true)
         } else {
-            (hash_file(path, &control)?, false, false)
+            (hash_file(path, &control)?, false)
         };
         ensure!(
             *handle == Handle::from_path(path)?,
@@ -149,7 +148,6 @@ impl FileSnapshot {
             handle,
             digest,
             managed,
-            map_packs,
         })
     }
 
@@ -249,7 +247,7 @@ pub fn preview_native(root: &Path, executable: &Path, mode: NativeMode) -> Resul
     preview_native_with_maps(root, executable, mode, &[])
 }
 
-/// Only verified releases declaring map support receive the ordered selection.
+/// Pass installed packs in the user's drawing order to MA Client.
 pub fn preview_native_with_maps(
     root: &Path,
     executable: &Path,
@@ -266,18 +264,12 @@ pub fn preview_native_with_maps(
         NativeMode::P99 => {}
     }
     plan.native = Some(mode);
-    if !map_packs.is_empty() {
-        ensure!(
-            plan.program.map_packs,
-            "Update to an MA Client with map pack support or clear the map selection."
-        );
-        maps::check(&plan.root, map_packs)?;
-        for id in map_packs {
-            plan.args.push("--map-pack".into());
-            plan.args.push(id.into());
-        }
-        plan.map_packs = map_packs.to_vec();
+    maps::check(&plan.root, map_packs)?;
+    for id in map_packs {
+        plan.args.push("--map-pack".into());
+        plan.args.push(id.into());
     }
+    plan.map_packs = map_packs.to_vec();
     Ok(plan)
 }
 
@@ -425,7 +417,6 @@ mod tests {
                 progress: &|_, _| {},
             };
             let asset = ma_store::Asset {
-                map_packs: false,
                 release: release.into(),
                 target: ma_store::host_target()?.into(),
                 sha256: hash_file(client, &control)?,

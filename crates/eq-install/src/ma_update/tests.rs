@@ -96,7 +96,6 @@ fn version_checks_are_read_only_and_distinguish_offline_from_corruption() -> Res
     assert!(managed_version(&root, &control, unexpected)?.is_none());
     assert!(!root.exists());
     let installed = Asset {
-        map_packs: false,
         target: ma_store::host_target()?.into(),
         release: "1.2.3".into(),
         size: 3,
@@ -169,7 +168,6 @@ fn local_version_requires_known_bytes_even_with_a_convincing_filename() -> Resul
     let offline = || anyhow::bail!("offline");
     let signed = || {
         Ok(Asset {
-            map_packs: false,
             target: target.into(),
             release: "0.2.0".into(),
             size: 3,
@@ -316,7 +314,7 @@ fn signed_check_review_install_update_offline_and_rollback() -> Result<()> {
     let check = |version: u64, release: &str, bytes: &[u8], name: &str, valid: bool| {
         let doc = serde_json::to_vec(&json!({"schema":1,"key_id":"test","channel":"stable",
     "version":version,"issued_at":100,"expires_at":200,"release":release,"notes":"Synthetic build",
-    "assets":[{"target":target,"name":name,"map_packs":release=="0.2.0","size":bytes.len(),"sha256":Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect::<String>()}]}))?;
+    "assets":[{"target":target,"name":name,"size":bytes.len(),"sha256":Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect::<String>()}]}))?;
         let mut sig = pair.sign(&doc).as_ref().to_vec();
         if !valid {
             sig[0] ^= 1
@@ -407,14 +405,12 @@ fn signed_check_review_install_update_offline_and_rollback() -> Result<()> {
     assert_eq!(ma_store::current(&root, &control)?.unwrap().1, old);
     preferences::save(&preference, &Automatic::Mode(UpdateMode::Automatic))?;
     let new = unattended()?;
-    assert!(ma_store::current(&root, &control)?.unwrap().0.map_packs);
     assert_eq!(ma_store::current(&root, &control)?.unwrap().1, new);
     // Even a freshly signed higher index cannot downgrade an installed
     // release or relabel different bytes as the same release.
     assert!(check(3, "0.1.0", initial, &first, true).is_err());
     assert!(check(3, "0.2.0", initial, &second, true).is_err());
     assert_eq!(ma_store::rollback(&root, &control)?, old);
-    assert!(!ma_store::current(&root, &control)?.unwrap().0.map_packs);
     assert_eq!(ma_store::current(&root, &control)?.unwrap().1, old);
     Ok(())
 }

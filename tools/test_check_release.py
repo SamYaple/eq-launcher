@@ -49,12 +49,12 @@ class CheckRelease(unittest.TestCase):
         self.sums.write_bytes(b"".join(
             f"{sha(p.read_bytes())}  {p.name}\n".encode() for p in files))
 
-    def call(self, *flags, valid=False):
+    def call(self, *flags, valid=False, reason=b"Release check failed"):
         p = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), str(self.assets),
                             *self.args, *flags], capture_output=True)
         self.assertEqual(p.returncode, 0 if valid else 1, p.stderr)
         if not valid:
-            self.assertIn(b"Release check failed", p.stderr)
+            self.assertIn(reason, p.stderr)
         return p.stdout
 
     def pinned(self):
@@ -88,6 +88,11 @@ class CheckRelease(unittest.TestCase):
         self.call("--record")
         self.call("--record", "--target", LINUX)
 
+    def test_ma_bootstrap_is_audit_only(self):
+        flags = self.pinned()
+        self.args += ["--product", "eq-client"]
+        self.call(*flags, "--ma-index-assets", reason=b"historical verification only")
+
     def ma_release(self, version="0.1.1"):
         self.args[1], self.args[3] = f"v{version}", version
         self.args += ["--product", "eq-client", "--target", LINUX]
@@ -119,15 +124,13 @@ class CheckRelease(unittest.TestCase):
         self.meta.write_bytes((raw + "\n").encode())
         self.checksums(*self.ordered)
 
-    def test_ma_index_requires_external_provenance_and_review(self):
+    def test_ma_index_requires_external_provenance(self):
         self.call(*self.pinned(), "--ma-index-assets")
         self.ma_release()
         flags = self.pinned()
         self.call(*flags, valid=True)
         self.call("--record", "--ma-index-assets")
-        self.call(*flags, "--map-packs", WINDOWS)
         self.call(*flags[:-1], "0" * 64, "--ma-index-assets")
-        self.call(*flags, "--ma-index-assets", "--map-packs", WINDOWS, "--map-packs", WINDOWS)
         flags.append("--ma-index-assets")
         bare = json.loads(self.call(*flags, valid=True))
         record = json.loads(self.record.read_bytes())
@@ -136,11 +139,6 @@ class CheckRelease(unittest.TestCase):
         self.assertEqual(len(record["files"]), 5)
         for a in bare["assets"]:
             self.assertEqual(set(a), {"name", "target", "size", "sha256"})
-        flags.extend(["--map-packs", LINUX])
-        bare["assets"][1]["map_packs"] = True
-        self.assertEqual(json.loads(self.call(*flags, valid=True)), bare)
-        bare["assets"][0]["map_packs"] = True
-        self.assertEqual(json.loads(self.call(*flags, "--map-packs", WINDOWS, valid=True)), bare)
 
     def test_ma_inventory_and_target_set(self):
         self.ma_release()

@@ -545,7 +545,6 @@ mod tests {
 
     fn asset(release: &str) -> Asset {
         Asset {
-            map_packs: false,
             release: release.into(),
             size: 10,
             sha256: "0".repeat(64),
@@ -678,7 +677,6 @@ mod tests {
             progress: &|_, _| {},
         };
         let previous = Asset {
-            map_packs: false,
             release: "1.0.0".into(),
             target: ma_store::host_target()?.into(),
             size: 3,

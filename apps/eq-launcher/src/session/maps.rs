@@ -4,12 +4,10 @@ use crate::{
     Catalog,
     view::{GOLD, MUTED, field},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use eframe::egui::{self, Ui};
-use eq_install::{Kind, ma_update, manifest};
-use std::{sync::atomic::AtomicBool, thread, time::Duration};
+use eq_install::{Kind, manifest};
 
-#[derive(Clone)]
 pub(super) struct Pack {
     id: String,
     label: String,
@@ -62,61 +60,21 @@ fn installed_ids(root: &std::path::Path, packs: &[Pack]) -> Vec<String> {
         .collect()
 }
 
-pub(super) enum Check {
-    Checking(thread::JoinHandle<Result<Vec<String>>>),
-    Ready(Result<Vec<String>>),
-}
-
 impl Session {
     pub(crate) fn set_map_options(&mut self, catalog: Option<&Catalog>) {
-        self.map_check = None;
+        self.installed_maps = None;
         self.map_options = catalog.and_then(|c| options(c).ok()).unwrap_or_default();
     }
 
     pub(super) fn check_map_selection(&self) -> Result<()> {
         play::validate_map_pack_ids(&self.map_packs)?;
-        if !self.map_packs.is_empty() {
-            ensure!(
-                self.managed_client,
-                "Update to a verified MA Client or clear the selected map packs."
-            );
-            ensure!(
-                self.map_packs
-                    .iter()
-                    .all(|id| self.map_options.iter().any(|p| &p.id == id)),
-                "A selected map pack is unavailable. Refresh the file list or clear that pack."
-            );
-        }
-        Ok(())
-    }
-
-    fn check_installed_maps(&self) -> Result<Check> {
         ensure!(
-            self.managed_client,
-            "Select a verified MA Client to use map packs."
+            self.map_packs
+                .iter()
+                .all(|id| self.map_options.iter().any(|p| &p.id == id)),
+            "A selected map pack is unavailable. Refresh the file list or clear that pack."
         );
-        let root = self.root.clone();
-        let client = self.native.clone().context("Select MA Client first.")?;
-        let packs = self.map_options.clone();
-        let unsupported = if self.map_packs.is_empty() {
-            "This MA Client version doesn’t support map packs."
-        } else {
-            "Update MA Client to use map packs or clear the selection."
-        };
-        let job = thread::Builder::new()
-            .name("eq-map-packs".into())
-            .spawn(move || {
-                let current = ma_update::current(&eq_install::Control {
-                    cancel: &AtomicBool::new(false),
-                    progress: &|_, _| {},
-                })?;
-                ensure!(
-                    current.is_some_and(|(asset, path)| asset.map_packs && path == client),
-                    unsupported
-                );
-                Ok(installed_ids(&root, &packs))
-            })?;
-        Ok(Check::Checking(job))
+        Ok(())
     }
 
     fn map_label<'a>(&'a self, id: &'a str) -> &'a str {
@@ -152,45 +110,22 @@ impl Session {
                 .show(ui, |ui| self.map_order(ui));
             response.header_response.on_hover_text(summary);
             if response.body_returned.is_none() {
-                self.map_check = None;
+                self.installed_maps = None;
             }
         });
     }
 
     fn map_order(&mut self, ui: &mut Ui) {
-        if self.map_check.is_none() {
-            self.map_check = Some(
-                self.check_installed_maps()
-                    .unwrap_or_else(|e| Check::Ready(Err(e))),
-            );
-        }
-        if matches!(&self.map_check, Some(Check::Checking(job)) if job.is_finished())
-            && let Some(Check::Checking(job)) = self.map_check.take()
-        {
-            self.map_check =
-                Some(Check::Ready(job.join().unwrap_or_else(|_| {
-                    Err(anyhow::anyhow!("Could not check installed maps."))
-                })));
-        }
+        // Read only the named map folders when opening the chooser. Client
+        // verification and map selection are independent.
+        self.installed_maps
+            .get_or_insert_with(|| installed_ids(&self.root, &self.map_options));
+        let installed = self.installed_maps.as_deref().unwrap_or_default();
         ui.spacing_mut().item_spacing.y = 4.;
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-        let installed = match &self.map_check {
-            Some(Check::Ready(Ok(ids))) => {
-                if ids.len() < self.map_options.len() {
-                    ui.colored_label(MUTED, "Install or repair missing maps in Files & packs.");
-                }
-                ids.as_slice()
-            }
-            Some(Check::Ready(Err(error))) => {
-                ui.colored_label(GOLD, error.to_string());
-                &[][..]
-            }
-            _ => {
-                ui.label("Checking installed maps");
-                ui.ctx().request_repaint_after(Duration::from_millis(50));
-                return;
-            }
-        };
+        if installed.len() < self.map_options.len() {
+            ui.colored_label(MUTED, "Install or repair missing maps in Files & packs.");
+        }
         let mut next = self.map_packs.clone();
         for (index, id) in self.map_packs.iter().enumerate() {
             ui.horizontal_wrapped(|ui| {
@@ -225,7 +160,7 @@ impl Session {
                 {
                     next.push(pack.id.clone());
                 }
-                if !available && matches!(self.map_check, Some(Check::Ready(Ok(_)))) {
+                if !available {
                     ui.colored_label(GOLD, "Unavailable");
                 }
             });
@@ -292,12 +227,13 @@ mod tests {
                     id: id.into(),
                     label: id.into(),
                 })
-                .to_vec(),
+                .into_iter()
+                .collect(),
             ..Session::default()
         };
         let installed = installed_ids(root, &session.map_options);
         assert_eq!(installed, ["Good"]);
-        session.map_check = Some(Check::Ready(Ok(installed)));
+        session.resume(root);
         let ctx = egui::Context::default();
         crate::theme(&ctx);
         click(&mut session, &ctx, "Broken");
@@ -326,13 +262,13 @@ mod tests {
         session.resume(&root);
         session.client_file = Some(file.clone());
         session.managed_client = true;
-        session.map_check = Some(Check::Ready(Ok(vec!["Beacon".into()])));
+        session.installed_maps = Some(vec!["Beacon".into()]);
         let ctx = egui::Context::default();
         crate::theme(&ctx);
         click(&mut session, &ctx, "Brewall's (demo)");
         assert!(session.map_packs.is_empty(), "missing pack was selectable");
         click(&mut session, &ctx, "Good's (demo)");
-        session.map_check = Some(Check::Ready(Ok(vec!["Atlas".into(), "Beacon".into()])));
+        session.installed_maps = Some(vec!["Atlas".into(), "Beacon".into()]);
         click(&mut session, &ctx, "Brewall's (demo)");
         assert_eq!(session.map_packs, ["Beacon", "Atlas"]);
         assert_eq!(
@@ -347,7 +283,6 @@ mod tests {
         );
         session.set_map_options(None);
         assert!(session.check_map_selection().is_err());
-        session.map_check = Some(Check::Ready(Err(anyhow::anyhow!("Unsupported client"))));
         click(&mut session, &ctx, "1. Atlas");
         click(&mut session, &ctx, "1. Beacon");
         assert!(choice::load_with_maps(&file, &root)?.unwrap().1.is_empty());
@@ -382,9 +317,17 @@ mod tests {
     }
 
     #[test]
-    fn map_selection_is_native_only_and_can_be_cleared_on_local_clients() {
+    fn map_selection_works_for_local_ma_clients_but_is_hidden_for_titanium() -> Result<()> {
         let mut session = Session::default();
-        session.map_packs.push("Atlas".to_owned());
+        let temp = tempfile::tempdir()?;
+        let pack = temp.path().join("maps/packs/Atlas");
+        std::fs::create_dir_all(&pack)?;
+        std::fs::write(pack.join("arena.txt"), b"map")?;
+        session.resume(temp.path());
+        session.map_options.push(Pack {
+            id: "Atlas".into(),
+            label: "Atlas".into(),
+        });
         let ctx = egui::Context::default();
         crate::theme(&ctx);
         let shows_maps = |session: &mut Session| {
@@ -397,8 +340,12 @@ mod tests {
         assert!(!shows_maps(&mut session));
         session.select_client("local".into());
         assert!(shows_maps(&mut session));
-        assert!(session.check_map_selection().is_err());
+        assert!(!session.managed_client);
+        click(&mut session, &ctx, "Atlas");
+        assert_eq!(session.map_packs, ["Atlas"]);
+        session.check_map_selection()?;
         click(&mut session, &ctx, "1. Atlas");
-        assert!(session.check_map_selection().is_ok());
+        assert!(session.map_packs.is_empty());
+        Ok(())
     }
 }

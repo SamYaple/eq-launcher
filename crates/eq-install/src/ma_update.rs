@@ -284,7 +284,6 @@ fn verified_asset(
         target: target.into(),
         size: file.size(),
         sha256: file.sha256().into(),
-        map_packs: file.map_packs(),
     };
     if let Some(pin) = pin {
         let release = semver::Version::parse(&asset.release)?;

@@ -206,17 +206,16 @@ Project 1999 opens the interactive login screen by default. Choose
 
 ### Choose maps for MA Client
 
-Install Brewall’s or Good’s maps under **Zones & packs**. With a supported
-managed MA Client, expand **Map packs** on the Play screen and check the
+Install Brewall’s or Good’s maps under **Zones & packs**. Select **MA Client**
+on the Play screen, expand **Map packs** and check the
 installed packs you want to use. **Move up** changes the drawing order.
 The launcher remembers it for this EQ folder, including when you switch
 to Titanium and back. Clear the choices to use standard maps.
 
 If neither selected pack covers a zone, MA uses its standard maps.
 In pack mode the client saves your own labels under `maps/player/`.
-Verification and repair leave those edits alone. The original v0.1.0
-release and manually selected executables cannot load packs through the
-launcher. If a selected pack becomes unavailable, reinstall it or clear
+Verification and repair leave those edits alone.
+If a selected pack becomes unavailable, reinstall it or clear
 its checkbox before launching.
 
 ### P99 Login Proxy

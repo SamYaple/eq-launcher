@@ -20,7 +20,6 @@ fn install(store: &Path, client: &Path, release: &str) -> Result<PathBuf> {
         progress: &|_, _| {},
     };
     let asset = ma_store::Asset {
-        map_packs: release != "1.0.0",
         release: release.into(),
         target: ma_store::host_target()?.into(),
         sha256: hash_file(client, &control)?,
@@ -145,18 +144,13 @@ fn offline_launch_running_guard_failed_upgrade_and_explicit_rollback() -> Result
         fs::create_dir_all(&folder)?;
         fs::write(folder.join("commons_4.txt"), id)?;
     }
-    assert!(
-        with_maps(&first).is_err(),
-        "rollback must restore capability flags"
-    );
-    let current = install(store, &first, "1.0.3")?;
-    let plan = with_maps(&current)?;
+    let plan = with_maps(&first)?;
     let missing = game.join("maps/packs/goods/commons_4.txt");
     fs::remove_file(&missing)?;
     assert!(launch(&plan).is_err(), "removed pack after preview");
     assert!(!game.join("ordered").exists());
     fs::write(missing, "goods")?;
-    assert!(launch(&with_maps(&current)?)?.wait()?.success());
+    assert!(launch(&with_maps(&first)?)?.wait()?.success());
     assert_eq!(fs::read(game.join("ordered"))?, b"goods,brewalls");
     assert_eq!(fs::read(original)?, b"original stays intact");
     Ok(())

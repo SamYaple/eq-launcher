@@ -41,7 +41,7 @@ pub struct Session {
     native: Option<PathBuf>,
     map_options: Vec<maps::Pack>,
     map_packs: Vec<String>,
-    map_check: Option<maps::Check>,
+    installed_maps: Option<Vec<String>>,
     client_file: Option<PathBuf>,
     restoring: Option<remembered::Load>,
     managed_client: bool,
@@ -86,7 +86,7 @@ impl Session {
 
     fn select_client(&mut self, path: PathBuf) {
         self.native = Some(path);
-        self.map_check = None;
+        self.installed_maps = None;
         self.offline = false;
         self.message = None;
     }
@@ -123,7 +123,7 @@ impl Session {
                 ..Default::default()
             };
         }
-        self.map_check = None;
+        self.installed_maps = None;
         self.updating = false;
         self.visible = true;
     }
@@ -283,7 +283,7 @@ impl Session {
                     self.remember(Choice::Managed);
                 } else if self.managed_client {
                     self.native = Some(path);
-                    self.map_check = None;
+                    self.installed_maps = None;
                 } else {
                     return;
                 }
@@ -311,7 +311,7 @@ impl Session {
             ui.horizontal_wrapped(|ui| {
                 if choice(ui, self.native.is_none(), TITANIUM_CLIENT).clicked() {
                     self.native = None;
-                    self.map_check = None;
+                    self.installed_maps = None;
                     self.remember(Choice::Original);
                     self.offline = false;
                 }
@@ -483,7 +483,7 @@ impl Session {
             return Action::Stay;
         }
         if action == Action::Seeding || (can_navigate && action != Action::Stay) {
-            self.map_check = None;
+            self.installed_maps = None;
             return action;
         }
         ui.add_enabled_ui(enabled, |ui| {

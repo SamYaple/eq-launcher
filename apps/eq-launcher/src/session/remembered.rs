@@ -177,7 +177,6 @@ mod tests {
         }
         assert!(same_path(&exe, next.native.as_ref().unwrap()));
         assert_eq!(next.map_packs, order);
-        assert!(next.check_map_selection().is_err());
         assert!(!next.active() && !next.use_sso && !next.offline);
         next.check_remembered_client()?;
         std::fs::write(&exe, b"changed")?;

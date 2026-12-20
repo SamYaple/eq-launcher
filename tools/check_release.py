@@ -204,17 +204,12 @@ def main():
     parser.add_argument("--provenance-sha256")
     parser.add_argument("--ma-index-assets", action="store_true",
                         help="emit unsigned release and assets fields after MA provenance verification")
-    parser.add_argument("--map-packs", action="append", choices=(WINDOWS, LINUX), default=[],
-                        help="mark this reviewed MA target as supporting --map-pack (repeat per target)")
     args = parser.parse_args()
     try:
         if args.ma_index_assets:
             require(args.product == "eq-client" and args.provenance is not None,
                     "MA index output requires MA provenance verification")
-        if args.map_packs:
-            require(args.ma_index_assets and args.version != "0.1.0"
-                    and len(set(args.map_packs)) == len(args.map_packs),
-                    "map packs require a newer MA index and distinct reviewed targets")
+            require(args.version != "0.1.0", "MA Client v0.1.0 is for historical verification only")
         if args.record:
             require(args.provenance_sha256 is None, "unexpected provenance pin while recording")
             sys.stdout.buffer.write(snapshot(args))
@@ -227,9 +222,6 @@ def main():
         require(trusted == snapshot(args), "assets or release identity differ from trusted build")
         if args.ma_index_assets:
             assets = json.loads(trusted)["assets"]
-            for asset in assets:
-                if asset["target"] in args.map_packs:
-                    asset["map_packs"] = True
             print(json.dumps({"release": args.version, "assets": assets}, indent=2))
             return
         print("Draft matches the pinned build record.")

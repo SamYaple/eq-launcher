@@ -11,10 +11,17 @@ the executable URL from the signed stable release and host target.
 Select **MA Client** in Play and read the risk warning. Choosing **I accept
 the risk** starts the first download and verification. The launcher stores
 the client in your user profile, separate from the EQ folder.
-The first managed release, Windows x64 v0.1.0, requires the x64 Visual C++
-runtime and a separate EQ installation. On Linux, open **More** →
-**MA Client options** to choose a trusted local executable until a signed
-Linux asset is available. Local executables stay outside managed updates.
+Use a current MA Client build and a separate EQ installation. Windows x64
+requires the Visual C++ runtime. Until a compatible release appears in the
+signed index, use **More** → **MA Client options** to choose a trusted
+local build. Local executables stay outside managed updates.
+
+Every supported build accepts one `--map-pack ID` argument per selected
+pack, in draw order. Each ID is an exact directory name under `maps/packs/`.
+Later packs draw over earlier ones. With no selected packs the launcher omits
+the argument. Map selection belongs to the launch settings and requires no
+release metadata.
+
 Linux builds remain unsupported during development. The x86-64 AppImage
 expects glibc 2.28 or newer, the GCC runtime, ALSA, working graphics drivers
 and X11 or XWayland. On Linux the launcher sets
@@ -41,7 +48,8 @@ A verified installed client remains available offline.
 
 The original Windows-only v0.1.0 has five files. Its exact build record
 is pinned to [run 50594106727](https://github.com/eq-p99-tools/eq-client/actions/runs/50594106727).
-Use only the Windows target for that release. It cannot accept map packs.
+For historical audits, use only the Windows target for that release.
+The checker refuses to export its assets for the signed index.
 
 For each newer stable release, verify the tag, source commit, inherited
 Cargo version, successful Windows signing and Linux smoke jobs, and the
@@ -75,16 +83,14 @@ python3 tools/check_release.py "$DOWNLOAD" "$@" \
 ```
 
 The second command prints the unsigned `release` and `assets` fields for
-review. Only after confirming support for repeated `--map-pack` arguments
-on a specific executable, append `--map-packs x86_64-pc-windows-msvc` or
-`--map-packs x86_64-unknown-linux-gnu` to that command. Repeat for both
-verified targets as needed. The release sidecar cannot enable this feature.
+review. Both targets use the same launch arguments.
 
 ## Publishing an update
 
 1. Review the client source commit, Cargo version, tag `vX.Y.Z`, build
    provenance and exact executable bytes. Confirm compatibility with the
-   interactive `--eq-dir` and P99 launch contract. After approval, publish
+   interactive `--eq-dir` and P99 launch contract. Check both builds with
+   no packs and with two installed packs in a known order. After approval, publish
    the verified [client release](https://github.com/eq-p99-tools/eq-client/releases)
    and confirm the public assets still match the pinned build record.
 
@@ -110,7 +116,6 @@ verified targets as needed. The release sidecar cannot enable this feature.
 | `release` | Stable X.Y.Z without leading v or build metadata |
 | `notes` | Plain text, up to 2,048 bytes |
 | `assets` | Use the verified targets above with unique `target` and `name`, integer byte `size` up to 512 MiB and lowercase `sha256` |
-| `assets[].map_packs` | Optional boolean. Include `true` only for a reviewed executable with map pack support. Omission disables it. |
 
 3. Sign the exact JSON bytes offline with the dedicated MA Client key.
    Preserve any final newline. Place the 64 raw Ed25519 signature bytes
@@ -137,8 +142,9 @@ cargo test --locked -p eq-launcher live_ma_client_switch_and_startup -- --ignore
 
 ## Renewal and rotation
 
-Index version 1 expires **2027-01-19 09:13:48 UTC**. Aim to renew by
-**2027-01-12** and one week before each subsequent expiry. Increment
+Index version 1 points to the retired Windows-only release. Replace it with
+a verified two-platform release before enabling managed installations.
+Renew the new index one week before each expiry. Increment
 `version` for a renewal even when `release` stays the same. Keep the same
 executable hash and length for an existing release. Publish changed bytes
 under a newer release number. For key rotation, ship the new public key

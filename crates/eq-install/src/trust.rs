@@ -290,8 +290,6 @@ struct Asset {
     name: String,
     size: u64,
     sha256: String,
-    #[serde(default)]
-    map_packs: bool,
 }
 
 /// A signed asset description. Only the trusted transport decides the host
@@ -300,11 +298,6 @@ struct Asset {
 pub struct ClientAsset(Asset);
 
 impl ClientAsset {
-    /// Explicitly reviewed support for repeated --map-pack arguments.
-    pub fn map_packs(&self) -> bool {
-        self.0.map_packs
-    }
-
     pub fn target(&self) -> &str {
         &self.0.target
     }
@@ -450,10 +443,6 @@ pub fn verify_client(
         "Expected one to four client assets"
     );
     for (i, asset) in assets.iter().enumerate() {
-        ensure!(
-            !asset.map_packs || semver::Version::parse(&release)? > semver::Version::new(0, 1, 0),
-            "The original MA Client does not support named map packs"
-        );
         ensure!(
             valid_name(asset, &release),
             "Invalid client platform or asset filename"
@@ -641,23 +630,6 @@ mod tests {
     ) -> Result<VerifiedClient> {
         let bytes = serde_json::to_vec(doc)?;
         verify_client(policy, &bytes, pair.sign(&bytes).as_ref())
-    }
-
-    #[test]
-    fn named_maps_are_an_explicit_per_target_capability() -> Result<()> {
-        let pair = signer();
-        let keys = [key("first", &pair)];
-        let p = policy(&keys);
-        let mut doc = client();
-        doc["assets"][0]["map_packs"] = true.into();
-        assert!(signed_client(&pair, &p, &doc).is_err());
-        doc["release"] = "0.2.0".into();
-        let verified = signed_client(&pair, &p, &doc)?;
-        assert!(verified.asset(WINDOWS_TARGET).unwrap().map_packs());
-        assert!(!verified.asset(LINUX_TARGET).unwrap().map_packs());
-        doc["assets"][1]["map_packs"] = "true".into();
-        assert!(signed_client(&pair, &p, &doc).is_err());
-        Ok(())
     }
 
     #[test]
