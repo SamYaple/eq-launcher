@@ -562,6 +562,7 @@ impl Session {
                 ui.ctx(),
                 idle,
                 self.managed_client.then_some(&mut self.native),
+                &mut self.message,
             )
         {
             self.automatic = None;

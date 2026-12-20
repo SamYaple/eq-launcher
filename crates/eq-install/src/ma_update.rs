@@ -52,8 +52,22 @@ impl Preference for Checkpoint {
     }
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, Default, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    #[default]
+    Manual,
+    Notify,
+    Automatic,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Eq, PartialEq)]
-struct Automatic(bool);
+#[serde(untagged)]
+enum Automatic {
+    Legacy(bool),
+    Mode(UpdateMode),
+}
+
 impl Preference for Automatic {
     const MAX_BYTES: u64 = 32;
     fn validate(&self) -> Result<()> {
@@ -61,12 +75,34 @@ impl Preference for Automatic {
     }
 }
 
+fn read_mode(root: &Path) -> Result<UpdateMode> {
+    Ok(
+        match preferences::load::<Automatic>(&root.join("automatic.json"))? {
+            Some(Automatic::Mode(mode)) => mode,
+            Some(Automatic::Legacy(true)) => UpdateMode::Automatic,
+            Some(Automatic::Legacy(false)) | None => UpdateMode::Manual,
+        },
+    )
+}
+
+pub fn update_mode() -> Result<UpdateMode> {
+    read_mode(&root()?)
+}
+
+pub fn set_update_mode(mode: UpdateMode) -> Result<()> {
+    preferences::save(&root()?.join("automatic.json"), &Automatic::Mode(mode))
+}
+
 pub fn auto_update() -> Result<bool> {
-    Ok(preferences::load::<Automatic>(&root()?.join("automatic.json"))?.is_some_and(|p| p.0))
+    Ok(update_mode()? == UpdateMode::Automatic)
 }
 
 pub fn set_auto_update(enabled: bool) -> Result<()> {
-    preferences::save(&root()?.join("automatic.json"), &Automatic(enabled))
+    set_update_mode(if enabled {
+        UpdateMode::Automatic
+    } else {
+        UpdateMode::Manual
+    })
 }
 
 pub fn current(control: &Control<'_>) -> Result<Option<(Asset, PathBuf)>> {
@@ -313,7 +349,14 @@ impl Read for Download<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Approval {
+    Explicit,
+    Automatic,
+}
+
 fn apply(
+    approval: Approval,
     root: &Path,
     plan: &Plan,
     control: &Control<'_>,
@@ -322,6 +365,12 @@ fn apply(
 ) -> Result<PathBuf> {
     active(control)?;
     ma_store::install_checked(root, &plan.asset, data, control, || {
+        if matches!(approval, Approval::Automatic) {
+            ensure!(
+                plan.can_auto_update() && read_mode(root)? == UpdateMode::Automatic,
+                "Automatic MA Client update not authorized"
+            );
+        }
         ensure!(
             clock()? < plan.expires,
             "MA Client release expired. Check again."
@@ -339,6 +388,16 @@ fn apply(
 }
 
 pub fn install(plan: &Plan, control: &Control<'_>) -> Result<PathBuf> {
+    download(plan, control, Approval::Explicit)
+}
+
+/// Only a signed upgrade can run unattended. Recheck the persisted mode
+/// under the store lock before opening the download and before activation.
+pub fn install_automatic(plan: &Plan, control: &Control<'_>) -> Result<PathBuf> {
+    download(plan, control, Approval::Automatic)
+}
+
+fn download(plan: &Plan, control: &Control<'_>, approval: Approval) -> Result<PathBuf> {
     let rate = transfers::load(&crate::transfer_settings_path()?)?.bytes_per_second();
     let data = Download {
         plan,
@@ -346,5 +405,5 @@ pub fn install(plan: &Plan, control: &Control<'_>) -> Result<PathBuf> {
         pace: Pace::new(rate)?,
         response: None,
     };
-    apply(&root()?, plan, control, data, now)
+    apply(approval, &root()?, plan, control, data, now)
 }

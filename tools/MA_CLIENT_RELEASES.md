@@ -49,5 +49,16 @@ upgrades. The local clock must be correct. Separate persisted checkpoints
 reject older indexes and conflicting same-version bytes. Rollback disables
 automatic updates and keeps the version floor.
 
+## Startup behavior
+
+With an installed managed client and a signed channel, **Manual checks only**
+is the default. **Notify only** checks signed metadata at startup and shows
+an available version on Play. Choose **MA Client** and **Check for updates**
+to review the notes and approve installation. **Install automatically**
+permits a verified upgrade while idle. The launcher checks approval again
+before downloading and activating it. None of these options starts the game.
+If a new executable fails to start, open **MA Client**, review **Roll back**
+and select the previous verified version. Launch again explicitly.
+
 Production signing and the reviewed initial download remain separate
 release gates. Test keys are scoped to offline tests.

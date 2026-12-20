@@ -375,6 +375,80 @@ mod tests {
         }
 
         #[test]
+        fn offline_launch_running_guard_failed_upgrade_and_explicit_rollback() -> Result<()> {
+            let (temp, game, client) = fixture();
+            let store = &temp.path().join("managed");
+            let original = game.join("eqgame.exe");
+            fs::write(&original, b"original stays intact")?;
+            let source = temp.path().join("recorder.rs");
+            fs::write(
+                &source,
+                r#"
+                use std::{env, fs, path::Path, time::Duration};
+                fn main() {
+                    let args: Vec<_> = env::args_os().skip(1).collect();
+                    assert_eq!(args.len(), 3);
+                    assert_eq!(args[0], "--eq-dir");
+                    assert_eq!(Path::new(&args[1]).canonicalize().unwrap(),
+                               env::current_dir().unwrap().canonicalize().unwrap());
+                    assert_eq!(args[2], "--offline");
+                    fs::write("started", b"offline").unwrap();
+                    for _ in 0..1000 {
+                        if Path::new("finish").exists() { return; }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    panic!("mock game timed out");
+                }
+            "#,
+            )?;
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            assert!(
+                Command::new(rustc)
+                    .arg(&source)
+                    .arg("-o")
+                    .arg(&client)
+                    .status()?
+                    .success()
+            );
+            let control = Control {
+                cancel: &AtomicBool::new(false),
+                progress: &|_, _| {},
+            };
+            let first = install(store, &client, "1.0.0")?;
+            let start = || -> Result<Child> {
+                let (_, current) = ma_store::current(store, &control)?.unwrap();
+                let mut plan = select(&game, store, &current)?;
+                assert!(plan.program.managed);
+                plan.native = Some(NativeMode::Offline);
+                plan.args.push("--offline".into());
+                launch(&plan)
+            };
+            let mut running = start()?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !game.join("started").exists() {
+                assert!(running.try_wait()?.is_none() && std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            fs::write(&client, b"verified bytes but not a working program")?;
+            let error = install(store, &client, "1.0.1").unwrap_err();
+            assert!(error.to_string().contains("running"));
+            assert_eq!(ma_store::current(store, &control)?.unwrap().1, first);
+            fs::write(game.join("finish"), [])?;
+            assert!(running.wait()?.success());
+            fs::remove_file(game.join("started"))?;
+            let broken = install(store, &client, "1.0.1")?;
+            assert!(start().unwrap_err().to_string().contains("Could not start"));
+            assert!(!game.join("started").exists());
+            assert_eq!(ma_store::current(store, &control)?.unwrap().1, broken);
+            assert_eq!(ma_store::rollback(store, &control)?, first);
+            assert!(!game.join("started").exists());
+            assert!(start()?.wait()?.success());
+            assert_eq!(fs::read(game.join("started"))?, b"offline");
+            assert_eq!(fs::read(original)?, b"original stays intact");
+            Ok(())
+        }
+
+        #[test]
         fn switching_release_invalidates_approval_even_for_identical_bytes() -> Result<()> {
             let (temp, root, client) = fixture();
             let store = &temp.path().join("ma-client");

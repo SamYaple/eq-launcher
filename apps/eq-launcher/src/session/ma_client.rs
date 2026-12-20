@@ -6,7 +6,7 @@ use eframe::egui::{self, Ui};
 use eq_install::{
     Control,
     ma_store::Asset,
-    ma_update::{self, Plan},
+    ma_update::{self, Plan, UpdateMode},
 };
 use std::{
     path::PathBuf,
@@ -21,7 +21,7 @@ use std::{
 struct Local {
     current: Option<(Asset, PathBuf)>,
     previous: Option<Asset>,
-    automatic: Option<bool>,
+    mode: Option<UpdateMode>,
 }
 
 impl Local {
@@ -30,7 +30,7 @@ impl Local {
             current: ma_update::current(control)?,
             previous: ma_update::previous()?,
             // An unreadable preference must never prevent local use.
-            automatic: ma_update::auto_update().ok(),
+            mode: ma_update::update_mode().ok(),
         })
     }
 }
@@ -40,6 +40,7 @@ enum Outcome {
     Checked(Box<Plan>),
     Selected(PathBuf),
     Skip,
+    Notice(String),
 }
 
 struct Job {
@@ -123,7 +124,7 @@ impl Drop for Job {
     }
 }
 
-/// A startup check is silent and disposable. Only the idle Play screen can
+/// A startup check is disposable. Only the idle Play screen can
 /// promote a completed check to an install. Never switch the user's client.
 pub(super) struct Auto {
     job: Job,
@@ -132,14 +133,23 @@ pub(super) struct Auto {
 
 impl Auto {
     pub(super) fn start() -> Option<Self> {
-        if !ma_update::configured() {
+        if !ma_update::signed_updates_available() {
             return None;
         }
         let job = Job::start("Checking for MA Client updates…", |control| {
-            if !ma_update::auto_update()? || ma_update::current(control)?.is_none() {
+            let mode = ma_update::update_mode()?;
+            if mode == UpdateMode::Manual || ma_update::current(control)?.is_none() {
                 return Ok(Outcome::Skip);
             }
-            Ok(Outcome::Checked(Box::new(ma_update::check(control)?)))
+            let plan = ma_update::check(control)?;
+            if !plan.can_auto_update() || ma_update::update_mode()? != mode {
+                return Ok(Outcome::Skip);
+            }
+            Ok(match mode {
+                UpdateMode::Manual => Outcome::Skip,
+                UpdateMode::Notify => Outcome::Notice(plan.release().to_owned()),
+                UpdateMode::Automatic => Outcome::Checked(Box::new(plan)),
+            })
         })
         .ok()?;
         Some(Self {
@@ -154,6 +164,7 @@ impl Auto {
         ctx: &egui::Context,
         idle: bool,
         selected: Option<&mut Option<PathBuf>>,
+        message: &mut Option<String>,
     ) -> bool {
         if !self.installing && !idle {
             return true;
@@ -161,6 +172,15 @@ impl Auto {
         let Some(result) = self.job.poll(ctx) else {
             return false;
         };
+        if let Ok(Outcome::Notice(version)) = &result {
+            let text = format!(
+                "MA Client {version} is available. Open MA Client and check for updates to review it."
+            );
+            match message {
+                Some(current) => current.push_str(&format!("\n{text}")),
+                None => *message = Some(text),
+            }
+        }
         if let Ok(Outcome::Selected(path)) = &result
             && let Some(current) = selected
         {
@@ -170,11 +190,7 @@ impl Auto {
             && !plan.is_current()
             && plan.can_auto_update()
             && let Ok(job) = Job::start("Updating MA Client…", move |control| {
-                ensure!(
-                    ma_update::auto_update()? && ma_update::current(control)?.is_some(),
-                    "Automatic MA Client update no longer enabled"
-                );
-                ma_update::install(&plan, control).map(Outcome::Selected)
+                ma_update::install_automatic(&plan, control).map(Outcome::Selected)
             })
         {
             self.installing = true;
@@ -323,25 +339,32 @@ impl Dialog {
             if select {
                 return Action::Select(path.clone(), true);
             }
-            if let Some(mut enabled) = local.automatic
-                && (ma_update::signed_updates_available() || enabled)
-            {
-                if ui
-                    .checkbox(
-                        &mut enabled,
-                        "Automatically install signed stable updates on startup",
-                    )
-                    .changed()
-                {
-                    match ma_update::set_auto_update(enabled) {
-                        Ok(()) => {
-                            local.automatic = Some(enabled);
-                            self.error = None;
+            if let Some(mut mode) = local.mode {
+                let signed = ma_update::signed_updates_available();
+                if signed || mode != UpdateMode::Manual {
+                    ui.label("Signed updates on startup");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.radio_value(&mut mode, UpdateMode::Manual, "Manual checks only");
+                        ui.add_enabled_ui(signed, |ui| {
+                            ui.radio_value(&mut mode, UpdateMode::Notify, "Notify only");
+                            ui.radio_value(
+                                &mut mode,
+                                UpdateMode::Automatic,
+                                "Install automatically",
+                            );
+                        });
+                    });
+                    if Some(mode) != local.mode {
+                        match ma_update::set_update_mode(mode) {
+                            Ok(()) => {
+                                local.mode = Some(mode);
+                                self.error = None;
+                            }
+                            Err(error) => self.error = Some(format!("{error:#}")),
                         }
-                        Err(error) => self.error = Some(format!("{error:#}")),
                     }
                 }
-            } else if local.automatic.is_none() {
+            } else {
                 ui.colored_label(GOLD, "Could not read automatic update preferences.");
             }
             ui.separator();
@@ -404,7 +427,7 @@ impl Dialog {
                 Ok(Outcome::Local(local)) => self.local = Some(local),
                 Ok(Outcome::Checked(plan)) => self.plan = Some(plan),
                 Ok(Outcome::Selected(path)) => return Action::Select(path, true),
-                Ok(Outcome::Skip) => (),
+                Ok(Outcome::Skip | Outcome::Notice(_)) => (),
                 Err(_) if cancelled => self.error = Some("Operation cancelled.".into()),
                 Err(error) => self.error = Some(format!("{error:#}")),
             }
@@ -453,7 +476,7 @@ mod tests {
             local: Some(Local {
                 current: Some((asset("1.0.1"), "synthetic-client.exe".into())),
                 previous: Some(asset("1.0.0")),
-                automatic: Some(false),
+                mode: Some(UpdateMode::Manual),
             }),
             ..Default::default()
         }
@@ -548,6 +571,31 @@ mod tests {
             job.result.recv_timeout(Duration::from_secs(2))??,
             Outcome::Skip
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn notification_keeps_installed_selection_and_never_starts_work() -> Result<()> {
+        let mut s = Session {
+            managed_client: true,
+            native: Some("installed.exe".into()),
+            message: Some("Earlier notice".into()),
+            automatic: Some(Auto {
+                job: Job::start("test", |_| Ok(Outcome::Notice("1.2.3".into())))?,
+                installing: false,
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while s.automatic.is_some() {
+            frame(&mut s, &ctx, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+            assert!(!s.installing_client() && !s.active());
+        }
+        assert_eq!(s.native, Some("installed.exe".into()));
+        let message = s.message.unwrap();
+        assert!(message.contains("Earlier notice") && message.contains("1.2.3"));
         Ok(())
     }
 
