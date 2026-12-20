@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Offline consistency check for an isolated, quiescent release directory.
+
+Run --record only on the trusted, tested build. Retain stdout as exact UTF-8/LF
+JSON outside the draft and independently protect its SHA-256. At draft or public
+download verification, repeat the expected identity arguments and supply
+--provenance FILE --provenance-sha256 PIN. Never derive the expected identity
+or pin from the download. This does not authenticate Git history, a runner,
+signatures, or attestations. No executable is launched.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+WINDOWS = "x86_64-pc-windows-msvc"
+LINUX = "x86_64-unknown-linux-gnu"
+COMPANIONS = ("LICENSE", "SHA256SUMS", "SOURCE_COMMIT", "THIRD-PARTY-NOTICES.md")
+NUMBER = r"(?:0|[1-9][0-9]*)"
+VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-rc\.{NUMBER})?"
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def check_path(path, *, directory=False):
+    for part in (*reversed(path.parents), path):
+        meta = part.lstat()
+        require(not stat.S_ISLNK(meta.st_mode) and
+                not getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                f"linked path: {part}")
+        if part != path or directory:
+            require(stat.S_ISDIR(meta.st_mode), f"expected a directory: {part}")
+        else:
+            require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_size > 0,
+                    f"expected nonempty regular file without hard links: {part}")
+    return meta
+
+
+def check_header(stream, target):
+    # Catch a packaging mix-up even during --record. Never execute these files.
+    head = stream.read(64)
+    if target == WINDOWS:
+        offset = int.from_bytes(head[60:64], "little")
+        require(head[:2] == b"MZ" and offset >= 64, "invalid DOS header")
+        stream.seek(offset)
+        pe = stream.read(26)
+        flags = int.from_bytes(pe[22:24], "little")
+        require(pe[:6] == b"PE\0\0\x64\x86" and pe[24:] == b"\x0b\x02"
+                and flags & 2 and not flags & 0x2000, "expected x64 PE32+ executable")
+    else:
+        require(len(head) == 64 and head[:7] == b"\x7fELF\x02\x01\x01"
+                and head[16:18] in (b"\x02\0", b"\x03\0") and head[18:20] == b"\x3e\0",
+                "expected x86-64 ELF executable or PIE")
+    stream.seek(0)
+
+
+def inspect(path, target=None, *, capture=False):
+    meta = check_path(path)
+    digest = hashlib.sha256()
+    data = bytearray()
+    with path.open("rb") as stream:
+        require(os.path.samestat(meta, os.fstat(stream.fileno())), "file replaced before read")
+        if target:
+            check_header(stream, target)
+        if capture:
+            data = stream.read(16385)
+            require(len(data) <= 16384, f"oversized metadata: {path.name}")
+            digest.update(data)
+        else:
+            while block := stream.read(1024 * 1024):
+                digest.update(block)
+        after = check_path(path)
+        require(os.path.samestat(meta, after) and meta.st_size == stream.tell() == after.st_size
+                and meta.st_mtime_ns == after.st_mtime_ns, f"changed file: {path.name}")
+    row = {"name": path.name, "size": meta.st_size, "sha256": digest.hexdigest()}
+    if target:
+        row["target"] = target
+    return row, data
+
+
+def check_sums(raw, assets, files):
+    expected = {r["name"]: r["sha256"] for r in assets + files if r["name"] != "SHA256SUMS"}
+    entries = raw.decode("ascii").split("\n")
+    require(entries.pop() == "", "SHA256SUMS must end in LF")
+    for line in entries:
+        digest, _, name = line.partition("  ")
+        require(expected.pop(name, None) == digest, f"bad or duplicate checksum: {name!r}")
+    require(not any(row["name"] in expected for row in assets), "missing executable checksum")
+
+
+def snapshot(args):
+    require(re.fullmatch(VERSION, args.version) and args.tag == "v" + args.version,
+            "invalid version or mismatched tag")
+    require(re.fullmatch("[0-9a-f]{40}", args.commit), "expected full lowercase commit")
+    require(re.fullmatch("[1-9][0-9]*", args.run_id), "invalid run ID")
+    require(len(set(args.target)) == len(args.target), "duplicate target")
+    binaries = {f"{args.product}-{args.tag}-{target}" + (".exe" if target == WINDOWS else ""):
+                target for target in sorted(args.target)}
+    root = args.directory.absolute()
+    check_path(root, directory=True)
+    names = set(binaries).union(COMPANIONS)
+    require({p.name for p in root.iterdir()} == names, "unexpected or missing draft assets")
+
+    files = []
+    for name in COMPANIONS:
+        row, data = inspect(root / name, capture=name in ("SOURCE_COMMIT", "SHA256SUMS"))
+        files.append(row)
+        if name == "SOURCE_COMMIT":
+            require(data == (args.commit + "\n").encode(), "SOURCE_COMMIT mismatch")
+        if name == "SHA256SUMS":
+            sums = data
+    assets = [inspect(root / name, target)[0] for name, target in binaries.items()]
+    check_sums(sums, assets, files)
+    record = {
+        "schema": 1, "repository": f"eq-p99-tools/{args.product}",
+        "workflow": ".github/workflows/release.yml",
+        "tag": args.tag, "version": args.version, "commit": args.commit,
+        "run_id": args.run_id, "assets": assets, "files": files,
+    }
+    return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--product", choices=("eq-launcher", "eq-client"), default="eq-launcher")
+    for option in ("--tag", "--version", "--commit", "--run-id"):
+        parser.add_argument(option, required=True)
+    parser.add_argument("--target", choices=(WINDOWS, LINUX), action="append", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--record", action="store_true", help="emit trusted build record to stdout")
+    mode.add_argument("--provenance", type=Path, help="external canonical JSON from --record")
+    parser.add_argument("--provenance-sha256")
+    args = parser.parse_args()
+    try:
+        if args.record:
+            require(args.provenance_sha256 is None, "unexpected provenance pin while recording")
+            sys.stdout.buffer.write(snapshot(args))
+            return
+        path = args.provenance.absolute()
+        require(not path.is_relative_to(args.directory.absolute()), "provenance must be external")
+        row, trusted = inspect(path, capture=True)
+        require(row["sha256"] == args.provenance_sha256, "missing or incorrect provenance pin")
+        # Exact comparison also rejects duplicates, ambiguous JSON and extra fields.
+        require(trusted == snapshot(args), "assets or release identity differ from trusted build")
+        print("Draft matches the pinned build record.")
+    except (ValueError, OSError) as exc:
+        parser.exit(1, f"Release check failed: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
