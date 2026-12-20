@@ -1,1 +1,257 @@
-//! Synthetic checks only.
+//! Disposable local repositories. No production keys or network requests.
+use super::*;
+use crate::trust::sha256;
+use ring::{
+    rand::SystemRandom,
+    signature::{Ed25519KeyPair, KeyPair},
+};
+use serde_json::{Value, json};
+use std::sync::atomic::AtomicBool;
+
+fn control() -> Control<'static> {
+    static CANCEL: AtomicBool = AtomicBool::new(false);
+    Control {
+        cancel: &CANCEL,
+        progress: &|_, _| {},
+    }
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    signer: Ed25519KeyPair,
+    key: TrustedKey<'static>,
+}
+
+impl Fixture {
+    fn new(id: &'static str) -> Result<Self> {
+        let private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let signer = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
+        let key = TrustedKey {
+            id,
+            public_key: signer.public_key().as_ref().try_into()?,
+        };
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("remote"))?;
+        Ok(Self { dir, signer, key })
+    }
+    fn repo(&self) -> Repository<'_> {
+        Repository {
+            directory: self.dir.path().join("cache"),
+            source: Source::Local(self.dir.path().join("remote")),
+            keys: std::slice::from_ref(&self.key),
+            minimum: 1,
+            now: || Ok(1000),
+        }
+    }
+
+    fn write(
+        &self,
+        version: u64,
+        modify: impl FnOnce(&mut Value, &mut Value, &mut Value),
+    ) -> Result<()> {
+        let file = json!({"path":"example.s3d","component":"base","kind":"required","size":4,"sha256":sha256(b"demo")});
+        let mut manifest = json!({"schema":1,"revision":format!("test-{version}"),"generation":"titanium",
+            "profiles":[{"id":"classic","server":"eqemu","executable":"native","components":["base"]}],
+            "components":[{"id":"base"}],"files":[file]});
+        let mut catalog = json!({"schema":1,"layers":[{
+            "id":"base","version":"r1","torrent":"base.torrent","sha256":sha256(b"mock"),
+            "infohash":"a".repeat(40),"files":[file]}]});
+        let mut index = json!({"schema":1,"version":version,"key_id":self.key.id,
+            "channel":"stable","issued_at":900,"expires_at":1100});
+        modify(&mut index, &mut manifest, &mut catalog);
+        // Include noncanonical formatting: cache reuse must preserve exact bytes.
+        let manifest = format!("{}\r\n", serde_json::to_string_pretty(&manifest)?);
+        let catalog = serde_json::to_vec(&catalog)?;
+        index["manifest_sha256"] = sha256(manifest.as_bytes()).into();
+        index["catalog_sha256"] = sha256(&catalog).into();
+        let index = serde_json::to_vec(&index)?;
+        let root = self.dir.path().join("remote");
+        fs::write(root.join("index.json"), &index)?;
+        fs::write(root.join("index.sig"), self.signer.sign(&index).as_ref())?;
+        fs::write(root.join("manifest.json"), manifest)?;
+        fs::write(root.join("catalog.json"), catalog)?;
+        Ok(())
+    }
+
+    fn publish(&self, version: u64) -> Result<()> {
+        self.write(version, |_, _, _| {})
+    }
+}
+
+fn refresh(repo: &Repository<'_>) -> Result<Release> {
+    repo.refresh(&control(), || Ok(Settings::default()))
+}
+
+#[test]
+fn fresh_offline_and_superseded_scans_are_distinct() -> Result<()> {
+    let f = Fixture::new("old")?;
+    let repo = f.repo();
+    assert!(
+        repo.offline(&control())
+            .unwrap_err()
+            .to_string()
+            .contains("first scan")
+    );
+    assert!(refresh(&repo).unwrap_err().to_string().contains("retry"));
+    assert!(!repo.directory.exists());
+    f.publish(1)?;
+    let first = refresh(&repo)?;
+    assert!(!first.is_cached());
+    assert_eq!(first.revision(), "test-1");
+    assert_eq!(first.catalog_sha256(), sha256(first.catalog()));
+    let selected = manifest::resolve(first.manifest(), "classic", &[])?;
+    let offline = repo.offline(&control())?;
+    assert!(offline.is_cached() && offline.warning().unwrap().contains("Offline"));
+    assert_eq!(first.manifest(), offline.manifest());
+    assert!(first.manifest().ends_with(b"\r\n"));
+    repo.recheck(&first, &control())?;
+    f.publish(2)?;
+    let next = refresh(&repo)?;
+    assert_eq!(next.version(), 2);
+    assert_eq!(selected.revision, "test-1");
+    assert!(repo.recheck(&first, &control()).is_err());
+    repo.recheck(&next, &control())?;
+    fs::remove_file(f.dir.path().join("remote/index.json"))?;
+    assert!(refresh(&repo)?.is_cached());
+    Ok(())
+}
+
+#[test]
+fn bad_updates_leave_the_verified_record_unchanged() -> Result<()> {
+    let f = Fixture::new("signer")?;
+    let repo = f.repo();
+    f.publish(3)?;
+    let current = refresh(&repo)?;
+    let saved = fs::read(repo.path())?;
+    let rejected = || -> Result<()> {
+        assert!(repo.update(Settings::default(), &control()).is_err());
+        let fallback = refresh(&repo)?;
+        assert!(fallback.is_cached());
+        assert!(fallback.warning().unwrap().contains("failed"));
+        assert_eq!(fallback.manifest(), current.manifest());
+        assert_eq!(fs::read(repo.path())?, saved);
+        repo.recheck(&current, &control())
+    };
+    for (name, bytes) in [
+        ("index.sig", vec![0; 64]),
+        ("index.json", b"{".to_vec()),
+        ("manifest.json", b"{}".to_vec()),
+        ("catalog.json", b"{}".to_vec()),
+        ("index.json", vec![0; MAX_INDEX_BYTES + 1]),
+    ] {
+        f.publish(4)?;
+        fs::write(f.dir.path().join("remote").join(name), bytes)?;
+        rejected()?;
+    }
+    f.publish(2)?;
+    rejected()?;
+    f.write(3, |i, _, _| i["expires_at"] = 1200.into())?;
+    rejected()?;
+    for field in ["schema", "expires_at", "issued_at"] {
+        f.write(4, |i, _, _| {
+            i[field] = if field == "issued_at" {
+                1001.into()
+            } else {
+                2.into()
+            }
+        })?;
+        rejected()?;
+    }
+    f.write(4, |_, m, _| m["schema"] = 2.into())?;
+    rejected()?;
+    f.write(4, |_, m, _| m["profiles"][0]["server"] = "takp".into())?;
+    rejected()?;
+    f.write(4, |_, _, c| c["schema"] = 0.into())?;
+    rejected()?;
+    f.write(4, |_, _, c| {
+        c["layers"][0]["files"][0]["sha256"] = sha256(b"evil").into()
+    })?;
+    rejected()?;
+    f.write(4, |_, m, c| {
+        m["files"][0]["path"] = "launcher.exe".into();
+        c["layers"][0]["files"][0]["path"] = "launcher.exe".into();
+    })?;
+    rejected()?;
+    Ok(())
+}
+
+#[test]
+fn retired_keys_and_version_floor_do_not_reset_rollback_protection() -> Result<()> {
+    let old = Fixture::new("old")?;
+    let next = Fixture::new("next")?;
+    old.publish(4)?;
+    let first = refresh(&old.repo())?;
+    let mut rotated = next.repo();
+    rotated.directory = old.repo().directory;
+    assert!(rotated.offline(&control()).is_err());
+    assert!(rotated.recheck(&first, &control()).is_err());
+    next.publish(3)?;
+    assert!(refresh(&rotated).is_err());
+    let overlap = [old.key, next.key];
+    rotated.keys = &overlap;
+    assert!(rotated.offline(&control())?.is_cached());
+    next.publish(5)?;
+    let fresh = refresh(&rotated)?;
+    assert_eq!(fresh.version(), 5);
+    rotated.keys = std::slice::from_ref(&next.key);
+    rotated.recheck(&fresh, &control())?;
+    rotated.minimum = 6;
+    assert!(refresh(&rotated).is_err());
+    assert!(rotated.recheck(&fresh, &control()).is_err());
+    next.publish(6)?;
+    assert_eq!(refresh(&rotated)?.version(), 6);
+    rotated.now = || Ok(1100);
+    assert!(rotated.offline(&control()).is_err());
+    assert!(refresh(&rotated).is_err());
+    Ok(())
+}
+
+#[test]
+fn cancellation_space_loss_and_concurrent_writer_preserve_checkpoint() -> Result<()> {
+    let f = Fixture::new("first")?;
+    let repo = f.repo();
+    f.publish(1)?;
+    refresh(&repo)?;
+    let saved = fs::read(repo.path())?;
+    f.publish(2)?;
+    let stop = AtomicBool::new(false);
+    let c = Control {
+        cancel: &stop,
+        progress: &|done, _| {
+            if done == 4 {
+                stop.store(true, Ordering::Relaxed)
+            }
+        },
+    };
+    assert!(repo.refresh(&c, || Ok(Settings::default())).is_err());
+    assert!(stop.load(Ordering::Relaxed));
+    let blocked = space::with_available(&[u64::MAX, 0], || refresh(&repo))?;
+    assert!(blocked.is_cached());
+    assert!(blocked.warning().unwrap().contains("shortfall"));
+    let _lock = writer_lock(&repo.directory)?;
+    assert!(refresh(&repo)?.is_cached());
+    assert_eq!(fs::read(repo.path())?, saved);
+    Ok(())
+}
+
+#[test]
+fn a_broken_or_linked_cache_is_never_accepted_as_first_use() -> Result<()> {
+    let f = Fixture::new("signer")?;
+    let repo = f.repo();
+    f.publish(7)?;
+    refresh(&repo)?;
+    let alias = f.dir.path().join("alias");
+    fs::hard_link(repo.path(), &alias)?;
+    assert!(refresh(&repo).is_err());
+    fs::remove_file(alias)?;
+    let mut raw: Value = serde_json::from_slice(&fs::read(repo.path())?)?;
+    raw["signature"][0] = ((raw["signature"][0].as_u64().unwrap() + 1) % 256).into();
+    fs::write(repo.path(), serde_json::to_vec(&raw)?)?;
+    assert!(repo.offline(&control()).is_err());
+    f.publish(6)?;
+    assert!(refresh(&repo).is_err());
+    raw["checkpoint"]["version"] = 1.into();
+    fs::write(repo.path(), serde_json::to_vec(&raw)?)?;
+    assert!(refresh(&repo).is_err());
+    Ok(())
+}
