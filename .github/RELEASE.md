@@ -39,10 +39,39 @@ for file in eq-launcher-*; do
 done
 ```
 
-The Windows build is unsigned. The Mac bundle is ad hoc signed and
-unnotarized. Test native installation and launch on clean machines before
-approving publication. GitHub build provenance does not supply a platform
-code-signing certificate.
+Windows builds are unsigned. Mac previews use ad hoc signatures by default.
+The release notes record the signing choice. Test installation and launch
+on clean machines before approving publication. GitHub provenance identifies
+the build and its source. Apple signing verifies the developer's identity.
+
+## Mac signing and notarization
+
+For a signed DMG, select **Sign with Developer ID and notarize the DMG
+with Apple**. Leave the draft option off for a rehearsal. Review the exact
+commit, workflow, signing scripts and source builds before approving the
+`macos-signing` deployment. Keep the `macos-preview` environment empty.
+
+Configure `macos-signing` in each participating repository. Limit deployments
+to the selected branch `main` and require a trusted reviewer. Keep the signing
+material in this environment only. Anyone able to change the signing job
+and authorize deployment can use the identity across all of its apps.
+
+| Environment secret | Value |
+| --- | --- |
+| `MACOS_CERTIFICATE_P12_BASE64` | Single-line Base64 of the password-protected Developer ID Application identity, including its private key |
+| `MACOS_CERTIFICATE_PASSWORD` | Password for the PKCS#12 file |
+| `APPLE_API_KEY_P8_BASE64` | Single-line Base64 of the App Store Connect team API private key |
+
+Set the environment variables `APPLE_TEAM_ID`, `APPLE_API_KEY_ID` and
+`APPLE_API_ISSUER_ID` to the developer team ID, API key ID and issuer UUID.
+Retain an encrypted backup of the identity and API key outside GitHub. Use
+the [Apple certificate instructions](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/)
+and [team API key instructions](https://developer.apple.com/help/app-store-connect/get-started/app-store-connect-api/).
+
+The macOS job imports the identity into a temporary keychain, signs both
+architectures with hardened runtime, signs the DMG, submits it to Apple,
+staples the accepted ticket and checks Gatekeeper. Missing inputs or failed
+checks stop the signed run. Only the tested final DMG is attested.
 
 ## Stable data and offline startup
 

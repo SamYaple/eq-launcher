@@ -33,7 +33,8 @@ graphical session and OpenGL. If FUSE is unavailable, try the launcher's
 needs its own runtime support. On macOS the launcher searches Wine Stable
 under Applications and the usual Homebrew locations. Gaming through Wine,
 physical optical drives and public login require separate acceptance tests.
-The Mac beta has an ad hoc signature and no Apple notarization.
+Check the release notes for Mac signing status. Ad hoc previews lack
+Apple notarization and may be blocked by Gatekeeper.
 
 See [release verification](.github/RELEASE.md) and the [MIT license](LICENSE).
 

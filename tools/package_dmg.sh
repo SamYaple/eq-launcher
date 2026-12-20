@@ -1,11 +1,23 @@
 #!/bin/bash
-# Run on a native Apple Silicon runner. An ad hoc signature seals the bundle
-# for local integrity checks. It provides no Developer ID or notarization.
+# Run on a native Apple Silicon runner. Only SIGN_MACOS=true requests
+# Developer ID signing and notarization. Local builds default to ad hoc.
+set +x
 set -euo pipefail
+export -n MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD APPLE_API_KEY_P8_BASE64
+export -n APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_TEAM_ID
 die() { echo "package_dmg: $*" >&2; exit 1; }
 
 [[ $# == 3 ]] || die "Usage: $0 arm64-bin x86_64-bin /absolute/output.dmg"
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die "Requires Apple Silicon macOS"
+tools=$(cd "$(dirname "$0")" && pwd -P)
+case ${SIGN_MACOS-false} in
+    true)
+        source "$tools/macos/signing.sh"
+        require_signing_inputs
+        ;;
+    false) SIGN_MACOS=false ;;
+    *) die "SIGN_MACOS must be true or false" ;;
+esac
 : "${EQ_LAUNCHER_COMMIT:?Set EQ_LAUNCHER_COMMIT to the build commit}"
 : "${NOTICES:?Set NOTICES to the distribution notices directory}"
 [[ $EQ_LAUNCHER_COMMIT =~ ^[0-9a-f]{40}$ ]] || die "Invalid build commit"
@@ -23,7 +35,6 @@ notices=$(cd "$NOTICES" && pwd -P)
 [[ -n $(find "$notices" -type f -size +0c -print) ]] || die "Empty notices"
 [[ -z $(find "$notices" ! -type f ! -type d -print) ]] || die "Refusing links or special files in notices"
 
-tools=$(cd "$(dirname "$0")" && pwd -P)
 version=$(awk -F'"' '
     /^\[/ { package_section = ($0 == "[workspace.package]") }
     package_section && /^version *= *"/ { print $2 }
@@ -81,12 +92,19 @@ otool -arch all -L "$binary" | awk '
     }
     END { exit bad }
 '
-codesign --force --sign - --timestamp=none "$app"
-codesign --verify --strict --all-architectures "$app"
-
 image=$work/launcher.dmg
-hdiutil create -quiet -volname "EQ Launcher" -srcfolder "$work/volume" -fs HFS+ -format UDZO "$image"
-codesign --sign - --timestamp=none "$image"
+make_image() {
+    hdiutil create -quiet -volname "EQ Launcher" -srcfolder "$work/volume" -fs HFS+ -format UDZO "$image"
+}
+if [[ $SIGN_MACOS == true ]]; then
+    sign_and_notarize "$app" "$image"
+else
+    codesign --force --sign - --timestamp=none "$app"
+    codesign --verify --strict --all-architectures "$app"
+    make_image
+    codesign --sign - --timestamp=none "$image"
+fi
+unset MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD APPLE_API_KEY_P8_BASE64
 codesign --verify "$image"
 hdiutil verify "$image"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$image"
@@ -95,12 +113,21 @@ copy="$mount/EQ Launcher.app"
 exe="$copy/Contents/MacOS/eq-launcher"
 [[ -x $exe && $(readlink "$mount/Applications") == /Applications ]] || die "Incomplete mounted image"
 codesign --verify --strict --all-architectures "$copy"
+if [[ $SIGN_MACOS == true ]]; then
+    verify_developer_id "$copy"
+    spctl --assess --type execute --verbose=4 "$copy"
+fi
 lipo "$exe" -verify_arch arm64 x86_64
 cmp "$binary" "$exe"
 diff -r "$notices" "$copy/Contents/Resources/Notices"
 expected="eq-launcher $version (git $EQ_LAUNCHER_COMMIT, aarch64-apple-darwin)"
 xcrun swift "$tools/macos/smoke.swift" "$exe" "$expected" "$work/home"
-hdiutil detach "$mount"
+# The GUI or Spotlight may briefly retain a handle after the smoke test.
+for delay in 1 2 4 8 0; do
+    if hdiutil detach "$mount"; then break; fi
+    [[ $delay != 0 ]] || die "Verified disk image remained busy"
+    sleep "$delay"
+done
 attached=0
 
 # Publish only a verified image. The temporary directory is on the same volume.

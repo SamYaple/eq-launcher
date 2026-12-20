@@ -6,7 +6,7 @@ First desktop release candidate for acceptance testing. Use a spare game folder 
 | --- | --- |
 | Windows x64 ZIP | Extract the ZIP and open `eq-launcher.exe`. The executable is unsigned. |
 | Linux x64 AppImage | On Ubuntu 22.04 or a compatible system, mark the AppImage executable and run it. If FUSE is unavailable, try `--appimage-extract-and-run`. |
-| macOS universal DMG | For Intel and Apple silicon. Mount the image and copy EQ Launcher to Applications. The app is ad hoc signed, without Apple notarization. Gatekeeper may block it. |
+| macOS universal DMG | For Intel and Apple silicon. Mount the image and copy EQ Launcher to Applications. MAC_SIGNING_HERE |
 
 ### What to try
 
