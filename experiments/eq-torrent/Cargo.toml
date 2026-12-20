@@ -13,6 +13,7 @@ librqbit-core = { version = "=9.1.0", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 
 [dev-dependencies]
+eq-install = { path = "../../crates/eq-install" }
 sha1 = "0.10"
 tempfile = "3"
 
