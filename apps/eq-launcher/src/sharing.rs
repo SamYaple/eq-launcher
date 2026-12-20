@@ -1,0 +1,347 @@
+//! The checked box is only a draft. A worker requires an affirmative choice
+//! saved for this exact installation and a trusted public repair bundle.
+use crate::{torrents::Bundle, view::*};
+use anyhow::{Result, ensure};
+use eframe::egui::{self, RichText};
+use eq_install::{Control, seeding, transfers};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const CHECKING: usize = usize::MAX;
+
+struct Worker {
+    stop: Arc<AtomicBool>,
+    layers: Arc<AtomicUsize>,
+    task: JoinHandle<Result<()>>,
+}
+
+impl Worker {
+    fn start(file: PathBuf, root: PathBuf, bundle: Bundle) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let layers = Arc::new(AtomicUsize::new(CHECKING));
+        let cancel = stop.clone();
+        let count = layers.clone();
+        let task = thread::Builder::new()
+            .name("eq-seeding".into())
+            .spawn(move || {
+                ensure!(
+                    seeding::load(&file, &root)? == Some(true),
+                    "Seeding permission changed"
+                );
+                let settings = transfers::load(&eq_install::transfer_settings_path()?)?;
+                let control = Control {
+                    cancel: &cancel,
+                    progress: &|_, _| {},
+                };
+                bundle.seed(&root, settings, &control, |n| {
+                    count.store(n, Ordering::Release)
+                })
+            })?;
+        Ok(Self { stop, layers, task })
+    }
+}
+
+impl Drop for Sharing {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub struct Sharing {
+    file: PathBuf,
+    root: PathBuf,
+    bundle: Bundle,
+    enabled: bool,
+    draft: Option<bool>,
+    initial: bool,
+    pending: bool,
+    worker: Option<Worker>,
+    status: String,
+    error: Option<String>,
+    checked: Instant,
+}
+
+impl Sharing {
+    pub fn open(file: &Path, root: &Path, bundle: Bundle, setup: bool) -> Self {
+        let file = file.with_file_name("seeding.json");
+        let saved = seeding::load(&file, root);
+        let initial = setup && matches!(saved, Ok(None));
+        let enabled = matches!(saved, Ok(Some(true)));
+        Self {
+            file,
+            root: root.to_owned(),
+            bundle,
+            enabled,
+            draft: initial.then_some(true),
+            initial,
+            pending: enabled,
+            worker: None,
+            status: "Seeding is off".into(),
+            error: saved
+                .err()
+                .map(|e| format!("Could not read seeding preferences. Sharing is off. {e:#}")),
+            checked: Instant::now(),
+        }
+    }
+
+    pub fn edit(&mut self) {
+        self.initial = false;
+        self.draft = Some(self.enabled);
+    }
+
+    pub fn status(&self) -> &str {
+        self.error.as_deref().unwrap_or(&self.status)
+    }
+
+    pub fn running(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    pub fn stop(&mut self) {
+        self.pending = false;
+        if let Some(worker) = &self.worker {
+            worker.stop.store(true, Ordering::Release);
+            self.status = "Stopping seeding".into();
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        self.stop();
+        self.pending = self.enabled;
+    }
+
+    fn answer(&mut self, save: bool) {
+        let Some(choice) = self.draft.take() else {
+            return;
+        };
+        if !save {
+            return;
+        }
+        if !choice {
+            self.enabled = false;
+            self.stop();
+            self.status = "Seeding is off".into();
+        }
+        match seeding::save(&self.file, &self.root, choice) {
+            Ok(()) => {
+                self.error = None;
+                self.enabled = choice;
+                if choice
+                    && self
+                        .worker
+                        .as_ref()
+                        .is_none_or(|w| w.stop.load(Ordering::Acquire))
+                {
+                    self.pending = true;
+                }
+            }
+            Err(e) => {
+                self.error = Some(format!(
+                    "Could not save this choice. Check your settings folder. {e:#}"
+                ));
+                self.draft = Some(choice);
+            }
+        }
+    }
+
+    pub fn tick(&mut self, ctx: &egui::Context, busy: bool) {
+        if let Some(worker) = &self.worker {
+            let stopping = worker.stop.load(Ordering::Acquire);
+            if worker.task.is_finished() {
+                let task = self.worker.take().unwrap().task;
+                let result = task
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Seeding worker stopped")));
+                if !stopping {
+                    self.status = "No complete, verified layers to share yet.".into();
+                    if let Err(e) = result {
+                        self.error = Some(format!("Seeding stopped. {e:#}"));
+                    }
+                }
+            } else if !stopping {
+                let n = worker.layers.load(Ordering::Acquire);
+                self.status = match n {
+                    CHECKING => "Checking files before sharing".into(),
+                    0 => "No complete, verified layers to share yet.".into(),
+                    1 => "Seeding 1 verified layer".into(),
+                    _ => format!("Seeding {n} verified layers"),
+                };
+                if self.checked.elapsed() >= Duration::from_secs(2) {
+                    self.checked = Instant::now();
+                    if !matches!(seeding::load(&self.file, &self.root), Ok(Some(true))) {
+                        self.enabled = false;
+                        self.stop();
+                        self.status = "Seeding is off".into();
+                        self.draft = None;
+                    }
+                }
+            }
+        }
+        if !busy && self.pending && self.enabled && self.worker.is_none() {
+            self.pending = false;
+            self.error = None;
+            match Worker::start(self.file.clone(), self.root.clone(), self.bundle) {
+                Ok(worker) => {
+                    self.status = "Checking files before sharing".into();
+                    self.worker = Some(worker);
+                }
+                Err(e) => self.error = Some(format!("Cannot start seeding. {e:#}")),
+            }
+        }
+        if self.running() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    pub fn dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut choice) = self.draft else { return };
+        let initial = self.initial;
+        let dialog = egui::Modal::new(egui::Id::new("seeding choice"))
+            .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.set_width(416.);
+                ui.spacing_mut().item_spacing.y = 10.;
+                ui.heading(if initial { "Help other players" } else { "Seeding" });
+                if initial {
+                    ui.label("If you can spare some upload bandwidth, please leave seeding on. You’ll help other players install and repair EverQuest. Thank you!");
+                }
+                ui.checkbox(&mut choice, RichText::new("Allow seeding while the launcher is open").strong().color(MINT));
+                ui.label("Seeding uses your upload bandwidth to share verified game files from this installation. Other peers can see your IP address and which torrents you share.");
+                if initial {
+                    ui.colored_label(MUTED, "To change this later, open More and choose Seeding.");
+                } else {
+                    let path = self.root.display().to_string();
+                    ui.add(egui::Label::new(RichText::new(&path).color(MUTED)).truncate()).on_hover_text(path);
+                    ui.label(&self.status);
+                }
+                if let Some(error) = &self.error {
+                    ui.colored_label(GOLD, error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let cancel = ui.button(if initial { "Not now" } else { "Cancel" });
+                    if cancel.clicked() {
+                        return Some(false);
+                    }
+                    primary(ui, if initial { "Save choice" } else { "Save changes" }, true).then_some(true)
+                }).inner
+            });
+        self.draft = Some(choice);
+        if dialog.should_close() {
+            self.answer(false);
+        } else if dialog.is_top_modal
+            && !dialog.any_popup_open
+            && let Some(save) = dialog.inner
+        {
+            self.answer(save);
+        }
+        if self.draft.is_none() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Launcher, SelectionSource};
+    use std::fs;
+
+    fn app(path: &Path) -> Result<Launcher> {
+        let mut app = Launcher::startup(Ok(path.to_owned()))?;
+        app.enable_torrents(Some(Bundle::test_only()))?;
+        Ok(app)
+    }
+
+    #[test]
+    fn initial_setup_starts_checked_but_waits_for_a_saved_choice() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("preferences/installation.json");
+        let root = dir.path().join("EverQuest");
+        fs::create_dir(&root)?;
+        let mut launcher = app(&file)?;
+        launcher.select_game(&root, SelectionSource::Health)?;
+        let sharing = launcher.sharing.as_mut().unwrap();
+        assert_eq!(sharing.draft, Some(true));
+        sharing.tick(&egui::Context::default(), false);
+        assert!(!sharing.running() && !sharing.enabled && !sharing.file.exists());
+        sharing.answer(false);
+        assert!(!sharing.enabled && !sharing.file.exists());
+        let mut resumed = app(&file)?;
+        let sharing = resumed.sharing.as_mut().unwrap();
+        assert!(!sharing.enabled && !sharing.pending && sharing.draft.is_none());
+        sharing.edit();
+        assert_eq!(sharing.draft, Some(false));
+        sharing.draft = Some(true);
+        sharing.answer(true);
+        assert!(sharing.enabled && sharing.pending);
+        assert_eq!(seeding::load(&sharing.file, &root)?, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_install_decline_is_sticky_and_a_different_folder_is_independent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("preferences/installation.json");
+        let root = dir.path().join("EverQuest");
+        let other = dir.path().join("Another");
+        fs::create_dir(&root)?;
+        fs::create_dir(&other)?;
+        let mut launcher = app(&file)?;
+        launcher.installer_action(crate::install::Action::Installed(root.clone()));
+        let sharing = launcher.sharing.as_mut().unwrap();
+        assert_eq!(sharing.draft, Some(true));
+        sharing.draft = Some(false);
+        sharing.answer(true);
+        assert_eq!(seeding::load(&sharing.file, &root)?, Some(false));
+        let mut launcher = app(&file)?;
+        let sharing = launcher.sharing.as_ref().unwrap();
+        assert!(!sharing.enabled && !sharing.pending && sharing.draft.is_none());
+        launcher.select_game(&other, SelectionSource::Health)?;
+        let sharing = launcher.sharing.as_mut().unwrap();
+        assert_eq!(sharing.draft, Some(true));
+        sharing.answer(true);
+        sharing.answer(false);
+        assert!(sharing.enabled && sharing.pending);
+        let mut resumed = app(&file)?;
+        let sharing = resumed.sharing.as_mut().unwrap();
+        assert!(sharing.enabled && sharing.pending && sharing.draft.is_none());
+        sharing.edit();
+        sharing.draft = Some(false);
+        sharing.answer(true);
+        sharing.refresh();
+        assert!(!sharing.enabled && !sharing.pending);
+        assert_eq!(seeding::load(&sharing.file, &other)?, Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_bundle_and_invalid_preferences_cannot_enable_uploads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("preferences/installation.json");
+        let root = dir.path().join("EverQuest");
+        fs::create_dir(&root)?;
+        let mut launcher = Launcher::startup(Ok(file.clone()))?;
+        launcher.select_game(&root, SelectionSource::Health)?;
+        assert!(launcher.sharing.is_none());
+        let path = file.with_file_name("seeding.json");
+        fs::write(&path, b"invalid")?;
+        launcher.enable_torrents(Some(Bundle::test_only()))?;
+        let sharing = launcher.sharing.as_mut().unwrap();
+        assert!(sharing.error.is_some() && sharing.draft.is_none());
+        sharing.edit();
+        sharing.draft = Some(true);
+        sharing.answer(true);
+        sharing.tick(&egui::Context::default(), false);
+        assert!(sharing.error.is_some() && !sharing.enabled && !sharing.running());
+        assert_eq!(fs::read(&path)?, b"invalid");
+        Ok(())
+    }
+}

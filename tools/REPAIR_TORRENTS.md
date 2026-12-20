@@ -38,8 +38,9 @@ For private tracked builds append `--tracker` to **both** build and verify comma
 It writes the single HTTPS announce URL `https://tracker.p99loginproxy.net/announce`
 outside the info dictionary. Adding the tracker preserves each swarm's infohash
 but changes torrent hashes and the catalog pin. Verify the endpoint before
-distribution. The generator and verifier make no network calls. The embedded
-experiment supports private torrents only and keeps tracker requests disabled.
+distribution. The generator and verifier make no network calls. The private
+test transport connects to loopback peers only. Launcher repair and optional
+seeding use the public format below.
 
 ### Public peer discovery
 

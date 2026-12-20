@@ -19,6 +19,7 @@ mod tests;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Stay,
+    Seeding,
     Files,
     Verify,
     Change,
@@ -450,7 +451,13 @@ impl Session {
         });
     }
 
-    pub fn draw(&mut self, ui: &mut Ui, health: &str, can_verify: bool) -> Action {
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        health: &str,
+        can_verify: bool,
+        seeding: Option<&str>,
+    ) -> Action {
         self.poll(ui.ctx());
         ui.spacing_mut().item_spacing.y = 11.;
         let idle = !self.active()
@@ -479,10 +486,20 @@ impl Session {
             ui.horizontal(|ui| {
                 ui.heading("Play EverQuest");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    more_menu(ui, can_navigate, |ui| {
-                        if ui.button("Files & packs").clicked() {
+                    let can_share = seeding.is_some() && (can_navigate || self.active());
+                    more_menu(ui, can_navigate || can_share, |ui| {
+                        if can_navigate && ui.button("Files & packs").clicked() {
                             action = Action::Files;
                             ui.close();
+                        }
+                        if let Some(status) = seeding
+                            && ui.button("Seeding").on_hover_text(status).clicked()
+                        {
+                            action = Action::Seeding;
+                            ui.close();
+                        }
+                        if !can_navigate {
+                            return;
                         }
                         if ui
                             .add_enabled(!self.offline, egui::Button::new("Advanced proxy setup"))
@@ -556,7 +573,7 @@ impl Session {
             self.ready = false;
             return Action::Stay;
         }
-        if can_navigate && action != Action::Stay {
+        if action == Action::Seeding || (can_navigate && action != Action::Stay) {
             return action;
         }
         ui.add_enabled_ui(enabled && !self.proxy_dialog, |ui| {

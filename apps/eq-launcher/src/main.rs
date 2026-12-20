@@ -7,6 +7,7 @@ mod proxy_setup;
 mod review;
 mod server_files;
 mod session;
+mod sharing;
 mod torrents;
 mod view;
 
@@ -376,6 +377,7 @@ struct Launcher {
     install: Option<install::Wizard>,
     catalog: Catalog,
     bundle: Option<torrents::Bundle>,
+    sharing: Option<sharing::Sharing>,
     target: Option<PathBuf>,
     donor: Option<PathBuf>,
     local_repair: bool,
@@ -398,6 +400,7 @@ impl Launcher {
             install: None,
             catalog: Catalog::demo()?,
             bundle: None,
+            sharing: None,
             target: None,
             donor: None,
             local_repair: false,
@@ -418,7 +421,20 @@ impl Launcher {
             self.catalog = source.inventory()?;
         }
         self.bundle = bundle;
+        self.bind_sharing(false);
         Ok(())
+    }
+
+    fn bind_sharing(&mut self, setup: bool) {
+        self.sharing = match (&self.preferences, self.bundle, self.session.visible) {
+            (Some(file), Some(bundle), true) => Some(sharing::Sharing::open(
+                file,
+                self.session.root(),
+                bundle,
+                setup,
+            )),
+            _ => None,
+        };
     }
 
     fn start(&mut self, request: Request) {
@@ -437,6 +453,14 @@ impl Launcher {
         };
         match selection {
             Ok(selection) => {
+                if matches!(
+                    &request,
+                    Request::Apply(_) | Request::ApplyGraphics(_) | Request::ApplyTorrent(_)
+                ) && self.session.root() == target
+                    && let Some(sharing) = &mut self.sharing
+                {
+                    sharing.refresh();
+                }
                 self.review = Some(review::Review::load(
                     review::config_path(),
                     &target,
@@ -837,6 +861,7 @@ impl Launcher {
         } else {
             self.session.resume(root);
         }
+        self.bind_sharing(!matches!(source, SelectionSource::Resume));
         if !matches!(source, SelectionSource::Resume)
             && let Some(file) = &self.preferences
         {
@@ -990,13 +1015,26 @@ impl Launcher {
                 return;
             }
             let health = self.health();
-            let action = self.session.draw(ui, &health, self.can_verify_game());
+            let action = self.session.draw(
+                ui,
+                &health,
+                self.can_verify_game(),
+                self.sharing.as_ref().map(sharing::Sharing::status),
+            );
             if self.session.take_inventory_change() {
                 let root = self.session.root().to_owned();
                 self.set_inventory(&root);
+                if let Some(sharing) = &mut self.sharing {
+                    sharing.refresh();
+                }
             }
             match action {
                 session::Action::Stay => (),
+                session::Action::Seeding => {
+                    if let Some(sharing) = &mut self.sharing {
+                        sharing.edit();
+                    }
+                }
                 session::Action::Files => self.files = true,
                 session::Action::Verify => {
                     // The updater can replace the inventory in this same frame.
@@ -1059,15 +1097,27 @@ impl Launcher {
     fn draw(&mut self, ui: &mut Ui) {
         let was_running = self.job.is_some();
         self.poll();
-        if let Some(job) = &self.job
-            && ui.ctx().input(|input| input.viewport().close_requested())
+        let close = ui.ctx().input(|input| input.viewport().close_requested());
+        if close
+            && (self.job.is_some() || self.sharing.as_ref().is_some_and(sharing::Sharing::running))
         {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            job.cancel();
+            if let Some(job) = &self.job {
+                job.cancel();
+            }
+            if let Some(sharing) = &mut self.sharing {
+                sharing.stop();
+            }
             self.closing = true;
         }
-        if self.closing && self.job.is_none() {
+        if let Some(sharing) = &mut self.sharing {
+            sharing.tick(ui.ctx(), self.job.is_some() || self.closing || close);
+        }
+        if self.closing
+            && self.job.is_none()
+            && !self.sharing.as_ref().is_some_and(sharing::Sharing::running)
+        {
             self.closing = false;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -1132,6 +1182,8 @@ impl Launcher {
             if let Some(approved) = answer {
                 self.answer_confirmation(approved);
             }
+        } else if let Some(sharing) = &mut self.sharing {
+            sharing.dialog(ui.ctx());
         }
     }
 }

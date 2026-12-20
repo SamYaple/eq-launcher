@@ -1628,11 +1628,13 @@ dependencies = [
  "librqbit-bencode",
  "librqbit-core",
  "reqwest",
+ "rustix 1.1.4",
  "serde",
  "sha1",
  "sha2",
  "tempfile",
  "tokio",
+ "winapi-util",
 ]
 
 [[package]]

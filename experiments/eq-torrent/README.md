@@ -1,4 +1,4 @@
-# Torrent metadata checks and download-only repair
+# Torrent repair and optional seeding
 
 This Rust crate offers a public download path after explicit approval and
 a separate private mode restricted to loopback. Tests use disposable directories and
@@ -80,6 +80,19 @@ The worker never applies on its own. Dropping the result discards the stage.
 Get a new preview after failure or cancellation because the staging parent
 may now exist. Keep the private tree free of concurrent modifications.
 
+## Optional seeding
+
+Call `Release::seed_public` on a separate worker only after confirming the
+saved choice for this installation. The worker accepts public metadata with
+the project tracker. It verifies complete layers against the catalog and
+checks torrent pieces before serving. A read-only storage backend rechecks
+16 KiB blocks against hashes from the initial SHA-256 scan. Changed data
+causes an error and stops sharing. The worker never writes to the installation.
+The connection limit is split across eligible layers in catalog order. Each
+needs at least one connection slot. The listener uses an ephemeral TCP port,
+public discovery and no automated port mapping. Network reachability depends
+on the host firewall and router.
+
 ## Private single-layer transport
 
 - Call `download` on a synchronous worker, once per layer, with a new, empty,
@@ -108,7 +121,8 @@ may now exist. Keep the private tree free of concurrent modifications.
   librqbit's u32 and are rejected. An idle download with no verified progress
   times out after 45 seconds.
 - [librqbit 9.1.0](https://docs.rs/crate/librqbit/9.1.0) is Apache-2.0.
-  Keep its `disable-upload` feature and runtime flag enabled together.
+  Keep its `disable-upload` feature and runtime flag enabled together for
+  every download. Only the seeding session clears the runtime flag.
   Both internal tracker flags, local discovery and the inbound peer listener
   stay disabled in both modes. Private mode also disables DHT, peer exchange
   and metadata serving. BitTorrent handshake and control frames are still

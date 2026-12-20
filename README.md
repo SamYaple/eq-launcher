@@ -61,7 +61,24 @@ the speed measured at your router. Local media extraction is unaffected.
 The torrent connection setting defaults to 50 simultaneous peers. Repair
 previews let you adjust both limits for a single download. The torrent
 engine supports up to 4,294 MB/s and caps larger saved HTTP limits at that
-value. Saving settings never enables uploads.
+value. Saving transfer limits never enables uploads.
+
+### Help other players
+
+On builds with a public repair bundle, choosing an EQ folder or completing
+a new install opens **Help other players**. **Allow seeding while the
+launcher is open** starts checked. Choose **Save choice** to confirm or
+clear the checkbox first to decline. **Not now**, Escape and closing the
+window leave sharing off. Existing installations without a decision stay
+off. Change the choice for the current installation under **More → Seeding**.
+
+Seeding uses upload bandwidth and exposes your IP address and the torrent
+identifiers to the public swarm. Only complete, verified layers from the
+current folder qualify. The launcher checks them in the background, skips
+incomplete or modified layers and rechecks each block it reads for upload.
+It does not change router settings or install a service. Closing the launcher
+stops its seeding session. These settings are independent of any external
+torrent client. The download speed setting does not limit upload speed.
 
 Setup leaves prerequisites, registry configuration, login and game launch
 to separate steps. Server acceptance and compatibility with every client
@@ -174,7 +191,8 @@ the configured MA content selection separately, including optional packs.
 This is a partial check. A pack selection cannot install the game engine.
 The preview runs offline and includes staging space. After confirmation,
 the tracker, DHT and peers can see your IP and requested torrent identifiers.
-The launcher exchanges metadata and peer addresses. It does not upload files.
+The repair downloader exchanges metadata and peer addresses. File uploads
+run only in the separately authorized seeding session.
 It verifies the approved files before copying any into the installation.
 Cancelling during the copy keeps files already added.
 

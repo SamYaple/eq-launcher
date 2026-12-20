@@ -48,6 +48,33 @@ pub struct Preview {
 }
 
 impl Bundle {
+    #[cfg(test)]
+    pub(crate) fn test_only() -> Self {
+        Self {
+            manifest: include_bytes!("../../../manifests/demo.json"),
+            pin: "",
+            files: &[],
+        }
+    }
+
+    pub fn seed(
+        self,
+        root: &Path,
+        settings: Settings,
+        control: &Control<'_>,
+        ready: impl Fn(usize),
+    ) -> Result<()> {
+        let release = self.release(control)?;
+        let source = Source::Bundled(self.files);
+        release.seed_public(
+            root,
+            settings,
+            control,
+            |layer| source.metainfo(layer, settings, control),
+            ready,
+        )
+    }
+
     pub fn inventory(self) -> Result<Catalog> {
         Catalog::load(self.manifest.to_vec(), NAME.into())
     }

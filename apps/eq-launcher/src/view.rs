@@ -200,7 +200,7 @@ pub fn confirm_torrent(
             preview.layers
         ));
         ui.label(display_path(&target.display().to_string()));
-        ui.label("The tracker, DHT and peers can see your IP address and which torrents you request. The launcher exchanges torrent metadata and does not upload game files.");
+        ui.label("The tracker, DHT and peers can see your IP address and which torrents you request. Downloads never upload game files. Seeding is a separate setting under More.");
         if let Some(peer) = preview.peer {
             ui.label(format!("This test build also connects to LAN seed {peer}."));
         }
