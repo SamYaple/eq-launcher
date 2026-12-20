@@ -609,24 +609,25 @@ fn main() {
         fs::remove_file(&observed).unwrap();
 
         let game = root.join("eqgame.exe");
-        if cfg!(windows) {
-            fs::copy(&client, &game).unwrap();
-        } else {
-            fs::write(&game, b"fixture").unwrap();
-        }
-        // The recorder substitutes for Wine on Unix. No real Wine or game
-        // process is needed, even on a host where Wine is installed.
+        fs::write(&game, b"fixture").unwrap();
         let original = prepare(&root, None, None, || Ok(client.clone())).unwrap();
-        assert!(launch(&original).unwrap().wait().unwrap().success());
-        let expected = if cfg!(windows) {
-            "patchme".to_string()
+        if cfg!(windows) {
+            // tests/independent_launch.rs runs the Windows recorder as
+            // eqgame.exe in its own test binary. A short-lived process with
+            // that name can trip concurrent repair tests' real idle checks.
+            assert_eq!(original.executable(), game);
+            assert_eq!(original.args(), [OsString::from("patchme")]);
         } else {
-            format!("{}\npatchme", game.display())
-        };
-        assert_eq!(fs::read_to_string(&observed).unwrap(), expected);
+            // Substitute the recorder for Wine on Unix.
+            assert!(launch(&original).unwrap().wait().unwrap().success());
+            assert_eq!(
+                fs::read_to_string(&observed).unwrap(),
+                format!("{}\npatchme", game.display())
+            );
+            fs::remove_file(&observed).unwrap();
+        }
 
         let stale = prepare(&root, None, None, || Ok(client.clone())).unwrap();
-        fs::remove_file(&observed).unwrap();
         fs::write(game, b"changed").unwrap();
         let error = launch(&stale).unwrap_err();
         assert!(
