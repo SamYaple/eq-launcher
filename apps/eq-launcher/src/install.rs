@@ -323,7 +323,10 @@ impl Wizard {
                     Media::Archive => {
                         ui.colored_label(
                             MUTED,
-                            "Up to 3.38 GiB. Retry in the same folder to resume.",
+                            format!(
+                                "Disc images up to {}. Retry in the same folder to resume.",
+                                capacity(titanium::ZIP_SIZE)
+                            ),
                         )
                         .on_hover_text("Internet Archive · verified Titanium disc images");
                     }
@@ -347,7 +350,7 @@ impl Wizard {
                 ui.colored_label(
                     MUTED,
                     if matches!(self.media, Media::Cds(_)) {
-                        "Insert disc 1 and choose its root folder. Setup will ask for each CD."
+                        "Select the drive with disc 1. Setup will ask for each CD."
                     } else {
                         "Use a matching five-disc set you’re authorized to install."
                     },

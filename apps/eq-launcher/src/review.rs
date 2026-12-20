@@ -223,7 +223,7 @@ impl Review {
                             let mut line = f.path.clone();
                             if let (Some(actual), Some(expected)) = (&f.actual, details) {
                                 line.push_str(&format!(
-                                    "    {} → {} bytes",
+                                    "    {} to {} bytes",
                                     expected.size, actual.size
                                 ));
                             }

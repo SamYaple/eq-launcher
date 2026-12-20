@@ -308,7 +308,7 @@ fn preview_one(
         Source::Donor(entry) => format!("cache donor {}", entry.path),
     };
     plan.changes.push(format!(
-        "{} — {} → {} ({backup} at {original_path}, {source} at {desired_path})",
+        "{} — {} to {} ({backup} at {original_path}, {source} at {desired_path})",
         stock.path, before.component, desired.component
     ));
     plan.switches.push(Switch {
