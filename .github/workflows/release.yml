@@ -19,12 +19,14 @@ jobs:
     permissions:
       actions: read
       contents: read
-    uses: eq-p99-tools/release-workflows/.github/workflows/validate.yml@ff2ff61636d8fcbfac66ff233778c2315842087b
+    uses: eq-p99-tools/release-workflows/.github/workflows/validate.yml@698de043d611160ec7d9bcbc06d99c792ffc7acf
     with:
       app: launcher
 
   build:
     needs: source
+    outputs:
+      unsigned-sha256: ${{ steps.windows.outputs.sha256 }}
     strategy:
       fail-fast: false
       matrix:
@@ -78,11 +80,26 @@ jobs:
           echo "$actual"
           test "$actual" = "eq-launcher ${TAG#v} (git $GITHUB_SHA, $TARGET)"
       - if: runner.os == 'Windows'
-        name: Package Windows ZIP
+        name: Record the smoke-tested Windows executable
+        id: windows
+        shell: pwsh
         run: |
-          cp -R notices/. bin/
-          python -I -m zipfile -c "out/eq-launcher-$TAG-windows-x64.zip" bin/*
-          python -I -m zipfile -t "out/eq-launcher-$TAG-windows-x64.zip"
+          $hash = (Get-FileHash -LiteralPath bin/eq-launcher.exe -Algorithm SHA256).Hash
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: unsigned-launcher-windows
+          path: bin/eq-launcher.exe
+          if-no-files-found: error
+          retention-days: 3
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: launcher-windows-notices
+          path: notices/
+          if-no-files-found: error
+          retention-days: 3
       - if: runner.os == 'Linux'
         name: Package and test AppImage
         run: |
@@ -97,11 +114,119 @@ jobs:
             notices/
           if-no-files-found: error
           retention-days: 3
-      - if: runner.os != 'macOS'
+      - if: runner.os == 'Linux'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: package-${{ runner.os }}
           path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-windows:
+    needs: build
+    runs-on: windows-2025
+    environment: windows-signing
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      signed-sha256: ${{ steps.signed.outputs.sha256 }}
+    steps:
+      # No checkout, build tools or executable smoke tests in the signing environment.
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: unsigned-launcher-windows
+          path: ${{ runner.temp }}/unsigned
+      - name: Match the smoke-tested executable
+        shell: pwsh
+        env:
+          EXPECTED: ${{ needs.build.outputs.unsigned-sha256 }}
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'unsigned/eq-launcher.exe'
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if ($hash -cne $env:EXPECTED) { throw 'Unsigned executable changed' }
+      - name: Sign the Windows executable
+        uses: eq-p99-tools/release-workflows/actions/sign-windows@698de043d611160ec7d9bcbc06d99c792ffc7acf
+        with:
+          path: ${{ runner.temp }}/unsigned/eq-launcher.exe
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+      - name: Record the signed digest
+        id: signed
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'unsigned/eq-launcher.exe'
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "Signed Windows launcher SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: signed-launcher-windows
+          path: ${{ runner.temp }}/unsigned/eq-launcher.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  package-windows:
+    needs: sign-windows
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: signed-launcher-windows
+          path: signed
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: launcher-windows-notices
+          path: notices
+      - name: Verify Authenticode and timestamp
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature -LiteralPath signed/eq-launcher.exe
+          if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate) {
+            throw 'Expected a valid timestamped Windows signature'
+          }
+      - name: Package the exact signed executable and notices
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.sign-windows.outputs.signed-sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir out
+          python -I - <<'PY'
+          import hashlib, os, zipfile
+          from pathlib import Path
+
+          exe = 'eq-launcher.exe'
+          members = {exe: Path('signed') / exe}
+          for name in ['SOURCE_COMMIT', 'DEPENDENCIES.txt', 'LICENSE', 'README.md', 'THIRD-PARTY-NOTICES.md']:
+              members[name] = Path('notices') / name
+          target = Path('out') / f"eq-launcher-{os.environ['TAG']}-windows-x64.zip"
+          with zipfile.ZipFile(target, 'x', zipfile.ZIP_DEFLATED, allowZip64=False) as archive:
+              for name, path in members.items():
+                  if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                      raise SystemExit(f"Missing or invalid {name}")
+                  archive.write(path, name)
+          with zipfile.ZipFile(target) as archive:
+              if archive.namelist() != list(members) or archive.testzip() is not None:
+                  raise SystemExit("Invalid Windows ZIP")
+              if archive.read('SOURCE_COMMIT') != (os.environ['GITHUB_SHA'] + '\n').encode():
+                  raise SystemExit("Incorrect Windows source commit")
+              if hashlib.sha256(archive.read(exe)).hexdigest().upper() != os.environ['EXPECTED']:
+                  raise SystemExit("Signed executable changed")
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: package-Windows
+          path: out/eq-launcher-${{ env.TAG }}-windows-x64.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -134,7 +259,7 @@ jobs:
           mkdir -p "$PWD/out"
           bash tools/package_dmg.sh prepare "$arm/bin/eq-launcher" "$intel/bin/eq-launcher" "$RUNNER_TEMP/eq-volume"
       - name: Sign, notarize and staple the universal image
-        uses: eq-p99-tools/release-workflows/actions/sign-macos@ff2ff61636d8fcbfac66ff233778c2315842087b
+        uses: eq-p99-tools/release-workflows/actions/sign-macos@698de043d611160ec7d9bcbc06d99c792ffc7acf
         with:
           volume-directory: ${{ runner.temp }}/eq-volume
           app-path: ${{ runner.temp }}/eq-volume/EQ Launcher.app
@@ -160,12 +285,12 @@ jobs:
           retention-days: 7
 
   draft:
-    needs: [source, build, universal]
+    needs: [source, build, package-windows, universal]
     permissions:
       contents: write
       actions: read
       id-token: write
       attestations: write
-    uses: eq-p99-tools/release-workflows/.github/workflows/draft.yml@ff2ff61636d8fcbfac66ff233778c2315842087b
+    uses: eq-p99-tools/release-workflows/.github/workflows/draft.yml@698de043d611160ec7d9bcbc06d99c792ffc7acf
     with:
       app: launcher

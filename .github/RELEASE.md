@@ -43,10 +43,36 @@ for file in eq-launcher-*; do
 done
 ```
 
-Windows builds are unsigned. Tagged Mac builds require signing and notarization.
-The release notes record the signing choice. Test installation and launch
-on clean machines before approving publication. GitHub provenance identifies
-the build and its source. Apple signing verifies the developer's identity.
+Tagged Mac builds require signing and notarization. Test installation and
+launch on clean machines before approving publication. GitHub provenance
+identifies the build and its source. Platform signatures identify the signer.
+
+## Windows signing
+
+Restrict the `windows-signing` environment to protected release tags
+(`v*.*.*`). Bind the Azure federated identity to this repository and
+environment. Grant signing access only to the intended certificate profile.
+Set these environment variables in GitHub Actions for the shared signing action.
+
+- `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`
+- `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE`
+
+The isolated Windows job checks the smoke-tested executable digest before
+requesting an Authenticode signature. It uses GitHub OIDC and does not check
+out the repository or run the executable. A fresh packaging job checks the
+signature and timestamp and confirms the ZIP contains those same signed bytes.
+A signing failure stops the release. The shared draft workflow attests both
+the ZIP and its extracted executable.
+
+After verifying the ZIP as above, extract it on Windows. Compare the executable
+hash with the signing job summary and check the expected publisher and timestamp
+before running it.
+
+```powershell
+Get-FileHash -LiteralPath .\eq-launcher.exe -Algorithm SHA256
+Get-AuthenticodeSignature -LiteralPath .\eq-launcher.exe |
+  Format-List Status, SignerCertificate, TimeStamperCertificate
+```
 
 ## Mac signing and notarization
 
