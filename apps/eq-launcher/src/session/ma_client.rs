@@ -281,6 +281,9 @@ pub(super) struct Dialog {
 impl Dialog {
     pub(super) fn open() -> Self {
         let mut dialog = Self::default();
+        if !ma_update::configured() {
+            return dialog;
+        }
         dialog.begin(Job::start("Verifying installed MA Client…", |control| {
             Local::read(control).map(Outcome::Local)
         }));
@@ -402,6 +405,9 @@ impl Dialog {
             return Action::Close;
         }
         ui.heading("MA Client");
+        if !ma_update::configured() {
+            ui.label("Use a local build for your system. Managed downloads are unavailable on this platform.");
+        }
         if let Some(local) = &self.local
             && !matches!(local.current, Ok(None))
         {

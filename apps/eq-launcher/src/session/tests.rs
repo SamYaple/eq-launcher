@@ -5,6 +5,9 @@ use std::{fs, process::Command};
 
 #[test]
 fn proxy_choice_preserves_play_layout_and_has_no_setup_dialog() {
+    if !crate::proxy_setup::SUPPORTED {
+        return;
+    }
     let ctx = egui::Context::default();
     theme(&ctx);
     let mut session = Session::default();
@@ -52,6 +55,9 @@ fn proxy_choice_preserves_play_layout_and_has_no_setup_dialog() {
 
 #[test]
 fn checkbox_starts_worker_without_opening_any_dialog() {
+    if !crate::proxy_setup::SUPPORTED {
+        return;
+    }
     let ctx = egui::Context::default();
     theme(&ctx);
     // No selected game directory, so the worker cannot install or run anything.
@@ -397,6 +403,9 @@ fn rust_client_launch_is_a_separate_non_sso_decision() -> Result<()> {
 
 #[test]
 fn reuse_standalone_without_relaunch_or_preference_changes() -> Result<()> {
+    if !crate::proxy_setup::SUPPORTED {
+        return Ok(());
+    }
     let mut f = Fixture::new(true)?;
     let ini = fs::read(&f.config)?;
     let mut standalone = f.standalone()?;

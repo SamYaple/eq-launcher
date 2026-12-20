@@ -56,7 +56,11 @@ pub struct Session {
 
 impl Session {
     pub fn start_auto_update(&mut self) {
-        if self.visible && !self.active() && (self.native.is_none() || self.managed_client) {
+        if eq_install::ma_update::configured()
+            && self.visible
+            && !self.active()
+            && (self.native.is_none() || self.managed_client)
+        {
             self.automatic = Some(ma_client::Dialog::start(ma_client::Trigger::Startup));
         }
     }
@@ -293,7 +297,11 @@ impl Session {
                     self.offline = false;
                 }
                 if choice(ui, self.native.is_some(), MA_CLIENT).clicked() {
-                    self.select_ma(ClientSelection::Managed);
+                    if eq_install::ma_update::configured() {
+                        self.select_ma(ClientSelection::Managed);
+                    } else {
+                        self.ma_dialog = Some(ma_client::Dialog::open());
+                    }
                 }
             });
             if !self.managed_client
@@ -319,6 +327,13 @@ impl Session {
 
     fn proxy_ui(&mut self, ui: &mut Ui) {
         field(ui, "Single sign-on", |ui| {
+            if !crate::proxy_setup::SUPPORTED {
+                ui.colored_label(
+                    MUTED,
+                    "P99 Login Proxy is available on Windows and Linux x64.",
+                );
+                return;
+            }
             if ui.add_enabled(!self.offline,egui::Checkbox::new(&mut self.use_sso,"Use P99 Login Proxy"))
                 .on_hover_text("Installs P99 Login Proxy in this EQ folder if missing and starts it if needed.")
                 .on_disabled_hover_text("Unavailable offline")

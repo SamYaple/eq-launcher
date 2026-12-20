@@ -55,11 +55,13 @@ impl Check {
                     progress: &|_, _| {},
                 };
                 let mut lines = Lines::new();
-                lines.extend(describe(
-                    "P99 Login Proxy",
-                    proxy_install::check_version(&root, &control),
-                ));
-                if !cancel.load(Ordering::Relaxed) {
+                if crate::proxy_setup::SUPPORTED {
+                    lines.extend(describe(
+                        "P99 Login Proxy",
+                        proxy_install::check_version(&root, &control),
+                    ));
+                }
+                if ma_update::configured() && !cancel.load(Ordering::Relaxed) {
                     if let Some(path) = manual {
                         lines.extend(describe(
                             "Local MA Client",

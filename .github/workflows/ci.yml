@@ -17,6 +17,9 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - name: Resolve the macOS temporary directory outside the /var symlink
+        if: runner.os == 'macOS'
+        run: echo "TMPDIR=$(cd "$TMPDIR" && pwd -P)" >> "$GITHUB_ENV"
       - run: python -B -m unittest discover -s tools
       - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --workspace --locked --all-targets -- -D warnings
