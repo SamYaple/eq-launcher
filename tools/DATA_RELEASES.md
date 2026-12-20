@@ -48,7 +48,7 @@ tracker settings or [rebuild the descriptors](REPAIR_TORRENTS.md) with
 `--tracker` and sign the resulting catalog. Changing only `announce`
 changes the descriptor SHA-256 but leaves the infohash intact.
 
-## Verify stable version 2
+## Verify stable data
 
 Run from the launcher checkout with a sibling `eq-launcher-data` checkout
 and the locked Cargo dependencies already available. Compare the public key
@@ -56,13 +56,17 @@ and version floor to the reviewed launcher source before using these commands.
 
 ```sh
 cargo run --locked --offline -p eq-install --example data_release -- verify ../eq-launcher-data/stable data-2026-12 5d75553e7a697dea26818eab8b9628f1ee9c153b705df662a0adc64ff55187f5 2
-cargo run --locked --offline -p eq-torrent --example check_catalog -- --public ../eq-launcher-data/stable 6325d86595e50ffb76446a23349b0898f43daed569855f12cc061ee5c0167c92
 ```
 
-The first command verifies the signature, validity interval, manifest,
+This verifies the signature, validity interval, manifest,
 catalog and complete set of torrent descriptors. Its final argument is a
-minimum. Check the reported version and use the authenticated catalog SHA-256
-it prints for the second command. The example digest above is for version 2.
+minimum. Check the reported version against the expected release and replace
+`CATALOG_SHA256` below with the authenticated digest printed above.
+
+```sh
+cargo run --locked --offline -p eq-torrent --example check_catalog -- --public ../eq-launcher-data/stable CATALOG_SHA256
+```
+
 The second command checks public discovery settings, infohashes and file
 membership. Neither command connects to a tracker or downloads files.
 [Seed verification](REPAIR_TORRENTS.md) separately checks payloads.
@@ -99,8 +103,8 @@ checkouts. Ordinary data updates require no launcher build.
 
 ## Renewal and rotation
 
-Version 2 expires **2027-01-19 08:58:14 UTC**. Aim to publish a higher signed
-index by **2027-01-12**. Repeat the check a week before each expiry. Expired
+Read `expires_at` in the verified `stable/index.json` as UTC Unix seconds.
+Aim to publish a higher signed index a week before each expiry. Expired
 caches and bundled snapshots cannot extend that deadline. Reusing an index
 version requires byte-identical signed content.
 
