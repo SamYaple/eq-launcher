@@ -32,6 +32,22 @@ index and signature together. See [MA releases](MA_CLIENT_RELEASES.md) for
 the separate client procedure. Deleting an index or its signature is not a
 withdrawal. A network outage can leave an unexpired verified copy in use.
 
+## Changing the tracker
+
+Set the top-level `tracker` in `stable/manifest.json` to a single HTTPS
+URL such as `https://tracker.example.org/announce`. Use a lowercase DNS
+hostname and a path without credentials, a port, query parameters or a
+fragment. Omit the field to use each verified torrent's `announce` URL.
+An invalid value rejects the release. Private sessions never announce.
+
+Advance the stable index version and sign the updated manifest through the
+index. This redirects public launcher repairs and seeding without changing
+the catalog, descriptors or infohashes. External clients still use the
+address in their torrents. If they need the new address, update their
+tracker settings or [rebuild the descriptors](REPAIR_TORRENTS.md) with
+`--tracker` and sign the resulting catalog. Changing only `announce`
+changes the descriptor SHA-256 but leaves the infohash intact.
+
 ## Verify stable version 2
 
 Run from the launcher checkout with a sibling `eq-launcher-data` checkout

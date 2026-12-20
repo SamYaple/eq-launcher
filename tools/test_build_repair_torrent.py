@@ -10,6 +10,8 @@ from pathlib import Path
 
 import build_repair_torrent as release
 
+TRACKER = "https://tracker.example.org/announce"
+
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
@@ -263,8 +265,38 @@ class ReleaseTests(unittest.TestCase):
             self.layers()
         self.assertEqual(snapshot, {p.name: p.read_bytes() for p in self.out.iterdir()})
 
-    def test_project_tracker_is_optional_and_preserves_swarm_identity(self):
+    def test_tracker_requires_canonical_manifest_url(self):
         self.demo()
+        self.layers()
+        output = self.base / "tracked"
+        with self.assertRaisesRegex(ValueError, "manifest tracker"):
+            release.build_layers(self.manifest, self.source, self.allow, output, tracker=True)
+        invalid = [None, 123, False, [], {}, "", "http://example.org/a",
+                   "HTTPS://example.org/a", " https://example.org/a", TRACKER + "\n",
+                   "https://example.org", "https://example.org/", TRACKER + "/",
+                   TRACKER + "#", TRACKER + "?", TRACKER + "?x=y", TRACKER + "#test",
+                   TRACKER + "//a", TRACKER + "/.", TRACKER + "/../a", TRACKER + "/%2e",
+                   TRACKER + "/a b", TRACKER + r"\path", TRACKER + "/é",
+                   TRACKER.ljust(2049, "a")]
+        hosts = ["localhost", "tracker", "tracker.localhost", "router.local", "peer.internal",
+                 "peer.home", "peer.lan", "home.arpa", "peer.home.arpa", "peer.invalid",
+                 "127.0.0.1", "[::1]", "10.0.1", "server.1a", "server.x", "X.example.org",
+                 "a..org", "_host.org", "-bad.org", "bad-.org", "é.org", "example.org.",
+                 "user:pass@example.org", "user@example.org", "example.org:443", "example.org:9",
+                 "a" * 64 + ".org", ("a" * 63 + ".") * 4 + "org"]
+        invalid.extend("https://" + host + "/a" for host in hosts)
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.doc["tracker"] = value
+                self.manifest.write_text(json.dumps(self.doc), encoding="utf-8")
+                release.build_layers(self.manifest, self.source, self.allow, output, tracker=True)
+        self.assertFalse(output.exists())
+        longest = TRACKER.ljust(2048, "a")
+        self.assertEqual(release.tracker_url(longest), longest)
+
+    def test_tracker_is_optional_and_preserves_swarm_identity(self):
+        self.demo()
+        self.doc["tracker"] = TRACKER
         pin = self.layers()
         tracked = self.base / "tracked"
         second = release.build_layers(self.manifest, self.source, self.allow, tracked, tracker=True)
@@ -278,11 +310,60 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(a["infohash"], b["infohash"])
             self.assertNotEqual(a["sha256"], b["sha256"])
             data = (tracked / b["torrent"]).read_bytes()
-            self.assertIn(b"https://tracker.p99loginproxy.net/announce", data)
+            self.assertIn(TRACKER.encode(), data)
             self.assertTrue(data.endswith((self.out / a["torrent"]).read_bytes()[1:]))
+
+    def test_public_tracker_replacement_preserves_info_and_verifies_without_manifest(self):
+        self.demo()
+        def build(url, destination):
+            self.doc["tracker"] = url
+            self.manifest.write_text(json.dumps(self.doc), encoding="utf-8")
+            self.allow.write_text(json.dumps(self.spec), encoding="utf-8")
+            return release.build_layers(self.manifest, self.source, self.allow, destination,
+                                        tracker=True, public=True)
+        alternate = self.base / "alternate"
+        other = "https://new-peer.example.org/v2/grp_A~1.2/announce"
+        first = build(TRACKER, self.out)
+        second = build(other, alternate)
+        self.assertNotEqual(first, second)
+        self.manifest.unlink()
+        self.allow.unlink()
+        for folder, pin in [(self.out, first), (alternate, second)]:
+            self.assertEqual(release.verify_release(self.source, folder, pin,
+                                                     tracker=True, public=True), pin)
+        catalog = json.loads((self.out / "catalog.json").read_bytes())
+        updated = json.loads((alternate / "catalog.json").read_bytes())
+        for a, b in zip(catalog["layers"], updated["layers"], strict=True):
+            self.assertEqual(a["infohash"], b["infohash"])
+            self.assertNotEqual(a["sha256"], b["sha256"])
+            old = (self.out / a["torrent"]).read_bytes()
+            new = (alternate / b["torrent"]).read_bytes()
+            self.assertEqual(old.replace(release.encode(TRACKER.encode()),
+                                         release.encode(other.encode())), new)
+
+        layer = catalog["layers"][-1]
+        path = self.out / layer["torrent"]
+        original = path.read_bytes()
+        path.write_bytes(b"invalid")
+        with self.assertRaisesRegex(ValueError, "Torrent SHA-256"):
+            release.verify_release(self.source, self.out, first, tracker=True, public=True)
+        for corrupt in [(alternate / layer["torrent"]).read_bytes(),
+                        original.replace(b"example.org", b"example.lan"),
+                        original.replace(b"d8:announce", b"d8:announce0", 1),
+                        original.replace(b"4:info", b"4:infod", 1),
+                        original + b"e"]:
+            with self.subTest(data=corrupt):
+                path.write_bytes(corrupt)
+                layer["sha256"] = hashlib.sha256(corrupt).hexdigest()
+                raw = json.dumps(catalog).encode()
+                (self.out / "catalog.json").write_bytes(raw)
+                with self.assertRaises(ValueError):
+                    release.verify_release(self.source, self.out, hashlib.sha256(raw).hexdigest(),
+                                           tracker=True, public=True)
 
     def test_public_demo_layers_have_stable_distinct_swarms(self):
         self.demo()
+        self.doc["tracker"] = TRACKER
         self.layers()
         tracked, public, again = (self.base / n for n in ("tracked", "public", "again"))
         inputs = (self.manifest, self.source, self.allow)
@@ -303,7 +384,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.verify_release(self.source, tracked, private_pin, tracker=True, public=True)
 
-        prefix = b"d8:announce42:https://tracker.p99loginproxy.net/announce4:info"
+        prefix = b"d8:announce" + release.encode(TRACKER.encode()) + b"4:info"
         private_layers = json.loads((tracked / "catalog.json").read_bytes())["layers"]
         public_layers = json.loads((public / "catalog.json").read_bytes())["layers"]
         for old, new in zip(private_layers, public_layers, strict=True):
@@ -324,6 +405,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_public_cli_requires_tracker_for_build_and_verify(self):
         self.demo()
+        self.doc["tracker"] = TRACKER
         self.layers()
         public = self.base / "public"
         command = [sys.executable, "-I", "-B", release.__file__, "--public", "--source", self.source]

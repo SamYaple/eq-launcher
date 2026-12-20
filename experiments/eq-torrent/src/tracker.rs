@@ -1,7 +1,7 @@
 //! One bounded project-tracker lookup per layer. The engine's built-in
 //! tracker client follows redirects and rejects responses without a peers
 //! field. Keep both engine tracker switches off, including in public mode.
-use crate::{TRACKER, active};
+use crate::active;
 use anyhow::{Context, Result, ensure};
 use librqbit::{AddTorrentOptions, DhtSessionConfig, SessionOptions, generate_peer_id};
 use librqbit_core::hash_id::Id20;
@@ -67,7 +67,7 @@ enum Event {
     Stopped,
 }
 
-fn announce_url(hash: Id20, peer: Id20, left: u64, event: Event) -> String {
+fn announce_url(tracker: &str, hash: Id20, peer: Id20, left: u64, event: Event) -> String {
     fn encoded(id: Id20) -> String {
         let mut s = String::with_capacity(60);
         for b in id.0 {
@@ -80,14 +80,13 @@ fn announce_url(hash: Id20, peer: Id20, left: u64, event: Event) -> String {
         Event::Stopped => ("stopped", 0),
     };
     format!(
-        "{}?info_hash={}&peer_id={}&port={FALLBACK_PORT}&event={event}&uploaded=0&downloaded=0&left={left}&compact=1&numwant={wanted}",
-        std::str::from_utf8(TRACKER).unwrap(),
+        "{tracker}?info_hash={}&peer_id={}&port={FALLBACK_PORT}&event={event}&uploaded=0&downloaded=0&left={left}&compact=1&numwant={wanted}",
         encoded(hash),
         encoded(peer)
     )
 }
 
-async fn lookup(hash: Id20, peer: Id20, left: u64) -> Result<Vec<SocketAddr>> {
+async fn lookup(tracker: &str, hash: Id20, peer: Id20, left: u64) -> Result<Vec<SocketAddr>> {
     let client = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -95,7 +94,7 @@ async fn lookup(hash: Id20, peer: Id20, left: u64) -> Result<Vec<SocketAddr>> {
         .user_agent("eq-launcher/1")
         .build()?;
     let mut response = client
-        .get(announce_url(hash, peer, left, Event::Started))
+        .get(announce_url(tracker, hash, peer, left, Event::Started))
         .send()
         .await?;
     ensure!(
@@ -114,7 +113,7 @@ async fn lookup(hash: Id20, peer: Id20, left: u64) -> Result<Vec<SocketAddr>> {
     // discovery completes. A failed stop must not discard usable peers.
     let peers = parse(&body);
     let _ = client
-        .get(announce_url(hash, peer, left, Event::Stopped))
+        .get(announce_url(tracker, hash, peer, left, Event::Stopped))
         .timeout(Duration::from_secs(1))
         .send()
         .await;
@@ -134,13 +133,14 @@ fn configure(opts: &mut SessionOptions) -> Id20 {
 pub(super) async fn discover(
     opts: &mut SessionOptions,
     add: &mut AddTorrentOptions,
+    tracker: &str,
     hash: Id20,
     left: u64,
     cancel: &AtomicBool,
 ) -> Result<()> {
     active(cancel)?;
     let peer = configure(opts);
-    let mut query = std::pin::pin!(lookup(hash, peer, left));
+    let mut query = std::pin::pin!(lookup(tracker, hash, peer, left));
     // A missing or inaccessible tracker must not block DHT or supplied peers.
     // Discard raw request errors because they can contain the announce URL.
     let peers = loop {
@@ -194,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_tracker_and_nonpersistent_discovery_without_file_uploads() -> Result<()> {
+    fn selected_tracker_and_nonpersistent_discovery_without_file_uploads() -> Result<()> {
         let mut opts = crate::options(crate::Limits {
             max_connections: 2,
             max_download_mb_per_sec: 60,
@@ -207,13 +207,14 @@ mod tests {
         assert!(opts.dht.unwrap().persistence.is_none());
         assert_eq!(opts.peer_id, Some(peer));
         let hash = Id20::new([0xff; 20]);
-        let url = announce_url(hash, peer, 123, Event::Started);
-        assert!(url.starts_with("https://tracker.p99loginproxy.net/announce?info_hash=%FF%FF"));
+        let tracker = "https://tracker.example.org/announce";
+        let url = announce_url(tracker, hash, peer, 123, Event::Started);
+        assert!(url.starts_with("https://tracker.example.org/announce?info_hash=%FF%FF"));
         assert!(
             url.contains("&port=4240&event=started&uploaded=0&downloaded=0&left=123&compact=1")
         );
         assert_eq!(
-            announce_url(hash, peer, 123, Event::Stopped),
+            announce_url(tracker, hash, peer, 123, Event::Stopped),
             url.replace("event=started", "event=stopped")
                 .replace("numwant=100", "numwant=0")
         );

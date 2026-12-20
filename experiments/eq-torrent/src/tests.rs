@@ -13,6 +13,7 @@ const LIMITS: Limits = Limits {
     max_download_mb_per_sec: 60,
 };
 const TARGET: &str = "maps/example.dds";
+const TRACKER: &[u8] = b"https://tracker.example.org/announce";
 
 fn fixture() -> (Vec<u8>, Vec<u8>) {
     // Piece 0 belongs entirely to the first file. Pieces 1 and 2 overlap
@@ -27,10 +28,11 @@ fn fixture() -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
-fn recognizes_only_the_project_announce_url_without_network() {
+fn private_metainfo_validates_tracker_but_never_announces() {
     let (base, _) = fixture();
     for (url, ok) in [
         ("https://tracker.p99loginproxy.net/announce", true),
+        ("https://alternate.example.org/v2/announce", true),
         (
             "https://tracker.p99loginproxy.net.evil.invalid/announce",
             false,
@@ -39,7 +41,11 @@ fn recognizes_only_the_project_announce_url_without_network() {
     ] {
         let mut metainfo = format!("d8:announce{}:{url}", url.len()).into_bytes();
         metainfo.extend_from_slice(&base[1..]);
-        assert_eq!(select(&metainfo, &[(TARGET, PIECE as u64)]).is_ok(), ok);
+        let selection = select(&metainfo, &[(TARGET, PIECE as u64)]);
+        assert_eq!(selection.is_ok(), ok);
+        if let Ok(private) = selection {
+            assert!(private.tracker.is_none());
+        }
     }
 }
 
@@ -58,6 +64,7 @@ fn public_validation_requires_exact_project_metadata() -> Result<()> {
     let request = [(TARGET, PIECE as u64)];
     let check = |data: &[u8]| select_for(data, &request, Visibility::Public);
     let selected = check(&public)?;
+    assert_eq!(selected.tracker.as_deref().unwrap().as_bytes(), TRACKER);
     let offset = public.windows(6).position(|s| s == b"4:info").unwrap() + 6;
     let info = &public[offset..public.len() - 1];
     assert_eq!(
@@ -131,6 +138,24 @@ fn public_catalog_needs_separate_opt_in_and_matching_infohash() -> Result<()> {
     assert_eq!(publisher.verify_public_files(|_| Ok(meta.clone()))?, 1);
     assert!(publisher.verify_files(|_| Ok(meta.clone())).is_err());
     assert!(publisher.verify_public_files(|_| Ok(vec![0])).is_err());
+    let select = |release: &layers::Release, bytes: &[u8]| {
+        let groups = release.catalog().group(release.catalog().available())?;
+        release.validate_layer(bytes, &groups[0], Visibility::Public)
+    };
+    let fallback = select(&publisher, &meta)?;
+    assert_eq!(fallback.tracker.as_deref().unwrap().as_bytes(), TRACKER);
+    let url = "https://new.example.org/announce";
+    let redirected = publisher.with_test_tracker(url);
+    let selected = select(&redirected, &meta)?;
+    assert_eq!(selected.tracker.as_deref(), Some(url));
+    assert_eq!(selected.infohash, fallback.infohash);
+    let mut tampered = meta.clone();
+    let host = tampered
+        .windows(TRACKER.len())
+        .position(|s| s == TRACKER)
+        .unwrap();
+    tampered[host + b"https://".len()] = b'x';
+    assert!(select(&redirected, &tampered).is_err());
     assert!(
         release(&"0".repeat(40))?
             .verify_public_files(|_| Ok(meta.clone()))
@@ -320,10 +345,13 @@ fn reject_upload(visibility: Visibility) -> Result<()> {
         Visibility::Public => public_fixture(),
     };
     let mut selection = select_for(&torrent, &[(TARGET, PIECE as u64)], visibility)?;
-    assert_eq!(selection.discover, matches!(visibility, Visibility::Public));
+    assert_eq!(
+        selection.tracker.is_some(),
+        matches!(visibility, Visibility::Public)
+    );
     // Keep this public protocol exercise offline. The test peer does not
     // advertise extensions. No tracker lookup, DHT bootstrap or referrals.
-    selection.discover = false;
+    selection.tracker = None;
     let hash = selection.infohash.0;
     let (listener, peer) = local_seed()?;
     let temp = tempfile::tempdir()?;

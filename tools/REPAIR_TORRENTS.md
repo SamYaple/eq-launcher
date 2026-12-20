@@ -30,7 +30,8 @@ The tool checks paths and hashes, but cannot classify arbitrary file contents.
 Use a fresh output directory each time. Bump only changed layer versions.
 Each `<id>.torrent` contains only that layer's files. The name inside each
 torrent stays `eq-repair`. Independent layers retain identical torrent bytes
-and infohashes across global revision changes in the same discovery mode.
+and infohashes across global revision changes with the same discovery mode
+and tracker URL.
 The v1 torrents have 256 KiB pieces and no web seeds. By default they are
 private and trackerless.
 
@@ -40,20 +41,36 @@ Rustle, Rustle 4K, EQ Classic HD and Highres 4X HD. The `rustle` and
 or updated independently. Only the alternate graphics tree goes into each
 graphics pack. Keep stock originals and backups separate.
 
-For private tracked builds append `--tracker` to **both** build and verify commands.
-It writes the single HTTPS announce URL `https://tracker.p99loginproxy.net/announce`
-outside the info dictionary. Adding the tracker preserves each swarm's infohash
-but changes torrent hashes and the catalog pin. Verify the endpoint before
-distribution. The generator and verifier make no network calls. The private
-test transport connects to loopback peers only. Launcher repair and optional
-seeding use the public format below.
+### Configure the tracker
+
+Set the optional top-level `tracker` string in `stable/manifest.json` to
+the direct HTTPS announce URL. For a synthetic build, copy `fixtures/demo.json`
+to `/private/manifest.json` and add this field alongside `schema`.
+
+```json
+"tracker": "https://tracker.example.org/announce"
+```
+
+Use a lowercase DNS host with at least two labels and a nonempty path.
+The URL can contain up to 2,048 ASCII characters. Each path segment may
+contain letters, digits, periods, underscores, hyphens and tildes. Avoid
+empty segments, `.`, `..`, trailing slashes and percent escapes. Credentials,
+ports, queries, fragments, IP literals and local hostnames are rejected.
+The endpoint must work without redirects. Neither tool makes a network call.
+
+For private tracked builds append `--tracker` to both build and verify commands.
+The builder requires the manifest field when this flag is set. Omitting
+the flag produces trackerless private torrents. The announce URL sits
+outside the info dictionary. Changing it preserves swarm infohashes but
+changes torrent hashes and the catalog pin. Rebuild the descriptors and
+catalog together, then sign the updated metadata before publishing.
 
 ### Public peer discovery
 
 For approved public distribution, use `--tracker --public` on both commands.
 
 ```sh
-python -B tools/build_repair_torrent.py --manifest fixtures/demo.json \
+python -B tools/build_repair_torrent.py --manifest /private/manifest.json \
   --source /seed/eq-repair --layers tools/demo-repair-layers.json \
   --output /private/release-public --tracker --public
 python -B tools/build_repair_torrent.py --source /seed/eq-repair \
@@ -98,9 +115,13 @@ python -B tools/build_repair_torrent.py --verify /private/release-1 \
   --pin "$TRUSTED_CATALOG_SHA256" --source /seed/eq-repair
 ```
 
-This read-only check recomputes the listed file hashes and pieces, compares
-the catalog and verifies every torrent. It ignores unlisted files. Stop if
-any check fails. A successful check starts no client and publishes nothing.
+For a tracked release add `--tracker`, plus `--public` if applicable.
+The read-only verifier checks the catalog pin and each descriptor's SHA-256
+before reading its embedded announce URL. All tracked layers must use the
+same valid URL. Verification needs no manifest or external tracker setting.
+It recomputes the listed file hashes and pieces, regenerates every torrent
+byte for byte and checks the catalog. It ignores unlisted files. Stop if any
+check fails. A successful check starts no client and publishes nothing.
 
 For a manual client check, load the verified torrents paused. Use the same
 save directory `/seed` for all and preserve the torrent's `eq-repair` root.

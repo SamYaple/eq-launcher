@@ -84,6 +84,31 @@ fn refresh(repo: &Repository<'_>) -> Result<Release> {
 }
 
 #[test]
+fn signed_tracker_can_change_without_replacing_the_catalog() -> Result<()> {
+    let f = Fixture::new("tracker")?;
+    f.publish(1)?;
+    let repo = f.repo();
+    let first = refresh(&repo)?;
+    assert!(first.tracker().is_none());
+    let url = "https://new.example.org/announce";
+    f.write(2, |_, m, _| m["tracker"] = json!(url))?;
+    let next = refresh(&repo)?;
+    assert_eq!(first.catalog_sha256(), next.catalog_sha256());
+    assert_eq!(next.tracker(), Some(url));
+    assert!(repo.recheck(&first, &control()).is_err());
+    f.write(3, |_, m, _| {
+        m["tracker"] = json!("http://unsafe.example.org/a")
+    })?;
+    assert!(repo.update(Settings::default(), &control()).is_err());
+    let fallback = refresh(&repo)?;
+    assert!(fallback.is_cached());
+    assert_eq!(fallback.version(), 2);
+    assert_eq!(fallback.tracker(), Some(url));
+    assert_eq!(repo.offline(&control())?.tracker(), Some(url));
+    repo.recheck(&next, &control())
+}
+
+#[test]
 fn build_snapshot_is_optional_and_contains_only_signed_metadata() {
     assert_eq!(BOOTSTRAP.is_some(), cfg!(eq_data_bootstrap));
     let Some(source) = BOOTSTRAP else {

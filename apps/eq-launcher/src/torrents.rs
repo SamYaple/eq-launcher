@@ -151,9 +151,7 @@ impl Bundle {
                 let data = self.source().catalog(pin, Settings::default(), control)?;
                 Release::authenticate(&data, pin)
             }
-            Self::Signed(release) => {
-                Release::authenticate(release.catalog(), release.catalog_sha256())
-            }
+            Self::Signed(release) => Release::from_signed(release),
         }
     }
 

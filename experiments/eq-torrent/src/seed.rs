@@ -2,8 +2,8 @@
 //! session, different storage and uploads disabled. Never point librqbit's
 //! filesystem backend at an installation.
 use crate::{
-    TRACKER, Visibility, active,
-    layers::{Release, validate_layer},
+    Visibility, active,
+    layers::Release,
     seed_storage::{self, ReadOnly},
 };
 use anyhow::{Context, Result, ensure};
@@ -29,6 +29,7 @@ use tokio::{
 const POLL: Duration = Duration::from_millis(100);
 
 struct Candidate {
+    endpoint: String,
     metadata: Vec<u8>,
     storage: ReadOnly,
 }
@@ -78,7 +79,10 @@ impl Release {
         for group in self.catalog().group(self.catalog().available())? {
             active(control.cancel)?;
             let metadata = source(group.layer)?;
-            validate_layer(&metadata, &group, Visibility::Public)?;
+            let endpoint = self
+                .validate_layer(&metadata, &group, Visibility::Public)?
+                .tracker
+                .context("Missing public seed tracker")?;
             let progress = Control {
                 cancel: control.cancel,
                 progress: &|n, _| (control.progress)(checked + n, total),
@@ -88,7 +92,11 @@ impl Release {
             checked += group.files.len();
             (control.progress)(checked, total);
             if let Some(storage) = validated {
-                candidates.push(Candidate { metadata, storage });
+                candidates.push(Candidate {
+                    endpoint,
+                    metadata,
+                    storage,
+                });
                 if candidates.len() == limit {
                     break;
                 }
@@ -194,13 +202,14 @@ async fn serve(
                     && stats.progress_bytes == stats.total_bytes,
                 "Seed data changed or disagrees with the published torrent"
             );
-            verified.push((handle, candidate.storage));
+            verified.push((handle, candidate.storage, candidate.endpoint));
         }
-        for (handle, storage) in verified {
+        for (handle, storage, endpoint) in verified {
             active(control.cancel)?;
             session.unpause(&handle).await?;
             if public {
                 let tracker = Tracker {
+                    endpoint,
                     client: client.clone(),
                     peer,
                     port,
@@ -247,6 +256,7 @@ async fn serve(
 
 #[derive(Clone)]
 struct Tracker {
+    endpoint: String,
     client: reqwest::Client,
     peer: Id20,
     port: u16,
@@ -300,7 +310,7 @@ impl Tracker {
         };
         format!(
             "{}?info_hash={}&peer_id={}&port={}{event}&uploaded={uploaded}&downloaded=0&left=0&compact=1&numwant=0",
-            std::str::from_utf8(TRACKER).unwrap(),
+            self.endpoint,
             encode(self.hash),
             encode(self.peer),
             self.port
@@ -352,6 +362,7 @@ mod tests {
         thread,
     };
 
+    const ENDPOINT: &str = "https://tracker.example.org/announce";
     const BYTES: &[u8] = b"seed";
     fn fixture(piece: &[u8]) -> Result<(Release, Vec<u8>, [u8; 20])> {
         fn digest(data: &[u8]) -> String {
@@ -365,8 +376,8 @@ mod tests {
         info.extend_from_slice(&Sha1::digest(piece));
         info.push(b'e');
         let hash = Sha1::digest(&info);
-        let mut data = format!("d8:announce{}:", TRACKER.len()).into_bytes();
-        data.extend_from_slice(TRACKER);
+        let mut data = format!("d8:announce{}:", ENDPOINT.len()).into_bytes();
+        data.extend_from_slice(ENDPOINT.as_bytes());
         data.extend_from_slice(b"4:info");
         data.extend_from_slice(&info);
         data.push(b'e');
@@ -610,19 +621,22 @@ mod tests {
         assert_eq!(listen.listen_addr.port(), 0);
         assert_eq!(listen.max_pending_incoming_handshake_checks, 7);
         let tracker = Tracker {
+            endpoint: ENDPOINT.to_owned(),
             client: reqwest::Client::builder().build()?,
             hash: Id20::new([0xff; 20]),
             port: 55003,
             peer,
         };
         let started = tracker.url(0, Event::Started);
-        assert!(started.starts_with("https://tracker.p99loginproxy.net/announce?info_hash=%FF"));
+        assert!(started.starts_with("https://tracker.example.org/announce?info_hash=%FF"));
         assert!(started.contains("&port=55003&event=started&uploaded=0&downloaded=0&left=0"));
-        assert!(!tracker.url(123, Event::Update).contains("event="));
-        assert!(
-            tracker
-                .url(123, Event::Stopped)
-                .contains("&event=stopped&uploaded=123")
+        assert_eq!(
+            tracker.url(123, Event::Update),
+            started.replace("&event=started&uploaded=0", "&uploaded=123")
+        );
+        assert_eq!(
+            tracker.url(123, Event::Stopped),
+            started.replace("&event=started&uploaded=0", "&event=stopped&uploaded=123")
         );
         assert_eq!(interval(b"d8:intervali900ee")?, Duration::from_secs(900));
         assert_eq!(

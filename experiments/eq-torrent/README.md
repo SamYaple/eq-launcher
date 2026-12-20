@@ -37,21 +37,26 @@ pin before running this check. The example checks the entire catalog and
 the ordered file paths, lengths, SHA-256
 metainfo pin, infohash and file count for every layer. Use the Python
 publisher's separate seed check to hash the actual payload files.
-The default accepts only private torrents (`private=1`) with the project
-tracker or no tracker. To verify a public release, explicitly choose
+The default accepts only private torrents (`private=1`) with an optional
+HTTPS tracker. Private sessions ignore it. To verify a public release, choose
 
 ```
 cargo run --locked --offline --example check_catalog -- --public RELEASE_DIR EXPECTED_PIN
 ```
 
-Every public layer must omit the `private` key and specify exactly
-`https://tracker.p99loginproxy.net/announce`. The checker rejects mixed
-catalogs, `private=0`, extra discovery fields, alternate URLs and
+Every public layer must omit the `private` key and specify one canonical
+HTTPS `announce` URL. The checker rejects mixed visibility,
+`private=0`, extra discovery fields, malformed URLs and
 noncanonical bencoding. Changing visibility changes the infohash and requires
 a newly trusted catalog pin. Neither verification mode contacts a tracker.
 
 In Rust, use `Release::verify_public_files` for public catalogs and
 `Release::verify_files` for private ones. Neither starts a download.
+
+`Release::from_signed` uses the signed manifest's optional `tracker` URL
+for both downloads and seeding. If absent, the launcher uses the catalog-pinned
+torrent's `announce` URL. An override leaves the descriptor checks in force.
+See [tracker changes](../../tools/DATA_RELEASES.md#changing-the-tracker).
 
 ## Integration contract
 
@@ -111,7 +116,7 @@ may now exist. Keep the private tree free of concurrent modifications.
 
 Call `Release::seed_public` on a separate worker only after confirming the
 saved choice for this installation. The worker accepts public metadata with
-the project tracker. It verifies complete layers against the catalog and
+one HTTPS tracker. It verifies complete layers against the catalog and
 checks torrent pieces before serving. A read-only storage backend rechecks
 16 KiB blocks against hashes from the initial SHA-256 scan. Changed data
 causes an error and stops sharing. The worker never writes to the installation.
@@ -132,8 +137,8 @@ stops renewals. Download-only and loopback sessions request no mapping.
   paths with slash separators and sizes for the missing subset only. Validate
   all staged content against the manifest SHA-256 values before asking the
   normal no-clobber repair process to add files.
-- Use private v1 multifile metadata named `eq-repair` with no tracker or only
-  the project tracker. Exclude links, web seeds and padding.
+- Use private v1 multifile metadata named `eq-repair` with at most one
+  HTTPS tracker. Exclude links, web seeds and padding.
   Limit metadata to 16 MiB, 100,000 entries, 32 path
   components, 4096 ASCII path bytes and power-of-two pieces from 16 KiB to
   4 MiB. The release tool produces 256 KiB pieces.

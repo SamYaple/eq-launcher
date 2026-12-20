@@ -91,14 +91,12 @@ struct Selection {
     file_count: usize,
     infohash: librqbit_core::hash_id::Id20,
     layer_bytes: u64,
-    discover: bool,
+    tracker: Option<String>,
     paths: HashMap<usize, PathBuf>,
     sizes: HashMap<usize, u64>,
     total: usize,
     stall_timeout: Duration,
 }
-
-const TRACKER: &[u8] = b"https://tracker.p99loginproxy.net/announce";
 
 #[derive(Clone, Copy)]
 enum Visibility {
@@ -127,15 +125,19 @@ fn select_for(bytes: &[u8], files: &[(&str, u64)], visibility: Visibility) -> Re
     );
     let torrent = torrent_from_bytes(bytes).context("Invalid metainfo")?;
     let info = torrent.info.data;
-    let announce = torrent.announce.as_ref().map(|url| url.0);
+    let announce = torrent
+        .announce
+        .as_ref()
+        .map(|url| std::str::from_utf8(url.0))
+        .transpose()?;
+    if let Some(url) = announce {
+        eq_install::manifest::validate_tracker_url(url)?;
+    }
     match visibility {
-        Visibility::Private => ensure!(
-            info.private && announce.is_none_or(|url| url == TRACKER),
-            "Expected private metainfo with no tracker or the project tracker"
-        ),
+        Visibility::Private => ensure!(info.private, "Expected private repair metainfo"),
         Visibility::Public => ensure!(
-            !info.private && announce == Some(TRACKER),
-            "Expected public metainfo with the project tracker"
+            !info.private && announce.is_some(),
+            "Expected public metainfo with an HTTPS tracker"
         ),
     }
     ensure!(
@@ -148,12 +150,9 @@ fn select_for(bytes: &[u8], files: &[(&str, u64)], visibility: Visibility) -> Re
     );
     let mut input = bytes;
     consume(&mut input, b"d")?;
-    if announce.is_some() {
-        consume(
-            &mut input,
-            format!("8:announce{}:", TRACKER.len()).as_bytes(),
-        )?;
-        consume(&mut input, TRACKER)?;
+    if let Some(url) = announce {
+        consume(&mut input, format!("8:announce{}:", url.len()).as_bytes())?;
+        consume(&mut input, url.as_bytes())?;
     }
     consume(&mut input, b"4:infod5:filesl")?;
     ensure!(
@@ -244,7 +243,10 @@ fn select_for(bytes: &[u8], files: &[(&str, u64)], visibility: Visibility) -> Re
         file_count,
         infohash: torrent.info_hash,
         layer_bytes: length,
-        discover: matches!(visibility, Visibility::Public),
+        tracker: match visibility {
+            Visibility::Private => None,
+            Visibility::Public => announce.map(str::to_owned),
+        },
         paths,
         sizes,
         total: total.try_into()?,
@@ -378,12 +380,13 @@ fn receive(
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        if selection.discover {
+        if let Some(tracker) = selection.tracker.as_deref() {
             // This session starts with none of the layer's pieces. Reporting
             // the full size avoids revealing which files are missing locally.
             tracker::discover(
                 &mut opts,
                 &mut add,
+                tracker,
                 selection.infohash,
                 selection.layer_bytes,
                 cancel,

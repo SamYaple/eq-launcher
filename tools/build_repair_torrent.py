@@ -14,7 +14,6 @@ import shutil
 from contextlib import contextmanager
 from pathlib import Path
 
-TRACKER = b"https://tracker.p99loginproxy.net/announce"
 NAME = b"eq-repair"
 TORRENT = "eq-repair.torrent"
 PIECE = 256 * 1024
@@ -33,6 +32,34 @@ DEVICE = re.compile(r"con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9]")
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def tracker_url(value):
+    """Validate the literal URL without normalization, DNS or redirects."""
+    require(isinstance(value, str) and value.isascii() and len(value) <= 2048
+            and value.startswith("https://"), "Expected a canonical HTTPS tracker URL")
+    host, _, path = value.removeprefix("https://").partition("/")
+    labels = host.split(".")
+    require(len(host) <= 253 and len(labels) >= 2 and re.fullmatch("[a-z]{2,63}", labels[-1])
+            and all(re.fullmatch("[a-z0-9-]{1,63}", label)
+                    and not label.startswith("-") and not label.endswith("-") for label in labels)
+            and not ("." + host).endswith((".localhost", ".local", ".internal", ".home",
+                                           ".lan", ".home.arpa", ".invalid")),
+            "Expected a nonlocal DNS tracker host")
+    require(all(re.fullmatch(r"[A-Za-z0-9._~-]+", part) and part not in (".", "..")
+                for part in path.split("/")), "Invalid tracker path")
+    return value
+
+
+def embedded_tracker(data):
+    # Only read the leading byte string. Full regeneration below checks the
+    # entire canonical dictionary, including the absence of other trackers.
+    prefix = re.match(rb"d8:announce([1-9][0-9]{0,3}):", data)
+    require(prefix, "Missing or invalid tracker announce")
+    start = prefix.end()
+    end = start + int(prefix[1])
+    require(end <= len(data) and data.startswith(b"4:info", end), "Invalid announce length")
+    return tracker_url(data[start:end].decode("ascii"))
 
 
 def local(path):
@@ -128,6 +155,8 @@ def select(doc, paths):
     require(isinstance(doc, dict) and type(doc.get("schema")) is int and doc["schema"] == 1
             and isinstance(doc.get("files"), list) and isinstance(doc.get("components"), list),
             "Expected a schema 1 manifest")
+    if "tracker" in doc:
+        tracker_url(doc["tracker"])
     owners = set()
     for component in doc["components"]:
         name = component.get("id") if isinstance(component, dict) else None
@@ -226,7 +255,7 @@ def locations(source, output):
     return root, destination
 
 
-def metainfo(root, files, tracker=False, *, public=False):
+def metainfo(root, files, tracker=None, *, public=False):
     require(not public or tracker, "--public requires --tracker")
     total = sum(f["size"] for f in files)
     count = (total + PIECE - 1) // PIECE
@@ -241,8 +270,8 @@ def metainfo(root, files, tracker=False, *, public=False):
     if not public:
         info[b"private"] = 1
     metadata = {b"info": info}
-    if tracker:
-        metadata[b"announce"] = TRACKER
+    if tracker is not None:
+        metadata[b"announce"] = tracker_url(tracker).encode("ascii")
     require(len(encode(metadata)) + count * 20 + len(str(count * 20)) - 1 <= LIMIT,
             "Metainfo exceeds 16 MiB")
     info[b"pieces"] = pieces(root, files)
@@ -292,19 +321,26 @@ def layers_from(doc, spec):
         yield name, layer["version"], [index[path] for path in sorted(layer["files"])]
 
 
+def layer_data(root, name, version, files, announce, public):
+    # The endpoint is outside info. Only a change of privacy mode or content
+    # changes the swarm identity.
+    data, infohash = metainfo(root, files, announce, public=public)
+    return data, {
+        "id": name, "version": version, "torrent": name + ".torrent", "files": files,
+        "sha256": hashlib.sha256(data).hexdigest(), "infohash": infohash,
+    }
+
+
 def generate(root, doc, spec, stage=None, *, tracker=False, public=False):
+    require(not tracker or isinstance(doc, dict) and "tracker" in doc,
+            "--tracker requires the manifest tracker URL")
+    announce = doc["tracker"] if tracker else None
     catalog = {"schema": 1, "layers": []}
     for name, version, files in layers_from(doc, spec):
-        # Versions and release IDs belong in the catalog. Torrent bytes depend
-        # on the discovery mode, selected paths, sizes and contents.
-        data, infohash = metainfo(root, files, tracker, public=public)
-        filename = name + ".torrent"
-        catalog["layers"].append({
-            "id": name, "version": version, "torrent": filename, "files": files,
-            "sha256": hashlib.sha256(data).hexdigest(), "infohash": infohash,
-        })
+        data, layer = layer_data(root, name, version, files, announce, public)
+        catalog["layers"].append(layer)
         if stage is not None:
-            with (stage / filename).open("xb") as stream:
+            with (stage / layer["torrent"]).open("xb") as stream:
                 stream.write(data)
     return catalog
 
@@ -328,6 +364,7 @@ def build_layers(manifest, source, layers, output, *, tracker=False, public=Fals
 
 
 def verify_release(source, release, pin, *, tracker=False, public=False):
+    require(not public or tracker, "--public requires --tracker")
     root, release = local(source), local(release)
     require(root.name == NAME.decode(), "Point --source to the seed directory named eq-repair")
     directory(root)
@@ -335,7 +372,8 @@ def verify_release(source, release, pin, *, tracker=False, public=False):
     raw = read_bytes(release / "catalog.json")
     require(hashlib.sha256(raw).hexdigest() == pin, "Catalog SHA-256 mismatch")
     catalog = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
-    require(isinstance(catalog, dict) and isinstance(catalog.get("layers"), list),
+    require(isinstance(catalog, dict) and set(catalog) == {"schema", "layers"}
+            and isinstance(catalog["layers"], list),
             "Invalid release catalog")
     # Reuse selection validation without depending on the author's manifest.
     spec = {"schema": catalog.get("schema"), "layers": []}
@@ -349,12 +387,19 @@ def verify_release(source, release, pin, *, tracker=False, public=False):
                                "files": [f.get("path") for f in layer["files"]]})
     doc = {"schema": 1, "files": files,
            "components": [{"id": owner} for owner in {f["component"] for f in files}]}
-    rebuilt = generate(root, doc, spec, tracker=tracker, public=public)
-    require(catalog == rebuilt, "Seed data and catalog disagree")
-    for layer in rebuilt["layers"]:
-        data = read_bytes(release / layer["torrent"])
-        require(hashlib.sha256(data).hexdigest() == layer["sha256"],
-                f"Torrent SHA-256 mismatch: {layer['torrent']}")
+    announce = None
+    for (name, version, entries), layer in zip(layers_from(doc, spec), catalog["layers"], strict=True):
+        # Derive the filename from a validated layer ID, never an arbitrary catalog path.
+        filename = name + ".torrent"
+        data = read_bytes(release / filename)
+        require(hashlib.sha256(data).hexdigest() == layer.get("sha256"),
+                f"Torrent SHA-256 mismatch: {filename}")
+        if tracker:
+            endpoint = embedded_tracker(data)
+            require(announce in (None, endpoint), "Mixed tracker URLs")
+            announce = endpoint
+        rebuilt, expected = layer_data(root, name, version, entries, announce, public)
+        require(data == rebuilt and layer == expected, "Seed data, torrent and catalog disagree")
     return pin
 
 
@@ -369,7 +414,7 @@ def main():
     parser.add_argument("--output", type=Path, help="New release directory for a build")
     parser.add_argument("--pin", help="Trusted SHA-256 of catalog.json for verification")
     parser.add_argument("--tracker", action="store_true",
-                        help="Include the project HTTPS announce URL in each layer (offline)")
+                        help="Build with the manifest tracker or verify a pinned tracked release")
     parser.add_argument("--public", action="store_true",
                         help="Omit the private flag to allow DHT and peer exchange (requires --tracker)")
     args = parser.parse_args()

@@ -293,7 +293,9 @@ The launcher checks the signed file list before previewing staging space. After 
 the tracker, DHT and peers can see your IP and requested torrent identifiers.
 The repair downloader exchanges metadata and peer addresses. File uploads
 run only in the separately authorized seeding session.
-It verifies the approved files before copying any into the installation.
+Both use the [signed tracker setting](tools/DATA_RELEASES.md#changing-the-tracker)
+when present and the verified torrent's own tracker otherwise.
+The launcher verifies the approved files before copying any into the installation.
 Cancelling during the copy keeps files already added.
 
 ### GitHub file lists
