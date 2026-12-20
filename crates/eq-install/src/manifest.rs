@@ -9,6 +9,8 @@ use serde::Deserialize;
 #[cfg(test)]
 mod graphics_choice_tests;
 mod p99;
+#[cfg(test)]
+mod p99_precedence_tests;
 mod publisher;
 pub use p99::{P99Release, p99_release};
 pub use publisher::{Archive, Publisher};
@@ -37,6 +39,26 @@ struct Profile {
     components: Vec<String>,
     #[serde(default)]
     optional: Vec<String>,
+}
+
+// Only a canonical, explicitly required server component has authority over
+// other layers. An optional pack cannot acquire it through a dependency.
+fn p99_version(id: &str) -> bool {
+    id.strip_prefix("p99-v").is_some_and(|n| {
+        !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok()
+    })
+}
+
+impl Profile {
+    fn p99_component(&self) -> Option<&str> {
+        if self.server != "p99" {
+            return None;
+        }
+        self.components
+            .iter()
+            .map(String::as_str)
+            .find(|id| p99_version(id))
+    }
 }
 
 #[derive(Deserialize)]
@@ -229,7 +251,13 @@ pub fn texture_changes(
     }
     let mut desired: BTreeMap<_, _> = selected.files.iter().map(|f| (&f.path, f)).collect();
     let mut changes = Vec::new();
+    let server = preset.p99_component();
     for original in stock.files {
+        // Switching and reverting both leave authoritative server files alone,
+        // even when a pack explicitly lists the patch among its overrides.
+        if Some(original.component.as_str()) == server {
+            continue;
+        }
         let Some(available) = variants.get(&original.path) else {
             continue;
         };
@@ -297,6 +325,19 @@ pub fn resolve(json: &[u8], profile: &str, extras: &[String]) -> Result<Selectio
             pending.extend(index[id].requires.iter().map(String::as_str));
         }
     }
+    let server = preset.p99_component();
+    if let Some(id) = server {
+        ensure!(
+            !index[id].graphics && index[id].map_for.is_none(),
+            "P99 server files cannot be a graphics pack or conditional map layer"
+        );
+        ensure!(
+            selected
+                .iter()
+                .all(|&other| other == id || !p99_version(other)),
+            "A P99 profile cannot select multiple server file versions"
+        );
+    }
     // Evaluate after the dependency closure so order never matters. Map
     // leaves cannot select more content, including the zones they depict.
     for component in &manifest.components {
@@ -337,6 +378,12 @@ pub fn resolve(json: &[u8], profile: &str, extras: &[String]) -> Result<Selectio
                     );
                 }
             }
+        }
+        // Validate every contributor before resolving precedence. A server
+        // file stays authoritative even over a declared override of the patch.
+        if let Some(winner) = owners.iter().find(|e| Some(e.component.as_str()) == server) {
+            files.push((*winner).clone());
+            continue;
         }
         // Only an explicit override can displace a selected owner. A fork
         // produces competing winners, so never pick whichever was listed last.
