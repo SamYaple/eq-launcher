@@ -512,6 +512,28 @@ mod tests {
     }
 
     #[test]
+    fn losing_backup_space_does_not_switch_versions() -> Result<()> {
+        let f = Fixture::new()?;
+        let plan = f.review(Operation::Update)?;
+        // Review the complete update, prepare and install the isolated copy,
+        // and unpack it. Space disappears just before saving the prior version.
+        let high = u64::MAX;
+        let err =
+            space::with_available(&[high, high, high, high, 0], || f.apply(&plan)).unwrap_err();
+        assert!(err.to_string().contains("shortfall"));
+        f.verify(b"old")?;
+        assert!(!backup(&f.root, &f.pins[0]).exists());
+        f.apply(&plan)?;
+        let back = f.review(Operation::Rollback)?;
+        let err = space::with_available(&[high, 0], || f.apply(&back)).unwrap_err();
+        assert!(err.to_string().contains("shortfall"));
+        f.verify(b"new")?;
+        assert_eq!(fs::read(backup(&f.root, &f.pins[0]))?, b"old");
+        assert!(!backup(&f.root, &f.pins[1]).exists());
+        Ok(())
+    }
+
+    #[test]
     fn current_production_pins_match_package_identity() -> Result<()> {
         let current = release()?;
         let pins = approved(&current);

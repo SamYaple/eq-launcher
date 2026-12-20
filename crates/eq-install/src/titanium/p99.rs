@@ -218,6 +218,11 @@ pub(super) fn apply(
 ) -> Result<()> {
     let mut plan = space::Plan::default();
     budget(&mut plan, root, pkg);
+    plan.additions.push(Allocation {
+        directory: root.to_owned(),
+        bytes: super::INVENTORY_RESERVE,
+        present: 0,
+    });
     space::check(&plan)?;
     let temp = tempfile::tempdir_in(root.parent().context("Missing staging directory")?)?;
     archive::extract(&pkg.bytes, temp.path(), &pkg.items, control)?;
@@ -259,6 +264,38 @@ pub(super) fn apply(
             },
         });
     }
+    Ok(())
+}
+
+#[test]
+fn payload_recheck_includes_the_reviewed_server_patch() -> Result<()> {
+    use super::{Remaining, Source, preview};
+    let dir = tempfile::tempdir()?;
+    let package = Package {
+        version: 63,
+        bytes: Arc::from([]),
+        items: Arc::from([archive::Item {
+            path: "example.dat".into(),
+            size: 17,
+            sha256: "0".repeat(64),
+        }]),
+        source: "synthetic".into(),
+        digest: String::new(),
+        warning: None,
+    };
+    let dest = dir.path().join("new");
+    let plain = space::with_available(&[u64::MAX], || preview(&dest, Source::Archive))?;
+    let available = space::with_available(&[u64::MAX], || {
+        plain.stage_budget(dir.path(), Remaining::Payload)
+    })?
+    .required;
+    let patched = space::with_available(&[u64::MAX], || plain.with_p99(package))?;
+    let err = space::with_available(&[available], || {
+        patched.stage_budget(dir.path(), Remaining::Payload)
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("shortfall"));
+    assert!(fs::read_dir(dir.path())?.next().is_none());
     Ok(())
 }
 

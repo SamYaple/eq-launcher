@@ -61,6 +61,17 @@ pub enum Stage {
     Install,
 }
 
+impl Stage {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Download => "downloading",
+            Self::ExtractIsos => "extracting ISO images",
+            Self::StageCabinets => "staging cabinet files",
+            Self::Install => "installing files",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VolumeBudget {
     /// Representative directory. Several aliases can share this budget.
@@ -219,15 +230,26 @@ fn check_with(
     // paths could alias one volume and use the lowest available byte count.
     let mut volumes = BTreeMap::new();
     type Bucket = fn(&mut Costs) -> &mut u64;
-    let groups: [(&[Allocation], Bucket); 6] = [
-        (&plan.zip, |costs| &mut costs.zip),
-        (&plan.isos, |costs| &mut costs.isos),
-        (&plan.cabinets, |costs| &mut costs.cabinets),
-        (&plan.additions, |costs| &mut costs.destination),
-        (&plan.backups, |costs| &mut costs.destination),
-        (&plan.scratch, |costs| &mut costs.scratch),
+    let groups: [(&[Allocation], Stage, Bucket); 6] = [
+        (&plan.zip, Stage::Download, |costs| &mut costs.zip),
+        (&plan.isos, Stage::ExtractIsos, |costs| &mut costs.isos),
+        (&plan.cabinets, Stage::StageCabinets, |costs| {
+            &mut costs.cabinets
+        }),
+        (&plan.additions, Stage::Install, |costs| {
+            &mut costs.destination
+        }),
+        (&plan.backups, Stage::Install, |costs| {
+            &mut costs.destination
+        }),
+        (&plan.scratch, Stage::Download, |costs| &mut costs.scratch),
     ];
-    for file in groups.into_iter().flat_map(|(files, _)| files) {
+    // When probing fails, we cannot safely calculate a peak or
+    // shortfall. Report the first stage that needs this path instead.
+    for (file, stage) in groups
+        .into_iter()
+        .flat_map(|(files, stage, _)| files.iter().map(move |file| (file, stage)))
+    {
         ensure!(
             file.present <= file.bytes,
             "resumed bytes exceed planned size"
@@ -238,13 +260,15 @@ fn check_with(
         {
             let volume = query(&file.directory).with_context(|| {
                 format!(
-                    "Cannot determine available space for {}.",
+                    "Cannot determine available space for {} in {}.",
+                    stage.action(),
                     file.directory.display()
                 )
             })?;
             ensure!(
                 volume.unit > 0,
-                "Unknown disk allocation unit for {}",
+                "Unknown disk allocation unit for {} in {}",
+                stage.action(),
                 file.directory.display()
             );
             entry.insert(volume);
@@ -252,7 +276,7 @@ fn check_with(
     }
     let uncertain = volumes.values().any(|v| v.id.is_none());
     let mut totals = BTreeMap::new();
-    for (items, bucket) in groups {
+    for (items, _, bucket) in groups {
         for file in items {
             let remaining = file.bytes.max(1) - file.present;
             if remaining == 0 {
@@ -278,12 +302,7 @@ fn check_with(
     }
     totals.into_values().map(|(directory, available, costs)| {
         let (stage, required) = costs.peak(plan.remove_zip_after_verification)?;
-        let stage_name = match stage {
-            Stage::Download => "downloading",
-            Stage::ExtractIsos => "extracting ISO images",
-            Stage::StageCabinets => "staging cabinet files",
-            Stage::Install => "installing files",
-        };
+        let stage_name = stage.action();
         ensure!(available >= required,
             "Insufficient disk space for {stage_name} in {}. Space required {}, available {}, shortfall {}.",
             directory.display(), amount(required), amount(available), amount(required - available));

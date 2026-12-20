@@ -221,6 +221,7 @@ pub(super) fn extract(
     work: &Path,
     payload: &Path,
     control: &Control<'_>,
+    before_payload: impl FnOnce() -> Result<()>,
 ) -> Result<Vec<Entry>> {
     ensure!(!control.cancel.load(Ordering::Relaxed), "cancelled");
     ensure!(isos.len() == DISCS.len(), "expected five Titanium images");
@@ -236,7 +237,8 @@ pub(super) fn extract(
     }
     let cab = parse_header_file(&work.join("data1.hdr"))?;
     let files = game_files(&cab)?;
-    super::budget(payload, super::Remaining::Payload)?;
+    // Only the enclosing plan knows whether a server patch must also fit.
+    before_payload()?;
     let mut entries = Vec::with_capacity(FILES);
     (control.progress)(0, FILES);
     for (path, file) in files {
@@ -390,14 +392,28 @@ mod tests {
             progress: &|_, _| panic!("unexpected extraction"),
         };
         let discs = vec![PathBuf::new(); 5];
-        let error = extract(&discs, work.path(), payload.path(), &control).unwrap_err();
+        let error = extract(
+            &discs,
+            work.path(),
+            payload.path(),
+            &control,
+            || unreachable!(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("empty staging"));
         assert_eq!(fs::read(marker).unwrap(), b"existing");
-        let error = extract(&discs, work.path(), work.path(), &control).unwrap_err();
+        let error = extract(
+            &discs,
+            work.path(),
+            work.path(),
+            &control,
+            || unreachable!(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("separate staging"));
         cancel.store(true, Ordering::Relaxed);
         assert_eq!(
-            extract(&[], work.path(), work.path(), &control)
+            extract(&[], work.path(), work.path(), &control, || unreachable!())
                 .unwrap_err()
                 .to_string(),
             "cancelled"

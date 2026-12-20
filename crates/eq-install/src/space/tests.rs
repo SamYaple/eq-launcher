@@ -121,13 +121,22 @@ fn insufficient_or_unknown_target_stops_the_plan_before_download() {
     ] {
         assert!(err.contains(detail), "{err}");
     }
-    assert!(
-        check_with(&plan(), |dir| {
-            ensure!(dir != Path::new("target"), "unknown");
+    for (directory, stage) in [
+        ("downloads", "downloading"),
+        ("temp", "extracting ISO images"),
+        ("target", "installing files"),
+    ] {
+        let message = check_with(&plan(), |dir| {
+            ensure!(dir != Path::new(directory), "unknown");
             Ok(disk(1))
         })
-        .is_err()
-    );
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.contains(stage) && message.contains(directory),
+            "{message}"
+        );
+    }
     assert!(check_with(&plan(), |_| Ok(Volume { unit: 0, ..disk(1) })).is_err());
 }
 

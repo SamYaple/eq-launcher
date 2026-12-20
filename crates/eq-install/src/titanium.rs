@@ -25,6 +25,7 @@ pub const ZIP_SIZE: u64 = 3_632_472_747;
 pub const FILE_COUNT: usize = 4867;
 pub const GAME_BYTES: u64 = 3_777_223_461;
 pub const INVENTORY: &str = "Titanium.inventory.json";
+const INVENTORY_RESERVE: u64 = 16 * 1024 * 1024;
 
 /// Read the local inventory without following links or opening special files.
 /// Missing metadata is normal for installations created outside the launcher.
@@ -96,14 +97,14 @@ impl Plan {
         } else {
             Remaining::All
         };
-        self.stage_budget(remaining)
+        self.stage_budget(&self.parent, remaining)
     }
-    fn stage_budget(&self, remaining: Remaining) -> Result<VolumeBudget> {
-        self.check_remaining(allocation_plan(&self.parent, remaining))
+    fn stage_budget(&self, directory: &Path, remaining: Remaining) -> Result<VolumeBudget> {
+        self.check_remaining(directory, allocation_plan(directory, remaining))
     }
-    fn check_remaining(&self, mut plan: space::Plan) -> Result<VolumeBudget> {
+    fn check_remaining(&self, directory: &Path, mut plan: space::Plan) -> Result<VolumeBudget> {
         if let Some(pkg) = &self.p99 {
-            p99::budget(&mut plan, &self.parent, pkg);
+            p99::budget(&mut plan, directory, pkg);
         }
         space::check(&plan)?
             .pop()
@@ -113,7 +114,7 @@ impl Plan {
         self.recheck()?;
         let mut cost = allocation_plan(&self.parent, Remaining::All);
         cost.zip[0].present = present;
-        self.check_remaining(cost)?;
+        self.check_remaining(&self.parent, cost)?;
         Ok(())
     }
 
@@ -121,7 +122,7 @@ impl Plan {
         if let Err(error) = fs::remove_file(zip) {
             // The retained ZIP already occupies space. Charge only the
             // remaining work alongside it and keep TempDir cleanup armed.
-            self.stage_budget(Remaining::Cabinets)
+            self.stage_budget(&self.parent, Remaining::Cabinets)
                 .with_context(|| format!("Cannot release temporary ZIP space ({error})"))?;
         }
         Ok(())
@@ -207,7 +208,7 @@ fn allocation_plan(parent: &Path, remaining: Remaining) -> space::Plan {
         },
         cabinets,
         additions,
-        scratch: vec![file(16 * 1024 * 1024)],
+        scratch: vec![file(INVENTORY_RESERVE)],
         remove_zip_after_verification: true,
         ..Default::default()
     }
@@ -329,7 +330,7 @@ fn read_images(
             for (i, (path, size)) in paths.iter().zip(image_sizes(paths)?).enumerate() {
                 stage("Copying and checking local discs");
                 plan.recheck()?;
-                plan.check_remaining(cost.clone())?;
+                plan.check_remaining(&plan.parent, cost.clone())?;
                 let private = dir.join(format!("{i}.iso"));
                 copy_input(path, &private, size, control)?;
                 let hash = hash_file(&private, control)?;
@@ -398,6 +399,16 @@ fn verify_payload(payload: &Path, files: &[Entry], control: &Control<'_>) -> Res
             && report.findings.iter().all(|f| f.state == State::Verified),
         "Staged installation failed its integrity check"
     );
+    // The scan may take minutes. Recheck the actual remaining write with
+    // all media and the staged payload already occupying this volume.
+    space::check(&space::Plan {
+        additions: vec![Allocation {
+            directory: payload.to_owned(),
+            bytes: doc.len() as u64,
+            present: 0,
+        }],
+        ..Default::default()
+    })?;
     File::create_new(payload.join(INVENTORY))?.write_all(&doc)?;
     Ok(())
 }
@@ -446,13 +457,18 @@ pub fn install(plan: Plan, control: &Control<'_>, stage: &dyn Fn(&'static str)) 
     let paths = read_images(&plan, root, control, stage)?;
     active(control)?;
     plan.recheck()?;
-    plan.stage_budget(Remaining::Cabinets)?;
+    plan.stage_budget(root, Remaining::Cabinets)?;
     let cabinets = root.join("cabinets");
     let payload = root.join("payload");
     fs::create_dir(&cabinets)?;
     fs::create_dir(&payload)?;
-    stage("Reading disc cabinets and extracting game files");
-    let mut files = discs::extract(&paths, &cabinets, &payload, control)?;
+    stage("Reading disc cabinets");
+    let mut files = discs::extract(&paths, &cabinets, &payload, control, || {
+        stage("Extracting game files");
+        plan.recheck()?;
+        plan.stage_budget(&payload, Remaining::Payload)?;
+        Ok(())
+    })?;
     ensure!(
         files.len() == FILE_COUNT
             && files.iter().map(|f| f.size).sum::<u64>() == GAME_BYTES

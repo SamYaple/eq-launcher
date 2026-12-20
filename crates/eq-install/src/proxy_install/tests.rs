@@ -51,6 +51,20 @@ fn fixture(dir: &Path, bytes: &[u8], zipped: bool) -> Result<Plan> {
 }
 
 #[test]
+fn space_loss_before_transfer_or_unpack_never_publishes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let plan = fixture(&dir.path().canonicalize()?, &zip(&[MEMBER])?, true)?;
+    for samples in [&[0][..], &[u64::MAX, 0]] {
+        let error = space::with_available(samples, || install(&plan, 0, &control())).unwrap_err();
+        assert!(error.to_string().contains("shortfall"));
+        assert!(!plan.destination().exists());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        assert!(plan.local.as_ref().unwrap().is_file());
+    }
+    Ok(())
+}
+
+#[test]
 fn reuse_only_an_intact_pinned_executable() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut plan = fixture(&dir.path().canonicalize()?, DATA, false)?;

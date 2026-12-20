@@ -147,6 +147,12 @@ fn staged_installation_needs_exact_content_before_saving_inventory() -> Result<(
     fs::write(dir.join("unexpected"), b"extra")?;
     assert!(verify_payload(&dir, &files, &control()).is_err());
     fs::remove_file(dir.join("unexpected"))?;
+    let error = space::with_available(&[space::MARGIN], || {
+        verify_payload(&dir, &files, &control())
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("shortfall"));
+    assert!(!dir.join(INVENTORY).exists());
     verify_payload(&dir, &files, &control())?;
     let selected = manifest::resolve(&fs::read(dir.join(INVENTORY))?, "titanium", &[])?;
     assert_eq!(selected.files, files);
