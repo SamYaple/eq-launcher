@@ -134,7 +134,7 @@ builds may lack these modes. The launcher never supplies login credentials.
    account files with the proxy. The proxy keeps its standalone controls.
 3. Reuse a running proxy or start it in the tray. If the proxy launches
    the game, leave Play to the proxy. Otherwise confirm that the proxy is
-   ready in the proxy dialog. The Titanium Client requires a matching loopback
+   ready using **Proxy settings** beside the SSO checkbox. The Titanium Client requires a matching loopback
    endpoint in `eqhost.txt`. The MA Client receives the local host and port for its
    P99 preset. The player confirms readiness because the proxy has no
    external readiness signal. Closing the launcher leaves the game and proxy running.

@@ -23,8 +23,24 @@ fn proxy_toggle_preserves_play_layout_and_never_launches() {
                 _ => None,
             })
         };
-        for obsolete in ["Choose proxy", "Install proxy", "Review launch"] {
+        for obsolete in [
+            "Choose proxy",
+            "Install proxy",
+            "Review launch",
+            "Offline zone viewer",
+            "Project 1999 via proxy",
+            "Set up proxy and confirm readiness",
+            "Sign in to Project 1999 in the game",
+            "Use this installation’s login settings",
+        ] {
             assert!(find(obsolete).is_none());
+        }
+        let settings = find("Proxy settings");
+        assert_eq!(settings.is_some(), checked);
+        if let Some(link) = settings {
+            let checkbox = find("Use P99 Login Proxy").unwrap();
+            assert!(link.left() > checkbox.right());
+            assert!((link.center().y - checkbox.center().y).abs() < 2.);
         }
         [
             "Verify files",
@@ -37,7 +53,53 @@ fn proxy_toggle_preserves_play_layout_and_never_launches() {
     };
     let before = frame(&mut session, false);
     assert_eq!(before, frame(&mut session, true));
+    session.ready = true;
+    assert_eq!(before, frame(&mut session, true));
     assert_eq!(before, frame(&mut session, false));
+    assert!(session.game.is_none() && session.proxy_child.is_none());
+}
+
+#[test]
+fn inline_proxy_settings_reopens_controls_without_starting_a_process() {
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let mut session = Session {
+        use_sso: true,
+        proxy: Some("fixture.exe".into()),
+        ..Default::default()
+    };
+    let mut draw = |events| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(session.draw(ui, "Not checked", true), Action::Stay);
+            },
+        );
+        out.textures_delta.clear();
+        out
+    };
+    let pos = draw(vec![])
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Proxy settings" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("proxy link");
+    let mut events = vec![egui::Event::PointerMoved(pos)];
+    events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }));
+    draw(events);
+    assert!(session.proxy_dialog && !session.ready && session.managed.is_none());
     assert!(session.game.is_none() && session.proxy_child.is_none());
 }
 

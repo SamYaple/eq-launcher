@@ -343,17 +343,28 @@ impl Session {
 
     fn proxy_ui(&mut self, ui: &mut Ui) {
         field(ui, "Single sign-on", |ui| {
-            if ui.add_enabled(!self.offline,
-                egui::Checkbox::new(&mut self.use_sso, "Use P99 Login Proxy"))
-                .on_hover_text("Verifies the proxy and downloads v2.0.1 from GitHub if needed. Opening the proxy is a separate step.")
-                .on_disabled_hover_text("Unavailable offline")
-                .changed()
-            {
-                self.ready = false;
-                if self.use_sso {
-                    self.enable_proxy();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.offline,
+                    egui::Checkbox::new(&mut self.use_sso, "Use P99 Login Proxy"))
+                    .on_hover_text("Verifies the proxy and downloads v2.0.1 from GitHub if needed. Opening the proxy is a separate step.")
+                    .on_disabled_hover_text("Unavailable offline")
+                    .changed()
+                {
+                    self.ready = false;
+                    if self.use_sso {
+                        self.enable_proxy();
+                    }
                 }
-            }
+                if self.use_sso {
+                    ui.add_space(8.);
+                    if ui.link("Proxy settings")
+                        .on_hover_text("Configure the proxy or confirm it’s ready before launching EQ.")
+                        .clicked()
+                    {
+                        self.proxy_dialog = true;
+                    }
+                }
+            });
         });
     }
 
@@ -408,28 +419,8 @@ impl Session {
 
     fn launch_ui(&mut self, ui: &mut Ui) {
         let can_launch = !self.use_sso || self.ready;
-        let mode = if self.offline {
-            "Offline zone viewer"
-        } else if self.use_sso {
-            if self.ready {
-                "Project 1999 via proxy"
-            } else {
-                "Set up proxy and confirm readiness"
-            }
-        } else if self.native.is_some() {
-            "Sign in to Project 1999 in the game"
-        } else {
-            "Use this installation’s login settings"
-        };
         ui.add_space(4.);
         ui.horizontal(|ui| {
-            if self.use_sso {
-                if ui.link(mode).on_hover_text("Open proxy controls").clicked() {
-                    self.proxy_dialog = true;
-                }
-            } else {
-                ui.colored_label(MUTED, mode);
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if primary(ui, "Launch EQ", can_launch)
                     && let Err(error) = self.launch_game()
