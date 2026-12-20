@@ -396,12 +396,25 @@ fn replaceable(entry: &Entry) -> bool {
         ))
 }
 
+#[derive(Clone, Copy, Default)]
+struct Replacements<'a> {
+    damaged: bool,
+    // A previous signed digest during preview or the approved digest at staging.
+    packs: Option<&'a HashMap<String, Fingerprint>>,
+}
+
+impl Replacements<'_> {
+    fn enabled(self) -> bool {
+        self.damaged || self.packs.is_some_and(|files| !files.is_empty())
+    }
+}
+
 fn target_candidate(
     target: &Root,
     entry: &Entry,
     control: &Control<'_>,
     rules: Option<&Rules>,
-    replace: bool,
+    replace: Replacements<'_>,
 ) -> (Action, Option<Fingerprint>) {
     let skip = |reason| (Action::Skip(reason), None);
     if crate::scan::local_setting(&entry.path) {
@@ -414,7 +427,7 @@ fn target_candidate(
     };
     if let Some(size) = installed {
         const SIZE: &str = "installed size differs, file preserved";
-        if size != entry.size && rules.is_none() && !replace {
+        if size != entry.size && rules.is_none() && !replace.enabled() {
             return skip(SIZE);
         }
         let Ok(actual) = crate::fingerprint(&target.path.join(&entry.path), control) else {
@@ -440,7 +453,10 @@ fn target_candidate(
         }) {
             return (Action::Keep, None);
         }
-        if replace && replaceable(entry) {
+        let update = matches!(entry.kind, crate::Kind::Map | crate::Kind::Skin)
+            && torrent::eligible(entry)
+            && replace.packs.and_then(|known| known.get(&entry.path)) == Some(&actual);
+        if update || (replace.damaged && replaceable(entry)) {
             return (Action::Add, Some(actual));
         }
         return skip(reason);
@@ -498,7 +514,14 @@ pub fn preview_with_exceptions(
     control: &Control<'_>,
     config: Option<&Path>,
 ) -> Result<Plan> {
-    preview_impl(target, donor, selected, control, config, false)
+    preview_impl(
+        target,
+        donor,
+        selected,
+        control,
+        config,
+        Replacements::default(),
+    )
 }
 
 /// Also propose reviewed replacements for managed assets with verified donor
@@ -510,7 +533,17 @@ pub fn preview_with_replacements(
     control: &Control<'_>,
     config: Option<&Path>,
 ) -> Result<Plan> {
-    preview_impl(target, donor, selected, control, config, true)
+    preview_impl(
+        target,
+        donor,
+        selected,
+        control,
+        config,
+        Replacements {
+            damaged: true,
+            packs: None,
+        },
+    )
 }
 
 fn load_rules(
@@ -535,7 +568,7 @@ fn preview_impl(
     selected: &Selection,
     control: &Control<'_>,
     config: Option<&Path>,
-    replace: bool,
+    replace: Replacements<'_>,
 ) -> Result<Plan> {
     check_cancel(control)?;
     ensure!(
@@ -545,7 +578,7 @@ fn preview_impl(
         "incomplete selection"
     );
     let target = Root::open(target).context("cannot open target")?;
-    let rules = load_rules(config, &target.path, selected, replace)?;
+    let rules = load_rules(config, &target.path, selected, replace.enabled())?;
     let donor = Root::open(donor).context("cannot open donor")?;
     ensure!(
         !target.contains(&donor)? && !donor.contains(&target)?,

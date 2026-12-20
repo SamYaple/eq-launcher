@@ -63,7 +63,7 @@ impl Launcher {
     }
 
     fn use_inventory(&mut self, bundle: Bundle, request: Option<Request>) -> Result<()> {
-        let next = bundle.inventory()?;
+        let mut next = bundle.inventory()?;
         let release = bundle.p99_release()?;
         let packs = self.catalog.name == torrents::NAME;
         let changed = packs && next.bytes != self.catalog.bytes;
@@ -77,6 +77,16 @@ impl Launcher {
                 && (self.catalog.name == DEMO_NAME || self.catalog.profiles.is_empty())
                 && self.error.is_none()
         {
+            if changed && next.profiles.contains(&self.catalog.profile) {
+                next.switch_profile(self.catalog.profile.clone())?;
+                next.extras.clear();
+                for i in 0..next.options.len() {
+                    if self.catalog.extras.contains(&next.options[i].id) {
+                        next.set_extra(i, true);
+                    }
+                }
+                next.conflict = next.selection().err().map(|e| e.to_string());
+            }
             self.catalog = next;
             self.include_damaged = false;
         }

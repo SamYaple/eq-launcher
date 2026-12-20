@@ -157,6 +157,33 @@ fn snapshot_enforces_the_same_version_time_and_signature_policy() -> Result<()> 
 }
 
 #[test]
+fn historical_catalog_identifies_old_maps_but_cannot_supply_downloads() -> Result<()> {
+    let f = Fixture::new("test")?;
+    let repo = f.repo();
+    f.write(1, |_, m, c| {
+        let mut file = m["files"][0].clone();
+        file["path"] = "maps/example.txt".into();
+        file["kind"] = "map".into();
+        m["files"].as_array_mut().unwrap().push(file.clone());
+        c["layers"][0]["files"].as_array_mut().unwrap().push(file);
+    })?;
+    let old = refresh(&repo)?;
+    f.publish(2)?;
+    let new = refresh(&repo)?;
+    assert_eq!(repo.previous_packs(&new)?[0].path, "maps/example.txt");
+    assert!(repo.recheck(&old, &control()).is_err());
+    f.publish(3)?;
+    let renewal = refresh(&repo)?;
+    assert_eq!(repo.previous_packs(&renewal)?.len(), 1);
+    let path = repo.directory.join("previous.json");
+    let mut record = preferences::load::<Record>(&path)?.unwrap();
+    record.signature[0] ^= 1;
+    preferences::save(&path, &record)?;
+    assert!(repo.previous_packs(&renewal).is_err());
+    Ok(())
+}
+
+#[test]
 fn same_signed_index_reuses_only_verified_payloads() -> Result<()> {
     let f = Fixture::new("signer")?;
     let repo = f.repo();

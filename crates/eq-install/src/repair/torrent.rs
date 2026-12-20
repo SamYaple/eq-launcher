@@ -19,6 +19,8 @@ use std::{
 pub mod catalog;
 pub mod remote;
 
+use super::Replacements;
+
 #[derive(Clone, Debug)]
 pub struct Plan {
     target: Root,
@@ -38,7 +40,7 @@ pub struct Plan {
 
 impl Plan {
     /// Entire requested download set. Includes reviewed replacements only on
-    /// a plan explicitly made by [preview_with_replacements].
+    /// a plan explicitly made by [preview_with_replacements] or [preview_current].
     pub fn additions(&self) -> &[Entry] {
         &self.approved.files
     }
@@ -371,7 +373,7 @@ pub fn preview(
         available,
         control,
         config,
-        false,
+        Replacements::default(),
     )
 }
 
@@ -392,8 +394,56 @@ pub fn preview_with_replacements(
         available,
         control,
         config,
-        true,
+        Replacements {
+            damaged: true,
+            packs: None,
+        },
     )
+}
+
+/// Compare selected assets with the current authenticated catalog. The previous
+/// signed pack fingerprints can only identify existing, unmodified files.
+/// They never supply a download URL or authorize a different destination.
+pub fn preview_current(
+    target: &Path,
+    staging_parent: &Path,
+    selected: &Selection,
+    available: &[Entry],
+    control: &Control<'_>,
+    config: Option<&Path>,
+    options: UpdateOptions<'_>,
+) -> Result<Plan> {
+    let packs = options
+        .previous
+        .iter()
+        .filter(|file| matches!(file.kind, Kind::Map | Kind::Skin) && eligible(file))
+        .map(|file| {
+            (
+                file.path.clone(),
+                Fingerprint {
+                    size: file.size,
+                    sha256: file.sha256.clone(),
+                },
+            )
+        })
+        .collect();
+    preview_impl(
+        target,
+        staging_parent,
+        selected,
+        available,
+        control,
+        config,
+        Replacements {
+            damaged: options.include_damaged,
+            packs: Some(&packs),
+        },
+    )
+}
+
+pub struct UpdateOptions<'a> {
+    pub previous: &'a [Entry],
+    pub include_damaged: bool,
 }
 
 fn preview_impl(
@@ -403,7 +453,7 @@ fn preview_impl(
     available: &[Entry],
     control: &Control<'_>,
     config: Option<&Path>,
-    replace: bool,
+    replace: Replacements<'_>,
 ) -> Result<Plan> {
     check_cancel(control)?;
     ensure!(
@@ -424,7 +474,7 @@ fn preview_impl(
         !target.contains(&base)?,
         "Cannot stage inside the game folder"
     );
-    let rules = load_rules(config, &target.path, selected, replace)?;
+    let rules = load_rules(config, &target.path, selected, replace.enabled())?;
     let mut replacements = Vec::new();
     let mut before = HashMap::new();
     let mut backup_bytes = 0u64;
@@ -530,7 +580,10 @@ pub fn staged(plan: &Plan, staged_root: &Path, control: &Control<'_>) -> Result<
         &plan.approved,
         control,
         None,
-        !plan.before.is_empty(),
+        Replacements {
+            damaged: !plan.before.is_empty(),
+            packs: Some(&plan.before),
+        },
     )?;
     // A same-length edit, or an addition becoming a replacement, changes
     // what was approved even if the downloaded bytes are entirely valid.

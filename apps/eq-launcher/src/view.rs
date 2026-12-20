@@ -150,10 +150,26 @@ fn download_summary(
         .on_hover_text(path);
     }
     let modified = plan.replacements();
+    let pack =
+        |f: &eq_install::Entry| matches!(f.kind, eq_install::Kind::Map | eq_install::Kind::Skin);
     if !modified.is_empty() {
-        ui.colored_label(GOLD, format!(
-            "Back up and replace {} modified files. Originals will be kept in the game folder ({}).",
-            modified.len(), capacity(plan.backup_bytes())));
+        let updates = modified.iter().filter(|f| pack(f)).count();
+        if updates > 0 {
+            ui.label(format!("Pack files to update · {updates}"));
+        }
+        if modified.len() > updates {
+            ui.label(format!(
+                "Damaged files to replace · {}",
+                modified.len() - updates
+            ));
+        }
+        ui.colored_label(
+            GOLD,
+            format!(
+                "Originals will be backed up in the game folder ({}).",
+                capacity(plan.backup_bytes())
+            ),
+        );
     }
     ui.collapsing("Files to install", |ui| {
         let replacing: std::collections::HashSet<_> = modified.iter().map(|f| &f.path).collect();
@@ -164,7 +180,8 @@ fn download_summary(
             .show_rows(ui, 20., files.len(), |ui, rows| {
                 for file in &files[rows] {
                     let text = if replacing.contains(&file.path) {
-                        format!("Replace  ·  {}", file.path)
+                        let action = if pack(file) { "Update" } else { "Replace" };
+                        format!("{action}  ·  {}", file.path)
                     } else {
                         file.path.clone()
                     };

@@ -167,18 +167,25 @@ impl Bundle {
     ) -> Result<Preview> {
         let release = self.release(control)?;
         let catalog = release.catalog();
-        let preview = if include_damaged {
-            torrent::preview_with_replacements
-        } else {
-            torrent::preview
+        let previous = match self {
+            Self::Signed(data) => data.previous_packs(),
+            Self::Builtin { .. } => vec![],
         };
-        let plan = preview(
+        let plan = torrent::preview_current(
             root,
             staging,
             selected,
             catalog.available(),
             control,
-            crate::review::repair_config(crate::review::config_path(), include_damaged)?.as_deref(),
+            crate::review::repair_config(
+                crate::review::config_path(),
+                include_damaged || !previous.is_empty(),
+            )?
+            .as_deref(),
+            torrent::UpdateOptions {
+                previous: &previous,
+                include_damaged,
+            },
         )?;
         let groups = catalog.group(plan.additions())?;
         let labels = eq_install::manifest::component_labels(self.manifest())?;

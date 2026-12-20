@@ -211,9 +211,45 @@ impl Release {
     pub fn recheck(&self, control: &Control<'_>) -> Result<()> {
         production()?.recheck(self, control)
     }
+
+    /// Old signatures can identify unmodified assets, never supply downloads.
+    /// If the optional history is missing or invalid, preserve differences.
+    pub fn previous_packs(&self) -> Vec<crate::Entry> {
+        production()
+            .and_then(|repo| repo.previous_packs(self))
+            .unwrap_or_default()
+    }
 }
 
 impl Repository<'_> {
+    fn previous_packs(&self, current: &Release) -> Result<Vec<crate::Entry>> {
+        let Some(old) = preferences::load::<Record>(&self.directory.join("previous.json"))? else {
+            return Ok(vec![]);
+        };
+        old.validate()?;
+        ensure!(
+            (self.minimum..current.version()).contains(&old.checkpoint.version),
+            "Invalid pack history"
+        );
+        // Validate historical evidence at issuance. Only the current release
+        // (checked separately at real time) may authorize new bytes.
+        let mut policy = self.policy(Some(&old.checkpoint))?;
+        policy.now = serde_json::from_str::<Index<Pins>>(&old.index)?.issued_at;
+        let verified = super::verify(
+            &policy,
+            old.index.as_bytes(),
+            &old.signature,
+            old.manifest.as_bytes(),
+            old.catalog.as_bytes(),
+        )?;
+        Ok(catalog::parse(verified.catalog())?
+            .available()
+            .iter()
+            .filter(|f| matches!(f.kind, crate::Kind::Map | crate::Kind::Skin))
+            .cloned()
+            .collect())
+    }
+
     fn path(&self) -> PathBuf {
         self.directory.join("stable.json")
     }
@@ -385,6 +421,10 @@ impl Repository<'_> {
         active(control)?;
         if current.as_ref() != Some(release.record.as_ref()) {
             reserve(&self.directory, Record::MAX_BYTES)?;
+            if let Some(old) = current.filter(|old| old.catalog != release.record.catalog) {
+                preferences::save(&self.directory.join("previous.json"), &old)?;
+                reserve(&self.directory, Record::MAX_BYTES)?;
+            }
             preferences::save(&path, release.record.as_ref())?;
         }
         Ok(release)

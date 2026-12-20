@@ -778,6 +778,53 @@ fn forged_journal_is_never_an_instruction() -> Result<()> {
 }
 
 #[test]
+fn torrent_updates_recognized_pack_files_only_after_review() -> Result<()> {
+    let f = Fixture::new();
+    let scratch = f._tmp.path().join("staging");
+    let selected = selection(&["maps/a.txt", "maps/b.txt"]);
+    fs::create_dir(f.target.join("maps"))?;
+    let original = f.target.join("maps/a.txt");
+    fs::write(&original, b"previous")?;
+    fs::write(f.target.join("maps/b.txt"), b"personal")?;
+    let previous = crate::fingerprint(&original, &control())?;
+    let mut old = selected.files.clone();
+    for file in &mut old {
+        file.size = previous.size;
+        file.sha256.clone_from(&previous.sha256);
+    }
+    let plan = torrent::preview_current(
+        &f.target,
+        &scratch,
+        &selected,
+        &selected.files,
+        &control(),
+        None,
+        torrent::UpdateOptions {
+            previous: &old,
+            include_damaged: false,
+        },
+    )?;
+    assert_eq!(plan.replacements(), &selected.files[..1]);
+    assert_eq!(plan.unresolved().len(), 1);
+    assert_eq!(fs::read(&original)?, b"previous");
+    let stage = plan.create_stage()?;
+    fs::create_dir(stage.path().join("maps"))?;
+    fs::write(stage.path().join("maps/a.txt"), b"abc")?;
+    fs::write(&original, b"re-edits")?;
+    assert!(torrent::staged(&plan, stage.path(), &control()).is_err());
+    fs::write(&original, b"previous")?;
+    let verified = torrent::staged(&plan, stage.path(), &control())?;
+    assert_eq!(apply(&verified, &control())?, 1);
+    assert_eq!(fs::read(original)?, b"abc");
+    assert_eq!(fs::read(f.target.join("maps/b.txt"))?, b"personal");
+    assert_eq!(
+        fs::read(repair_folder(&f.target).join("0.original"))?,
+        b"previous"
+    );
+    Ok(())
+}
+
+#[test]
 fn torrent_replacement_requires_matching_original_review_and_verified_stage() -> Result<()> {
     let f = Fixture::new();
     let scratch = f._tmp.path().join("staging");
