@@ -209,6 +209,7 @@ impl Session {
             );
         }
         self.ready = false;
+        eq_install::titanium::profile::check_launch(plan.root(), plan.native_mode(), self.use_sso)?;
         self.game = Some(play::launch(&plan)?);
         self.message = Some("Game started. You can leave the launcher open.".into());
         Ok(())

@@ -57,6 +57,8 @@ pub struct Choice {
     pub label: String,
     pub kind: Kind,
     pub graphics: bool,
+    /// Direct prerequisites that always apply when this option is checked.
+    pub requires: Vec<String>,
 }
 
 /// A mixed component stays in the general content list. Installing a skin
@@ -79,6 +81,13 @@ pub fn choices(json: &[u8], profile: &str) -> Result<Vec<Choice>> {
             id: id.clone(),
             label: index[id].name().to_owned(),
             graphics: index[id].graphics,
+            requires: index[id]
+                .requires
+                .iter()
+                .map(|dep| index[dep])
+                .filter(|dep| dep.map_for.is_none())
+                .map(|dep| dep.name().to_owned())
+                .collect(),
             kind: kinds.get(id).copied().unwrap_or(&Kind::Required).clone(),
         })
         .collect())
@@ -869,6 +878,7 @@ mod tests {
                 "highres-4x-hd"
             ]
         );
+        assert_eq!(choices(DEMO, "classic").unwrap()[0].requires, ["shared"]);
         let classic = check(&demo(), &[]).unwrap();
         assert_eq!(classic.generation, "titanium");
         assert_eq!(classic.revision, "demo-4");

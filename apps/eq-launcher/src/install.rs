@@ -321,6 +321,13 @@ impl Wizard {
             });
             ui.separator();
             field(ui, "Server files", |ui| {
+                ui.collapsing("Profiles and requirements", |ui| {
+                    ui.label("Titanium needs all five discs or the complete ZIP. Files & packs shows the customization options available for a folder.");
+                    ui.label("Project 1999 needs Titanium and a reviewed P99 package, including dsetup.dll and spells_us.txt.");
+                    ui.label("Titanium Client runs on Windows or Linux with Wine. MA Client requires an x64 Windows or Linux build. Offline viewing needs no server package.");
+                    ui.colored_label(MUTED, "Quarm requires TAKP media. Setup is unavailable.");
+                    ui.colored_label(MUTED, "RoF2 is a separate generation. No setup or launch profile is available.");
+                });
                 if ui
                     .checkbox(&mut self.p99, "Include Project 1999 files")
                     .changed()

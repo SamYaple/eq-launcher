@@ -4,6 +4,7 @@ mod discs;
 pub(crate) mod fetch;
 mod images;
 pub mod p99;
+pub mod profile;
 #[cfg(test)]
 mod tests;
 

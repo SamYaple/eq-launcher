@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, fmt::Write, sync::Arc};
 const SIZE: u64 = 33_569_567;
 const HASH: &str = "9d9a427663b04f93d6ac82e674aaef09ca225f1da587c3625f966866c4af7fac";
 const LIMIT: u64 = 64 * 1024 * 1024;
+pub(super) const REQUIRED: [&str; 2] = ["dsetup.dll", "spells_us.txt"];
 const EXCLUDE: [&str; 5] = [
     "arena.eqg",
     "arena_environmentemitters.txt",
@@ -81,12 +82,9 @@ impl Package {
         }
         let items = archive::inspect(&bytes)?;
         ensure!(
-            items
+            REQUIRED.iter().all(|path| items
                 .iter()
-                .any(|i| i.path.eq_ignore_ascii_case("dsetup.dll"))
-                && items
-                    .iter()
-                    .any(|i| i.path.eq_ignore_ascii_case("spells_us.txt")),
+                .any(|item| item.size != 0 && item.path.eq_ignore_ascii_case(path))),
             "Incomplete P99 server package"
         );
         Ok(Self {

@@ -178,3 +178,26 @@ schema versions fail validation.
   directory names. Filesystem operations must additionally check links.
 - Resolution returns a sorted list of selected files and a sorted list of
   paths excluded by the selection. Excluding a file never authorizes deletion.
+
+## Desktop compatibility
+
+| Files | Server or mode | Launcher support |
+| --- | --- | --- |
+| Stock Titanium | Local installation | Original eqgame.exe on Windows or Linux with Wine. MA Client offline viewer on x64 Windows and Linux. |
+| Titanium with reviewed P99 files | Project 1999 | Original client or MA Client on the platforms above. Proxy routing requires P99 files on managed installs. |
+| TAKP | Quarm or TAKP | No verified media or overlay provider. No launcher preset. |
+| RoF2 | EQEmu | Separate generation with no verified media or launch contract. No launcher preset. |
+
+The setup wizard needs the complete Titanium ZIP or all five discs. Its
+server package must supply nonempty `dsetup.dll` and `spells_us.txt`.
+Managed profiles require the Titanium copy of `eqgame.exe`. Play checks
+these dependencies by ownership and size for P99. Use Verify files for a
+checksum scan. Existing folders without an inventory remain user-selected
+local installations. A partial zones and packs list cannot prove readiness.
+
+These limits reflect the MA Client source at `8ecfa5a1` and its pinned
+eq-network dependency at `889aadff`. The client recognizes Quarm but
+requires a separate TAKP tree. The Titanium checksum inventory skips
+absent files. Neither protocol selection nor inventory labels establish
+server acceptance. Generic schema validation still permits compatible
+file inventories for inspection without adding a desktop launch mode.

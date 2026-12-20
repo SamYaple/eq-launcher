@@ -102,6 +102,7 @@ struct Catalog {
     profiles: Vec<String>,
     profile: String,
     single_graphics: bool,
+    installed_profile: Option<titanium::profile::Profile>,
     options: Vec<manifest::Choice>,
     extras: BTreeSet<String>,
     conflict: Option<String>,
@@ -145,11 +146,19 @@ impl Catalog {
             profiles,
             profile,
             single_graphics,
+            installed_profile: None,
             options,
             extras,
             conflict: None,
         };
-        catalog.conflict = catalog.selection().err().map(|e| e.to_string());
+        let selection = catalog.selection();
+        if catalog.name == torrents::NAME {
+            ensure!(
+                selection.as_ref().is_ok_and(|s| s.generation == "titanium"),
+                "This pack source does not cover the Titanium installation"
+            );
+        }
+        catalog.conflict = selection.err().map(|e| e.to_string());
         Ok(catalog)
     }
 
@@ -157,11 +166,9 @@ impl Catalog {
         let Some(bytes) = titanium::read_inventory(root)? else {
             return Ok(None);
         };
-        let catalog = Self::load(bytes, titanium::INVENTORY.into())?;
-        ensure!(
-            catalog.profile == "titanium" && catalog.conflict.is_none(),
-            "Invalid Titanium inventory"
-        );
+        let profile = titanium::profile::inspect(&bytes)?;
+        let mut catalog = Self::load(bytes, titanium::INVENTORY.into())?;
+        catalog.installed_profile = Some(profile);
         Ok(Some(catalog))
     }
 
@@ -172,6 +179,7 @@ impl Catalog {
             profiles: vec![],
             profile: String::new(),
             single_graphics: false,
+            installed_profile: None,
             options: vec![],
             extras: BTreeSet::new(),
             conflict: Some("No matching file list is available for this installation.".into()),
@@ -253,8 +261,11 @@ impl Catalog {
                 if self.profiles.len() == 1 {
                     ui.label(if self.name == torrents::NAME {
                         "Classic zones + selected packs"
-                    } else if profile == "titanium" {
-                        "EverQuest Titanium"
+                    } else if let Some(installed) = &self.installed_profile {
+                        match installed {
+                            titanium::profile::Profile::Stock => "Stock Titanium",
+                            titanium::profile::Profile::Project1999(_) => "Titanium + Project 1999",
+                        }
                     } else {
                         &profile
                     });
@@ -269,14 +280,20 @@ impl Catalog {
                     self.switch_profile(profile)?;
                     changed = true;
                 }
-                ui.colored_label(
-                    MUTED,
-                    if self.single_graphics {
-                        TITANIUM_CLIENT
-                    } else {
-                        MA_CLIENT
-                    },
-                );
+                if let Some(profile) = &self.installed_profile {
+                    if let titanium::profile::Profile::Project1999(v) = profile {
+                        ui.colored_label(MUTED, format!("Server files v{v} required"));
+                    }
+                } else {
+                    ui.colored_label(
+                        MUTED,
+                        if self.single_graphics {
+                            TITANIUM_CLIENT
+                        } else {
+                            MA_CLIENT
+                        },
+                    );
+                }
                 Ok::<_, anyhow::Error>(())
             })
         })
@@ -319,7 +336,12 @@ impl Catalog {
                         // its label. A nested UI can inherit only a few spare pixels.
                         if ui
                             .checkbox(&mut enabled, name)
-                            .on_hover_text(&item.id)
+                            .on_hover_ui(|ui| {
+                                ui.label(&item.id);
+                                if !item.requires.is_empty() {
+                                    ui.label(format!("Requires {}", item.requires.join(", ")));
+                                }
+                            })
                             .changed()
                         {
                             toggles.push((index, enabled));

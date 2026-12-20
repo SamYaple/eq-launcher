@@ -9,7 +9,12 @@ fn managed_folder(root: &Path) -> Result<()> {
         "schema":1,"revision":"titanium-cds-1","generation":"titanium",
         "profiles":[{"id":"titanium","server":"eqemu","executable":"original","components":["titanium"]}],
         "components":[{"id":"titanium"}],
-        "files":[{"path":"test.dat","component":"titanium","kind":"required","size":1,"sha256":"0".repeat(64)}]
+        "files":[
+            {"path":"eqgame.exe","component":"titanium","kind":"required","size":12,
+             "sha256":eq_install::hash_file(&root.join("eqgame.exe"), &eq_install::Control {
+                cancel: &false.into(), progress: &|_, _| {}
+             })?},
+            {"path":"test.dat","component":"titanium","kind":"required","size":1,"sha256":"0".repeat(64)}]
     });
     fs::write(root.join(titanium::INVENTORY), serde_json::to_vec(&doc)?)?;
     Ok(())
@@ -147,6 +152,23 @@ fn play_verifies_directly_only_with_a_loaded_inventory() -> Result<()> {
 }
 
 #[test]
+fn foreign_generations_cannot_become_a_titanium_pack_source() -> Result<()> {
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../../manifests/demo.json"))?;
+    for (generation, server) in [("rof2", "eqemu"), ("takp", "quarm")] {
+        doc["generation"] = generation.into();
+        for profile in doc["profiles"].as_array_mut().unwrap() {
+            profile["server"] = server.into();
+        }
+        let bytes = serde_json::to_vec(&doc)?;
+        // Inventory inspection remains possible without enabling desktop repair.
+        assert!(manifest::resolve(&bytes, "classic", &[]).is_ok());
+        assert!(Catalog::load(bytes, torrents::NAME.into()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn source_and_inventory_follow_the_target_without_a_file_picker() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let managed = temp.path().join("managed");
@@ -156,7 +178,7 @@ fn source_and_inventory_follow_the_target_without_a_file_picker() -> Result<()> 
     app.donor = Some(temp.path().to_owned());
     app.set_inventory(&managed);
     assert!(!app.local_repair && app.donor.is_none());
-    assert_eq!(app.catalog.selection()?.files[0].path, "test.dat");
+    assert_eq!(app.catalog.selection()?.files[1].path, "test.dat");
     let other = temp.path().join("unmanaged");
     fs::create_dir(&other)?;
     fs::write(other.join("eqgame.exe"), b"fixture")?;
@@ -829,6 +851,7 @@ fn a_full_map_row_wraps_options_as_complete_checkboxes() -> Result<()> {
         label: label.into(),
         kind: Kind::Map,
         graphics: false,
+        requires: vec![],
     })
     .collect();
     let ctx = egui::Context::default();

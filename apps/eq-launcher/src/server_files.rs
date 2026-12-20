@@ -50,12 +50,10 @@ pub struct Panel {
 
 pub fn installed(root: &Path) -> Option<u32> {
     let buf = titanium::read_inventory(root).ok()??;
-    let doc: serde_json::Value = serde_json::from_slice(&buf).ok()?;
-    doc.get("revision")?
-        .as_str()?
-        .strip_prefix("titanium-p99-v")?
-        .parse()
-        .ok()
+    match titanium::profile::inspect(&buf).ok()? {
+        titanium::profile::Profile::Project1999(version) => Some(version),
+        titanium::profile::Profile::Stock => None,
+    }
 }
 
 pub fn describe(ui: &mut Ui, package: &Package) {
@@ -393,7 +391,23 @@ fn resuming_managed_game_offers_updates_without_checking_site() -> Result<()> {
         temp.path().join(titanium::INVENTORY),
         br#"{"revision":"titanium-p99-v62"}"#,
     )?;
+    assert!(installed(temp.path()).is_none());
     let mut updates = Updates::default();
+    let files = ["eqgame.exe", "dsetup.dll", "spells_us.txt"].map(|path| {
+        serde_json::json!({
+            "path":path, "component":if path=="eqgame.exe" {"titanium"} else {"p99-v62"},
+            "size":3,"kind":"required","sha256":"0".repeat(64)
+        })
+    });
+    let doc = serde_json::json!({
+        "schema":1,"generation":"titanium","revision":"titanium-p99-v62",
+        "profiles":[{"id":"titanium","server":"p99","executable":"original","components":["titanium","p99-v62"]}],
+        "components":[{"id":"titanium"},{"id":"p99-v62"}],"files":files
+    });
+    std::fs::write(
+        temp.path().join(titanium::INVENTORY),
+        serde_json::to_vec(&doc)?,
+    )?;
     updates.resume(temp.path());
     assert_eq!(updates.version, Some(62));
     assert!(!updates.panel.busy() && !updates.checking_site);
