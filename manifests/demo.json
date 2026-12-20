@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": "demo-3",
+  "revision": "demo-4",
   "generation": "titanium",
   "profiles": [
     {
@@ -15,6 +15,7 @@
         "maps",
         "maps-labels",
         "skin-duxaui",
+        "skin-rustle",
         "skin-rustle-4k",
         "eq-classic-hd",
         "highres-4x-hd"
@@ -33,6 +34,7 @@
         "maps",
         "maps-labels",
         "skin-duxaui",
+        "skin-rustle",
         "skin-rustle-4k",
         "legacy-eq-classic-hd",
         "legacy-highres-4x-hd"
@@ -75,8 +77,12 @@
       "label": "DuxaUI (demo)"
     },
     {
+      "id": "skin-rustle",
+      "label": "Rustle (demo)"
+    },
+    {
       "id": "skin-rustle-4k",
-      "label": "Rustle/4K (demo)"
+      "label": "Rustle 4K (demo)"
     },
     {
       "id": "stock-texture"
@@ -163,6 +169,13 @@
       "kind": "skin",
       "size": 28,
       "sha256": "618c20ba167922552d1655095a5b7cd328d631ec6df3769c20dc35fdc536e847"
+    },
+    {
+      "path": "uifiles/demo-rustle/demo.xml",
+      "component": "skin-rustle",
+      "kind": "skin",
+      "size": 28,
+      "sha256": "e93d834bb67d073d2c0a9586e4ac829749fd0c665b46faf0d1831ef9e7b1cb26"
     },
     {
       "path": "uifiles/demo-rustle-4k/demo.xml",

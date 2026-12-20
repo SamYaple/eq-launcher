@@ -863,6 +863,7 @@ mod tests {
                 "maps",
                 "maps-labels",
                 "skin-duxaui",
+                "skin-rustle",
                 "skin-rustle-4k",
                 "eq-classic-hd",
                 "highres-4x-hd"
@@ -870,7 +871,7 @@ mod tests {
         );
         let classic = check(&demo(), &[]).unwrap();
         assert_eq!(classic.generation, "titanium");
-        assert_eq!(classic.revision, "demo-3");
+        assert_eq!(classic.revision, "demo-4");
         assert_eq!(
             classic
                 .files
@@ -890,7 +891,8 @@ mod tests {
                 "maps/demo_1.txt",
                 "shared.dat",
                 "uifiles/demo-duxaui/demo.xml",
-                "uifiles/demo-rustle-4k/demo.xml"
+                "uifiles/demo-rustle-4k/demo.xml",
+                "uifiles/demo-rustle/demo.xml"
             ]
         );
         let expanded = check(&demo(), &["luclin"]).unwrap();
@@ -911,7 +913,8 @@ mod tests {
                 "maps/demo.txt",
                 "maps/demo_1.txt",
                 "uifiles/demo-duxaui/demo.xml",
-                "uifiles/demo-rustle-4k/demo.xml"
+                "uifiles/demo-rustle-4k/demo.xml",
+                "uifiles/demo-rustle/demo.xml"
             ]
         );
     }
@@ -922,6 +925,7 @@ mod tests {
             ("maps", "maps/demo.txt", Kind::Map),
             ("maps-labels", "maps/demo_1.txt", Kind::Map),
             ("skin-duxaui", "uifiles/demo-duxaui/demo.xml", Kind::Skin),
+            ("skin-rustle", "uifiles/demo-rustle/demo.xml", Kind::Skin),
             (
                 "skin-rustle-4k",
                 "uifiles/demo-rustle-4k/demo.xml",
@@ -945,7 +949,8 @@ mod tests {
                 "luclin.dat",
                 "maps/demo.txt",
                 "shared.dat",
-                "uifiles/demo-duxaui/demo.xml"
+                "uifiles/demo-duxaui/demo.xml",
+                "uifiles/demo-rustle/demo.xml"
             ]
         );
     }
@@ -957,6 +962,7 @@ mod tests {
             "maps",
             "maps-labels",
             "skin-duxaui",
+            "skin-rustle",
             "skin-rustle-4k",
             "eq-classic-hd",
             "highres-4x-hd",
@@ -965,7 +971,7 @@ mod tests {
         extras.reverse();
         extras.push("luclin");
         assert_eq!(all, check(&demo(), &extras).unwrap());
-        assert_eq!(all.files.len(), 10);
+        assert_eq!(all.files.len(), 11);
         assert_eq!(all.excluded, ["demo.dds"]);
         assert!(all.files.iter().any(|f| f.kind == Kind::Map));
         assert!(all.files.iter().any(|f| f.kind == Kind::Skin));

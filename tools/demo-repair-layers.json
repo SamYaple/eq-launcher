@@ -25,6 +25,13 @@
       ]
     },
     {
+      "id": "rustle",
+      "version": "1",
+      "files": [
+        "uifiles/demo-rustle/demo.xml"
+      ]
+    },
+    {
       "id": "rustle4k",
       "version": "1",
       "files": [

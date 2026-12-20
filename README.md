@@ -228,9 +228,10 @@ writers. Space checks cannot reserve a drive against other programs. A crash can
 
 ## Switching graphics packs
 
-The demo uses Brewall's and Good's for maps, DuxaUI and Rustle/4K for UI
-skins, and EQ Classic HD and Highres 4X HD for graphics. The names illustrate
-the choices. All payloads are synthetic. No third-party artwork is included.
+The demo offers Brewall's and Good's for maps and EQ Classic HD and Highres
+4X HD for graphics. You can install any combination of DuxaUI, Rustle and
+Rustle 4K under **UI skins**. Each has a separate folder. Installing a skin
+leaves your active interface unchanged. All demo files are synthetic.
 
 The MA Client profile accepts multiple graphics packs under
 `graphics/packs/<pack-id>/`. Native activation and live reload require

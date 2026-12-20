@@ -177,7 +177,10 @@ class ReleaseTests(unittest.TestCase):
         catalog = json.loads(raw)
         first = {layer["id"]: layer for layer in catalog["layers"]}
         self.assertEqual(list(first), ["base", "brewalls", "duxaui", "eq-classic-hd",
-                                       "goods", "highres-4x-hd", "luclin", "rustle4k"])
+                                       "goods", "highres-4x-hd", "luclin", "rustle", "rustle4k"])
+        for layer, folder in (("rustle", "demo-rustle"), ("rustle4k", "demo-rustle-4k")):
+            self.assertEqual([f["path"] for f in first[layer]["files"]],
+                             [f"uifiles/{folder}/demo.xml"])
         self.assertEqual([f["path"] for f in first["base"]["files"]], ["classic.dat", "core.dat"])
         for name, layer in first.items():
             self.assertEqual(layer["torrent"], name + ".torrent")
@@ -330,10 +333,12 @@ class ReleaseTests(unittest.TestCase):
     def test_optional_assets_require_their_specific_namespaces(self):
         for path in ("maps/zone.txt", "maps/packs/pack-1/zone_10.txt"):
             self.assertEqual(release.safe_path(path), "map")
-        for path in ("uifiles/rustle2.4k/player_window.tga", "uifiles/skin/test.xml", "graphics/packs/hd/zone.s3d/test.dds",
+        for path in ("uifiles/rustle2/player_window.tga", "uifiles/rustle2.4k/player_window.tga",
+                     "uifiles/skin/test.xml", "graphics/packs/hd/zone.s3d/test.dds",
                      "graphics/packs/hd/zone.s3d"):
             self.assertEqual(release.safe_path(path), "skin")
-        for path in ("uifiles/other/player_window.tga", "uifiles/rustle2.4k/player_config.xml",
+        for path in ("uifiles/rustle2/player_settings.tga", "uifiles/rustle2/player_window.xml",
+                     "uifiles/other/player_window.tga", "uifiles/rustle2.4k/player_config.xml",
                      "maps/user/config.txt", "uifiles/settings.xml", "uifiles/skin/eqhost.txt",
                      "maps/packs/../zone.txt", "graphics/packs/hd/a.xml", "graphics/packs/a.dds"):
             with self.subTest(path=path), self.assertRaises(ValueError):

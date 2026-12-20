@@ -33,7 +33,7 @@ $target
 
 Use the demo profile `classic` for the MA Client. The target has
 both required Classic files. The `classic-original` profile for `eqgame.exe`
-also requires the stock `demo.dds` texture. Both profiles in revision `demo-3`
+also requires the stock `demo.dds` texture. Both profiles in revision `demo-4`
 offer these optional components.
 
 | Choice | Component ID | Additional paths |
@@ -42,19 +42,20 @@ offer these optional components.
 | Brewall's (demo) | `maps` | `maps/demo.txt` |
 | Good's (demo) | `maps-labels` | `maps/demo_1.txt` |
 | DuxaUI (demo) | `skin-duxaui` | `uifiles/demo-duxaui/demo.xml` |
-| Rustle/4K (demo) | `skin-rustle-4k` | `uifiles/demo-rustle-4k/demo.xml` |
+| Rustle (demo) | `skin-rustle` | `uifiles/demo-rustle/demo.xml` |
+| Rustle 4K (demo) | `skin-rustle-4k` | `uifiles/demo-rustle-4k/demo.xml` |
 | EQ Classic HD (demo) | `eq-classic-hd` | `graphics/packs/eq-classic-hd/demo.dds` |
 | Highres 4X HD (demo) | `highres-4x-hd` | `graphics/packs/highres-4x-hd/demo.dds` |
 
-The two EQ UI examples use synthetic files under separate `uifiles/`
-directories. Neither package is bundled. You can select both to test
-installation without changing the active interface. Graphics packs are
-separate texture replacements.
+Each UI skin uses a separate `uifiles/` directory. Select Rustle and
+Rustle 4K together to install both without changing the active interface.
+DuxaUI can also be installed alongside them. Graphics packs are separate
+texture replacements.
 
-Try selecting Good's (demo) and Rustle/4K (demo). Only those two additional
+Try selecting Good's (demo) and Rustle 4K (demo). Only those two additional
 files should be missing. Add Brewall's (demo) to see the customized map, then
-check that repair preserves it. Selecting all seven options in `classic`
-includes ten files. The example uses synthetic data only. Each donor file
+check that repair preserves it. Selecting all eight options in `classic`
+includes eleven files. The example uses synthetic data only. Each donor file
 contains the ASCII spelling of its source path with forward slashes and no
 final newline. The labels identify examples and no third-party packs are
 bundled.

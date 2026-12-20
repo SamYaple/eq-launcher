@@ -116,3 +116,30 @@ fn native_accepts_multiple_packs_and_profile_switches_refresh_the_rule() -> Resu
     assert!(!catalog.single_graphics && catalog.extras.is_empty());
     Ok(())
 }
+
+#[test]
+fn rustle_skins_toggle_independently_on_both_clients() -> Result<()> {
+    let mut catalog = Catalog::demo()?;
+    for profile in ["classic", "classic-original"] {
+        catalog.switch_profile(profile.into())?;
+        let ctx = egui::Context::default();
+        click(&mut catalog, &ctx, "Rustle");
+        click(&mut catalog, &ctx, "Rustle 4K");
+        assert_eq!(
+            catalog.extras,
+            BTreeSet::from(["skin-rustle".into(), "skin-rustle-4k".into()])
+        );
+        let plan = catalog.repair_selection()?;
+        for path in [
+            "uifiles/demo-rustle/demo.xml",
+            "uifiles/demo-rustle-4k/demo.xml",
+        ] {
+            assert!(plan.files.iter().any(|entry| entry.path == path));
+        }
+        click(&mut catalog, &ctx, "Rustle");
+        assert_eq!(catalog.extras, BTreeSet::from(["skin-rustle-4k".into()]));
+        click(&mut catalog, &ctx, "Rustle 4K");
+        assert!(catalog.extras.is_empty());
+    }
+    Ok(())
+}

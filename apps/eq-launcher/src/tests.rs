@@ -379,8 +379,6 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
     let source = temp.path().join("EQ donor");
     let target = temp.path().join("EQ target");
     fs::create_dir_all(source.join("maps"))?;
-    fs::create_dir_all(source.join("uifiles/demo-duxaui"))?;
-    fs::create_dir_all(source.join("uifiles/demo-rustle-4k"))?;
     fs::create_dir_all(target.join("maps"))?;
     for path in [
         "core.dat",
@@ -390,6 +388,7 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
         "maps/demo.txt",
         "maps/demo_1.txt",
         "uifiles/demo-duxaui/demo.xml",
+        "uifiles/demo-rustle/demo.xml",
         "uifiles/demo-rustle-4k/demo.xml",
         "graphics/packs/eq-classic-hd/demo.dds",
         "graphics/packs/highres-4x-hd/demo.dds",
@@ -416,13 +415,13 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
             .iter()
             .filter(|f| f.state == State::Missing)
             .count(),
-        9
+        10
     );
     app.start(Request::Preview(source.clone()));
     let Outcome::Preview(plan) = finish(&mut app) else {
         panic!("expected preview")
     };
-    assert_eq!(plan.additions().len(), 9);
+    assert_eq!(plan.additions().len(), 10);
     assert!(plan.space_error().is_none());
     assert_eq!(plan.budgets().len(), 1);
     assert!(plan.budgets()[0].required >= plan.bytes());
@@ -438,7 +437,7 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
     assert!(app.job.is_some());
     // A repeated answer must not consume or restart the in-flight repair.
     app.answer_confirmation(true);
-    let Outcome::Scanned(report, 9) = finish(&mut app) else {
+    let Outcome::Scanned(report, 10) = finish(&mut app) else {
         panic!("expected verified additions")
     };
     assert_eq!(
@@ -447,7 +446,7 @@ fn desktop_preview_preserves_customizations_and_rescans() -> Result<()> {
             .iter()
             .filter(|f| f.state == State::Verified)
             .count(),
-        9
+        10
     );
     assert!(report.findings.iter().any(|f| f.state == State::Customized));
     assert_eq!(

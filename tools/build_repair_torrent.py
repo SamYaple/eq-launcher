@@ -90,17 +90,18 @@ def read_json(path):
 def safe_path(path):
     require(isinstance(path, str) and path.isascii() and len(path) <= 4096
             and path.count("/") < 32, "Expected a short portable ASCII path")
-    for part in path.lower().split("/"):
+    lower = path.lower()
+    parts = lower.split("/")
+    rustle_texture = lower in {"uifiles/rustle2/player_window.tga",
+                               "uifiles/rustle2.4k/player_window.tga"}
+    for part in parts:
         stem = part.partition(".")[0].rstrip(" ")
         require(0 < len(part) <= 255 and not part.startswith(".")
                 and not part.endswith((" ", ".")) and not DEVICE.fullmatch(stem)
                 and all(" " <= c <= "~" and c not in '<>:"\\|?*~' for c in part),
                 f"Unsafe asset path: {path!r}")
-        rustle_texture = path.lower() == "uifiles/rustle2.4k/player_window.tga"
         require((not PRIVATE.match(part) or rustle_texture) and part != "titanium.stock",
                 "Private path refused")
-    lower = path.lower()
-    parts = lower.split("/")
     suffix = Path(lower).suffix[1:]
     if parts[0] == "maps":
         named = (len(parts) == 4 and parts[1] == "packs"

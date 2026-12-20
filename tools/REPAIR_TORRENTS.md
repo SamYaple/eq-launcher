@@ -31,8 +31,10 @@ The v1 torrents have 256 KiB pieces and no web seeds. By default they are
 private and trackerless.
 
 The synthetic example covers base, Luclin, Brewall's, Good's, DuxaUI,
-Rustle/4K, EQ Classic HD and Highres 4X HD. Only the alternate graphics
-tree goes into each pack. Keep stock originals and backups separate.
+Rustle, Rustle 4K, EQ Classic HD and Highres 4X HD. The `rustle` and
+`rustle4k` layers have separate UI folders and can be installed together
+or updated independently. Only the alternate graphics tree goes into each
+graphics pack. Keep stock originals and backups separate.
 
 For private tracked builds append `--tracker` to **both** build and verify commands.
 It writes the single HTTPS announce URL `https://tracker.p99loginproxy.net/announce`
@@ -75,10 +77,13 @@ Use the exact root layout below. Keep metadata outside the seed directory.
 ```text
 /seed/eq-repair/core.dat
 /seed/eq-repair/maps/demo.txt
+/seed/eq-repair/uifiles/demo-rustle/demo.xml
 /seed/eq-repair/uifiles/demo-rustle-4k/demo.xml
 /private/release-1/catalog.json
 /private/release-1/base.torrent
 /private/release-1/brewalls.torrent
+/private/release-1/rustle.torrent
+/private/release-1/rustle4k.torrent
 ```
 
 With the client stopped, run the following using the independently trusted

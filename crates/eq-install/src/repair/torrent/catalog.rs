@@ -344,6 +344,9 @@ mod tests {
             ("graphics/packs/pack/payload.exe", Kind::Skin),
             ("graphics/pack/file.dds", Kind::Skin),
             ("uifiles/test/settings.xml", Kind::Skin),
+            ("uifiles/rustle2/player_settings.tga", Kind::Skin),
+            ("uifiles/rustle2/player_window.xml", Kind::Skin),
+            ("uifiles/other/player_window.tga", Kind::Skin),
             ("uifiles/custom.xml", Kind::Skin),
             ("uifiles/custom/payload.dll", Kind::Skin),
             ("Titanium.stock/data.s3d", Kind::Required),
@@ -354,10 +357,12 @@ mod tests {
             assert!(!eligible(&asset(path, kind)), "{path}");
         }
         assert!(eligible(&asset("spells_us.txt", Kind::Required)));
-        assert!(eligible(&asset(
+        for path in [
+            "uifiles/rustle2/player_window.tga",
             "uifiles/rustle2.4k/player_window.tga",
-            Kind::Skin
-        )));
+        ] {
+            assert!(eligible(&asset(path, Kind::Skin)));
+        }
         assert!(!eligible(&asset(
             "uifiles/rustle2.4k/player_data.xml",
             Kind::Skin

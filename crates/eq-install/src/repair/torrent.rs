@@ -266,7 +266,10 @@ fn eligible(file: &Entry) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     if parts.len() > 32
         || parts.iter().any(|part| {
-            if path == "uifiles/rustle2.4k/player_window.tga" {
+            if matches!(
+                path.as_str(),
+                "uifiles/rustle2/player_window.tga" | "uifiles/rustle2.4k/player_window.tga"
+            ) {
                 return false;
             }
             let prefix = part.split(['.', '_', ' ', '-']).next().unwrap_or_default();
