@@ -18,6 +18,7 @@ pub mod play;
 mod preferences;
 pub mod proxy_install;
 pub mod repair;
+pub mod resources;
 pub mod scan;
 pub mod seeding;
 pub mod space;
@@ -73,7 +74,7 @@ pub fn config_dir() -> Result<std::path::PathBuf> {
 fn macos_uses_application_support_without_foreign_releases() -> Result<()> {
     let base = config_dir()?;
     assert!(base.is_absolute() && base.ends_with("Library/Application Support/eq-launcher"));
-    assert!(!proxy_install::supported());
+    assert!(proxy_install::supported());
     assert!(ma_store::host_target().is_err());
     assert!(!ma_update::configured() && !ma_update::signed_updates_available());
     let folder = tempfile::tempdir()?;
@@ -81,8 +82,7 @@ fn macos_uses_application_support_without_foreign_releases() -> Result<()> {
         cancel: &AtomicBool::new(false),
         progress: &|_, _| {},
     };
-    assert!(proxy_install::managed(folder.path(), 0, &control).is_err());
-    assert!(proxy_install::existing(folder.path(), &control).is_err());
+    assert!(proxy_install::existing(folder.path(), &control)?.is_none());
     assert!(std::fs::read_dir(folder.path())?.next().is_none());
     Ok(())
 }

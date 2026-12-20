@@ -188,7 +188,7 @@ fn run(command: Command) -> Result<(String, bool)> {
                 };
                 format!(
                     "{} ({} bytes)\nDownload limit  {speed}",
-                    titanium::URL,
+                    "Internet Archive",
                     titanium::ZIP_SIZE
                 )
             }
@@ -253,8 +253,11 @@ fn run(command: Command) -> Result<(String, bool)> {
         return space_report(command);
     };
     let data = fs::read(manifest).map_err(|_| anyhow!("cannot read manifest"))?;
-    let selected = manifest::resolve(&data, &profile, &extra)
+    let mut selected = manifest::resolve(&data, &profile, &extra)
         .map_err(|_| anyhow!("invalid manifest, profile or component selection"))?;
+    if profile == "titanium" && extra.is_empty() {
+        eq_install::resources::apply_p99_scope(&mut selected);
+    }
     let report = scan::inspect(
         &target,
         &selected,

@@ -1,4 +1,4 @@
-//! GitHub's latest stable release is authoritative for proxy self-updates.
+//! The signed resource manifest selects the launcher's proxy package.
 //! The local receipt is trusted launcher state outside the proxy folder.
 //! Never learn an executable hash from a self-reported version or sidecar.
 use super::*;
@@ -9,15 +9,16 @@ use crate::{
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-const REPO: &str = "https://github.com/eq-p99-tools/p99-login-proxy/releases";
 const LIMIT: u64 = 128 << 20;
-const SUMS_LIMIT: usize = 4096;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Package {
     version: String,
     name: String,
     digest: String,
+    url: String,
+    size: u64,
+    inner: String,
 }
 
 fn digest(value: &str) -> bool {
@@ -27,78 +28,36 @@ fn digest(value: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
-fn checksum(line: &str) -> Result<(&str, &str)> {
-    let (hash, name) = line.split_once("  ").context("Expected a proxy checksum")?;
-    ensure!(digest(hash), "Invalid proxy package checksum");
-    Ok((hash, name))
+pub(super) fn executable(folder: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        folder.join("P99 Login Proxy.app/Contents/MacOS/P99LoginProxy")
+    } else {
+        folder.join(executable_name())
+    }
 }
 
-// Both release formats list Windows and Linux first. Validate an optional
-// universal disk image as part of the same release, but never select it.
-fn parse(sums: &[u8], windows: bool) -> Result<Package> {
-    ensure!(sums.len() <= SUMS_LIMIT, "Oversized proxy checksums");
-    let mut lines = std::str::from_utf8(sums)?.lines();
-    let zip = checksum(lines.next().context("Missing proxy ZIP")?)?;
-    let version = zip
-        .1
-        .strip_prefix("P99LoginProxy-")
-        .and_then(|name| name.strip_suffix(".zip"))
-        .context("Unexpected proxy ZIP")?;
-    crate::trust::validate_release(version, "stable")?;
-    ensure!(
-        Version::parse(version)? >= Version::parse(VERSION)?,
-        "Older proxy release"
-    );
-    let linux = checksum(lines.next().context("Missing proxy AppImage")?)?;
-    ensure!(
-        linux.1 == format!("P99LoginProxy-{version}-x86_64.AppImage"),
-        "Unexpected proxy AppImage"
-    );
-    if let Some(line) = lines.next() {
-        ensure!(
-            checksum(line)?.1 == format!("P99LoginProxy-{version}-universal.dmg"),
-            "Unexpected proxy disk image"
-        );
-        ensure!(lines.next().is_none(), "Extra proxy checksum");
-    }
-    let (hash, name) = if windows { zip } else { linux };
+fn latest(control: &Control<'_>) -> Result<Package> {
+    let proxy = crate::resources::load(control)?.proxy;
+    selected(&proxy)
+}
+fn selected(proxy: &crate::resources::Proxy) -> Result<Package> {
+    let file = proxy.current();
     Ok(Package {
-        version: version.into(),
-        name: name.into(),
-        digest: hash.into(),
+        version: proxy.version.clone(),
+        name: file
+            .url
+            .rsplit('/')
+            .next()
+            .context("Missing proxy filename")?
+            .into(),
+        digest: file.sha256.clone(),
+        url: file.url.clone(),
+        size: file.size,
+        inner: file
+            .executable_sha256
+            .clone()
+            .context("Missing proxy executable hash")?,
     })
-}
-
-fn latest(rate: Option<u64>, control: &Control<'_>) -> Result<Option<Package>> {
-    active(control)?;
-    let mut source = match crate::github::request(
-        &format!("{REPO}/latest/download/SHA256SUMS"),
-        SUMS_LIMIT as u64,
-        false,
-    ) {
-        Ok(response) => response,
-        Err(e)
-            if e.downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| e.is_connect() || e.is_timeout()) =>
-        {
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
-    };
-    let mut bytes = Vec::new();
-    let mut buf = [0; SUMS_LIMIT + 1];
-    let mut pace = Pace::new(rate)?;
-    loop {
-        let limit = pace.limit(control, buf.len() - bytes.len(), std::thread::sleep)?;
-        let n = source.read(&mut buf[..limit])?;
-        if n == 0 {
-            break;
-        }
-        pace.charge(n, control)?;
-        bytes.extend_from_slice(&buf[..n]);
-        ensure!(bytes.len() <= SUMS_LIMIT, "Oversized proxy checksums");
-    }
-    parse(&bytes, cfg!(windows)).map(Some)
 }
 
 #[derive(Eq, PartialEq, Serialize, Deserialize)]
@@ -111,9 +70,9 @@ struct Receipt {
 impl Preference for Receipt {
     const MAX_BYTES: u64 = 1024;
     fn validate(&self) -> Result<()> {
-        crate::trust::validate_release(&self.version, "stable")?;
+        crate::trust::validate_release(&self.version, "preview")?;
         ensure!(
-            Version::parse(&self.version)? > Version::parse(VERSION)?
+            Version::parse(&self.version)?.major == 2
                 && (1..=LIMIT).contains(&self.executable.size)
                 && digest(&self.executable.sha256),
             "Invalid proxy release receipt"
@@ -131,12 +90,12 @@ fn receipt_path(config: &Path, exe: &Fingerprint) -> PathBuf {
 fn observed(destination: &Path, control: &Control<'_>) -> Result<Fingerprint> {
     active(control)?;
     space::existing_directory(destination)?;
-    let exe = destination.join(executable_name());
+    let exe = executable(destination);
     let size = fs::symlink_metadata(&exe)
         .context("Missing proxy executable. Existing files preserved.")?
         .len();
     ensure!((1..=LIMIT).contains(&size), "Unexpected proxy size");
-    maintenance::regular(&exe, size)?;
+    regular(&exe, size)?;
     fingerprint(&exe, control)
 }
 
@@ -151,57 +110,50 @@ fn verified_receipt(config: &Path, exe: &Fingerprint) -> Result<Receipt> {
 }
 
 pub(super) fn cached(destination: &Path, config: &Path, control: &Control<'_>) -> Result<PathBuf> {
-    verified_receipt(config, &observed(destination, control)?)?;
-    Ok(destination.join(executable_name()))
+    let installed = observed(destination, control)?;
+    verified_receipt(config, &installed)?;
+    #[cfg(target_os = "macos")]
+    return super::mac::verify(destination, &installed.sha256, control);
+    #[cfg(not(target_os = "macos"))]
+    Ok(executable(destination))
 }
 
 /// Read-only scan. Missing files return None. Unknown executables fail before
 /// any network request. A verified local version can still be shown when
-/// GitHub's latest checksum list is unavailable or inconsistent.
+/// the signed resource list is unavailable or inconsistent.
 pub fn check_version(
     root: &Path,
     control: &Control<'_>,
 ) -> Result<Option<(String, Option<String>)>> {
-    check_with(root, control, &release()?, crate::config_dir, || {
-        let settings = crate::transfers::load(&crate::transfer_settings_path()?)?;
-        latest(settings.bytes_per_second(), control)
+    require_supported()?;
+    check_with(root, control, crate::config_dir, || {
+        latest(control).map(Some)
     })
 }
 
 fn check_with(
     root: &Path,
     control: &Control<'_>,
-    pinned: &Release,
     config: impl FnOnce() -> Result<PathBuf>,
     fetch: impl FnOnce() -> Result<Option<Package>>,
 ) -> Result<Option<(String, Option<String>)>> {
     active(control)?;
     space::existing_directory(root)?;
-    match fs::symlink_metadata(root.join(executable_name())) {
+    match fs::symlink_metadata(executable(root)) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         entry => {
             entry?;
         }
     }
     let local = observed(root, control)?;
-    let installed =
-        if local.size == pinned.executable.size && local.sha256 == pinned.executable.sha256 {
-            VERSION.to_owned()
-        } else {
-            verified_receipt(&config()?, &local)?.version
-        };
+    let installed = verified_receipt(&config()?, &local)?.version;
     active(control)?;
     // A failed metadata lookup must never turn a recognized installation
     // into an unknown one. Only trust the canonical platform assets.
     let version = Version::parse(&installed)?;
     let remote = fetch().ok().flatten().filter(|package| {
-        if package.version == VERSION {
-            return installed == VERSION
-                && package.name == pinned.package.name
-                && package.digest == pinned.package.sha256;
-        }
         if package.version == installed {
-            return pinned.zipped || package.digest == local.sha256;
+            return package.inner == local.sha256;
         }
         Version::parse(&package.version).is_ok_and(|v| v > version)
     });
@@ -242,6 +194,7 @@ fn budget(parent: &Path, package: u64, executable: u64, config: Option<&Path>) -
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn extract(
     package: &Path,
     exe: &Path,
@@ -315,7 +268,7 @@ impl<'a> Destination<'a> {
             "Choose an existing game directory"
         );
         let identity = Handle::from_path(space::existing_directory(folder)?)?;
-        let previous = match fs::symlink_metadata(folder.join(executable_name())) {
+        let previous = match fs::symlink_metadata(executable(folder)) {
             Ok(_) => Some(observed(folder, control)?),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
@@ -327,6 +280,7 @@ impl<'a> Destination<'a> {
         })
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn finish(
         &self,
         payload: &Path,
@@ -338,7 +292,7 @@ impl<'a> Destination<'a> {
             Handle::from_path(space::existing_directory(self.folder)?)? == self.identity,
             "Game directory changed"
         );
-        let exe = self.folder.join(executable_name());
+        let exe = executable(self.folder);
         if let Some(before) = &self.previous {
             ensure!(
                 before == verified && observed(self.folder, control)? == *before,
@@ -360,74 +314,85 @@ fn qualify<R: Read>(
     control: &Control<'_>,
     fetch: impl FnOnce() -> Result<(u64, R)>,
 ) -> Result<PathBuf> {
-    let pinned = release()?;
-    let current = package.version == VERSION;
-    if current {
-        ensure!(
-            package.name == pinned.package.name && package.digest == pinned.package.sha256,
-            "GitHub checksums conflict with the launcher's proxy pin"
-        );
-        ensure!(
-            dest.previous.is_none(),
-            "Existing proxy does not match the official release. Files preserved."
-        );
-    }
-    let config_volume = (!current).then_some(config);
-    let output = if current {
-        pinned.executable.size
-    } else {
-        LIMIT
-    };
-    let archive = if current { pinned.package.size } else { LIMIT };
     active(control)?;
-    budget(dest.folder, archive, output, config_volume)?;
-    let work = tempfile::Builder::new()
-        .prefix(".eq-launcher-verified-proxy-")
-        .tempdir_in(dest.folder)?;
-    let raw = work.path().join("package");
-    let (size, body) = fetch()?;
-    ensure!(
-        (1..=archive).contains(&size) && (!current || size == archive),
-        "Invalid proxy archive size"
-    );
-    let asset = Asset {
-        name: "GitHub proxy package",
-        size,
-        sha256: package.digest.clone(),
-    };
-    copy_verified(body, &raw, &asset, rate, 0, size as usize, control)?;
-    budget(dest.folder, 0, output, config_volume)?;
-    let payload = work.path().join("payload");
-    fs::create_dir(&payload)?;
-    extract(
-        &raw,
-        &payload.join(executable_name()),
-        &package.version,
-        package.name.ends_with(".zip"),
-        control,
-    )?;
-    let verified = observed(&payload, control)?;
-    if current {
+    let expected = package.inner.as_str();
+    let verified = if let Some(before) = &dest.previous {
         ensure!(
-            verified.size == pinned.executable.size && verified.sha256 == pinned.executable.sha256,
-            "Proxy executable conflicts with the launcher pin"
+            before.sha256 == expected,
+            "Existing proxy differs from the signed release. Files preserved."
         );
-    }
-    check_payload(
-        &payload,
-        &Asset {
-            name: executable_name(),
-            size: verified.size,
-            sha256: verified.sha256.clone(),
-        },
-    )?;
-    budget(dest.folder, 0, 0, config_volume)?;
-    let exe = dest.finish(&payload, &verified, control)?;
+        #[cfg(target_os = "macos")]
+        super::mac::verify(dest.folder, expected, control)?;
+        before.clone()
+    } else {
+        let output = if package.name.ends_with("AppImage") {
+            package.size
+        } else {
+            LIMIT
+        };
+        budget(dest.folder, package.size, output, Some(config))?;
+        let work = tempfile::Builder::new()
+            .prefix(".eq-launcher-verified-proxy-")
+            .tempdir_in(dest.folder)?;
+        let raw = work.path().join(if cfg!(target_os = "macos") {
+            "package.dmg"
+        } else {
+            "package"
+        });
+        let (size, body) = fetch()?;
+        ensure!(
+            size == package.size && (1..=LIMIT).contains(&size),
+            "Incorrect proxy download size"
+        );
+        let asset = Asset {
+            name: "proxy package",
+            size,
+            sha256: package.digest.clone(),
+        };
+        copy_verified(body, &raw, &asset, rate, 0, size as usize, control)?;
+        budget(dest.folder, 0, output, Some(config))?;
+        ensure!(
+            Handle::from_path(space::existing_directory(dest.folder)?)? == dest.identity,
+            "Game directory changed"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            super::mac::install(&raw, dest.folder, expected, control)?;
+            observed(dest.folder, control)?
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let payload = work.path().join("payload");
+            fs::create_dir(&payload)?;
+            extract(
+                &raw,
+                &payload.join(executable_name()),
+                &package.version,
+                package.name.ends_with(".zip"),
+                control,
+            )?;
+            let verified = observed(&payload, control)?;
+            ensure!(
+                verified.sha256 == expected,
+                "Proxy executable does not match the signed manifest"
+            );
+            check_payload(
+                &payload,
+                &Asset {
+                    name: executable_name(),
+                    size: verified.size,
+                    sha256: verified.sha256.clone(),
+                },
+            )?;
+            dest.finish(&payload, &verified, control)?;
+            verified
+        }
+    };
     ensure!(
-        observed(dest.folder, control)? == verified,
+        verified.sha256 == expected && observed(dest.folder, control)? == verified,
         "Proxy changed during verification"
     );
-    if !current {
+    {
         let path = receipt_path(config, &verified);
         preferences::save(
             &path,
@@ -437,11 +402,11 @@ fn qualify<R: Read>(
             },
         )?;
     }
-    Ok(exe)
+    Ok(executable(dest.folder))
 }
 
 /// Worker-only setup in an existing EQ folder. The proxy manages its own
-/// updates. Verify a changed executable once against the latest GitHub package.
+/// updates. Verify a changed executable once against the signed executable hash.
 /// Never execute a download or inspect proxy settings.
 pub fn managed(
     destination: &Path,
@@ -462,21 +427,7 @@ pub fn managed(
     settings.validate()?;
     let rate = settings.bytes_per_second();
     budget(dest.folder, 0, 0, None)?;
-    let package = match latest(rate, control)? {
-        Some(package) => package,
-        None => {
-            ensure!(
-                dest.previous.is_none(),
-                "Cannot verify the changed proxy. Try again online."
-            );
-            let pinned = release()?.package;
-            Package {
-                version: VERSION.into(),
-                name: pinned.name.into(),
-                digest: pinned.sha256,
-            }
-        }
-    };
+    let package = latest(control)?;
     qualify(
         &dest,
         &crate::config_dir()?,
@@ -484,14 +435,45 @@ pub fn managed(
         rate,
         control,
         || {
-            let url = format!("{REPO}/download/v{}/{}", package.version, package.name);
-            let response = crate::github::request(&url, LIMIT, false)?;
-            let size = response
-                .content_length()
-                .context("Missing proxy package length")?;
-            Ok((size, response))
+            let response = crate::github::request_with_timeout(
+                &package.url,
+                package.size,
+                true,
+                std::time::Duration::from_secs(120 + package.size / rate.unwrap_or(256 * 1024)),
+            )
+            .context("Could not download the signed proxy release. It may not be published yet.")?;
+            Ok((package.size, response))
         },
     )
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a verified signed proxy draft and its resource feed"]
+fn rehearse_proxy_install() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("RESOURCE_TRIAL").context("resources")?);
+    let dir = PathBuf::from(std::env::var_os("PROXY_TRIAL").context("proxy draft")?);
+    let (resources, _) = crate::resources::verify(
+        &fs::read(root.join("index.json"))?,
+        &fs::read(root.join("index.sig"))?,
+        None,
+    )?;
+    let package = selected(&resources.proxy)?;
+    let temp = tempfile::tempdir()?;
+    let game = temp.path().join("game");
+    let config = temp.path().join("config");
+    fs::create_dir(&game)?;
+    let control = Control {
+        cancel: &std::sync::atomic::AtomicBool::new(false),
+        progress: &|_, _| {},
+    };
+    let dest = Destination::open(&game, &control)?;
+    let exe = qualify(&dest, &config, &package, None, &control, || {
+        Ok((package.size, File::open(dir.join(&package.name))?))
+    })?;
+    assert_eq!(cached(&game, &config, &control)?, exe);
+    assert_eq!(crate::hash_file(&exe, &control)?, package.inner);
+    Ok(())
 }
 
 #[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]

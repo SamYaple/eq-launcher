@@ -29,10 +29,8 @@ If a release fails to start, open **More** → **MA Client options** and
 choose **Roll back** to restore the previous verified release. The highest
 accepted version still protects against downgrades.
 
-If the index endpoint is unavailable, a fresh Windows installation can use
-the built-in v0.1.0 pin. This still requires the executable from GitHub or
-an exact cached copy. The fallback is disabled after a signed checkpoint
-or managed install. An invalid signature or expired index stops the check.
+New installations and upgrades require a current signed MA Client index.
+An unavailable, invalid or expired index stops the check.
 A verified installed client remains available offline.
 
 ## Publishing an update
@@ -47,8 +45,8 @@ A verified installed client remains available offline.
    * `eq-client-vX.Y.Z-x86_64-unknown-linux-gnu` once independently qualified
 
    The current schema recognizes raw macOS target names but has no DMG
-   installer. Both MA Client and P99 Login Proxy plan to ship macOS disk
-   images. Keep their managed installs disabled until a package-aware
+   installer. P99 Login Proxy has its own signed resource list and DMG
+   installer. Keep managed MA Client installs on macOS disabled until a package-aware
    release format records the DMG size and SHA-256, the expected app
    bundle and executable paths, and the installed executable size and
    SHA-256. A universal executable has one digest for the entire file.

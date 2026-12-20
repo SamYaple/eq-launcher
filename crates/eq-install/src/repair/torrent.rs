@@ -465,6 +465,25 @@ fn preview_impl(
         .iter()
         .map(|file| (file.path.as_str(), file))
         .collect();
+    // Also recognize an active, catalogued variant on an existing installation
+    // that predates local backups. Never mistake a skin for damaged stock.
+    let textures: HashSet<_> = available
+        .iter()
+        .filter_map(|entry| {
+            if entry.kind != Kind::Skin || !eligible(entry) {
+                return None;
+            }
+            let (_, relative) = entry
+                .path
+                .strip_prefix("graphics/packs/")?
+                .split_once('/')?;
+            Some((
+                relative.to_ascii_lowercase(),
+                entry.size,
+                entry.sha256.as_str(),
+            ))
+        })
+        .collect();
     let target = Root::open(target).context("Cannot open installation")?;
     let (base, parent) = locate(staging_parent)?;
     ensure!(
@@ -493,6 +512,18 @@ fn preview_impl(
         let (action, previous) =
             target_candidate(&target, file, control, rules.as_ref(), replace, &server);
         let decision = match action {
+            Action::Add
+                if file.kind == Kind::Required
+                    && previous.as_ref().is_some_and(|actual| {
+                        textures.contains(&(
+                            file.path.to_ascii_lowercase(),
+                            actual.size,
+                            actual.sha256.as_str(),
+                        ))
+                    }) =>
+            {
+                Action::Skip("active graphics pack preserved")
+            }
             Action::Add if !eligible(file) => Action::Skip("missing, excluded from torrent repair"),
             Action::Add
                 if !catalog.get(file.path.as_str()).is_some_and(|item| {

@@ -200,7 +200,14 @@ impl Catalog {
 
     fn selection(&self) -> Result<Selection> {
         let extras: Vec<_> = self.extras.iter().cloned().collect();
-        manifest::resolve(&self.bytes, &self.profile, &extras)
+        let mut selected = manifest::resolve(&self.bytes, &self.profile, &extras)?;
+        if matches!(
+            self.installed_profile,
+            Some(titanium::profile::Profile::Project1999(_))
+        ) {
+            eq_install::resources::apply_p99_scope(&mut selected);
+        }
+        Ok(selected)
     }
 
     // Missing original files must be supplied as stock before a switch.

@@ -877,6 +877,32 @@ fn p99_wins_scans_switches_restores_and_stale_graphics_approvals() -> Result<()>
 }
 
 #[test]
+fn identified_graphics_variant_is_preserved_even_before_first_backup() -> Result<()> {
+    let f = Fixture::new();
+    let zone = f.target.join("zone.s3d");
+    fs::write(&zone, b"new")?;
+    let selected = selection(&["zone.s3d"]);
+    let mut available = selected.files.clone();
+    available.push(Entry {
+        kind: Kind::Skin,
+        path: "graphics/packs/bright/zone.s3d".into(),
+        component: "bright".into(),
+        size: 3,
+        sha256: hash_file(&zone, &control())?,
+    });
+    let plan = torrent::preview_with_replacements(
+        &f.target,
+        &f._tmp.path().join("temp"),
+        &selected,
+        &available,
+        &control(),
+        None,
+    )?;
+    assert!(plan.additions().is_empty() && plan.replacements().is_empty());
+    Ok(())
+}
+
+#[test]
 fn repair_preserves_active_titanium_graphics_with_cached_original() -> Result<()> {
     let f = Fixture::new();
     let saved = f.target.join(".eq-launcher-graphics/original");

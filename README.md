@@ -6,6 +6,9 @@ checks installations against an inventory, installs optional Project 1999
 files and P99 Login Proxy, and starts an existing game client. No game data
 or account information is included.
 
+Release candidates are previews. Compatibility guarantees begin with the
+first published non-RC release. Keep backups of your game and settings.
+
 ## Try it
 
 Use current stable Rust on Windows, Linux or macOS. The desktop app uses egui and
@@ -24,7 +27,7 @@ cargo run --locked --release -p eq-launcher
 | Install, verify, packs and torrent repair | Native | Native | Native |
 | Titanium Client | Native | Requires Wine | Requires compatible Wine |
 | MA Client | Managed release or local | Local until a Linux release is available | Local native build only |
-| P99 Login Proxy | Portable EXE | AppImage | Unavailable |
+| P99 Login Proxy | Portable EXE | AppImage | Universal app from signed DMG |
 
 The launcher does not include Wine or either game client. The Linux
 package targets Ubuntu 22.04 or compatible newer systems. It needs a
@@ -197,10 +200,11 @@ Updates require approval. You can keep the installed version.
 Project 1999 opens the interactive login screen by default. Choose
 **Offline viewer** to start offline. The launcher never supplies credentials.
 
-**Use P99 Login Proxy** installs the latest
-[official release](https://github.com/eq-p99-tools/p99-login-proxy/releases/latest)
-if absent, beside `eqgame.exe` as `P99LoginProxy.exe` on Windows or
-`P99LoginProxy.AppImage` on Linux x86-64. The launcher checks free space,
+**Use P99 Login Proxy** installs the version selected by the
+[signed resource list](https://github.com/eq-p99-tools/eq-launcher-data/tree/main/resources)
+if absent. Look beside `eqgame.exe` for `P99LoginProxy.exe` on Windows,
+`P99LoginProxy.AppImage` on Linux or `P99 Login Proxy.app` on macOS.
+On macOS the proxy uses shared preferences and may ask for the game folder. The launcher checks free space,
 respects transfer limits and verifies downloads. It preserves existing
 files and verifies a changed proxy against the published release before
 starting it. A running proxy is reused. The proxy manages its own setup,
@@ -276,6 +280,13 @@ It verifies the signed version, expiry and SHA-256 digests. An unchanged
 index and signature reuse the verified manifest and catalog. A failed
 refresh can use an unexpired verified cache. On first use, builds with
 an embedded signed snapshot can use it if GitHub is unreachable.
+
+A separate signed resource list supplies the Internet Archive ZIP,
+the platform-specific proxy packages and the managed P99 scan rules.
+A matching Titanium inventory with P99 files uses a reduced stock list
+derived from EQLite. All P99 files and explicitly selected packs remain
+in scope. Skipped stock files and backups stay on disk. Without verified
+rules for that inventory, the launcher checks the full inventory.
 
 A changed file list requires a new review. Previewing a repair never
 joins a swarm. Only approved repairs or enabled seeding retrieve torrent

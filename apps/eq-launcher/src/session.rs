@@ -338,7 +338,7 @@ impl Session {
             if !crate::proxy_setup::SUPPORTED {
                 ui.colored_label(
                     MUTED,
-                    "P99 Login Proxy is available on Windows and Linux x64.",
+                    "P99 Login Proxy is unavailable for this architecture.",
                 );
                 return;
             }
@@ -348,6 +348,10 @@ impl Session {
                 .changed() && self.use_sso && let Err(error)=self.begin_proxy(false) {
                     self.finish_proxy(Err(error));
                 }
+            #[cfg(target_os = "macos")]
+            ui.small(
+                "Choose this EQ folder in the proxy on first use. Mac proxy settings are shared.",
+            );
         });
     }
 

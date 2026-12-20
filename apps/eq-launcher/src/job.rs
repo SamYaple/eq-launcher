@@ -107,6 +107,9 @@ impl Job {
     pub fn inventory() -> Self {
         Self::spawn("Checking signed file lists", None, |control| {
             let release = eq_install::trust::data::refresh(control)?;
+            // The independent resources feed must not block offline play.
+            // Without verified exclusions the scanner checks the full inventory.
+            let _ = eq_install::resources::refresh(control);
             Ok((
                 Outcome::Inventory(Box::new(crate::torrents::Bundle::signed(release))),
                 Vec::new(),

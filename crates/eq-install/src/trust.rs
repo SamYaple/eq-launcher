@@ -52,6 +52,16 @@ enum Purpose {
     Data,
     Client,
     Launcher,
+    Resources,
+}
+
+pub(crate) fn verify_resources(
+    policy: &Policy<'_>,
+    doc: &[u8],
+    sig: &[u8],
+) -> Result<(crate::resources::Resources, Checkpoint)> {
+    let (index, checkpoint) = authenticate(policy, doc, sig, Purpose::Resources)?;
+    Ok((index.content, checkpoint))
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,7 +144,7 @@ fn identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
     for byte in digest::digest(&digest::SHA256, bytes).as_ref() {
         write!(hex, "{byte:02x}").expect("writing to a String");

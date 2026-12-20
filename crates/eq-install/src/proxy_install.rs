@@ -1,32 +1,23 @@
-//! Verified installation and maintenance of the portable proxy. A new
-//! destination must remain absent. No command is executed by this module.
-#[cfg(test)]
-use crate::github::permitted;
+//! Manifest-selected installation in an existing EQ directory.
+//! This module never executes a downloaded proxy or writes proxy settings.
 mod latest;
-mod maintenance;
+#[cfg(target_os = "macos")]
+mod mac;
 use crate::titanium::fetch::Pace;
-use crate::{Control, fingerprint, manifest::validate_path, space, transfers::Settings};
+use crate::{Control, fingerprint, space, transfers::Settings};
 use anyhow::{Context, Result, ensure};
 pub use latest::{check_version, managed};
-pub use maintenance::{
-    Change, FOLDER, Operation, VERSION, apply_change, managed_directory, preview_change,
-};
-#[cfg(test)]
-use reqwest::Url;
 use same_file::Handle;
+#[cfg(not(target_os = "macos"))]
+use std::io::{BufReader, Seek, SeekFrom};
 use std::{
     fs::{self, File},
-    io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
+    io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::atomic::Ordering,
 };
+#[cfg(not(target_os = "macos"))]
 use zip::{CompressionMethod, ZipArchive};
-
-#[cfg(test)]
-mod tests;
-
-const RELEASE: &str = "https://github.com/eq-p99-tools/p99-login-proxy/releases/download/v2.0.1";
-const MEMBER: &str = "P99LoginProxy-2.0.1.exe";
 
 #[derive(Clone, Debug)]
 struct Asset {
@@ -35,17 +26,12 @@ struct Asset {
     sha256: String,
 }
 
-#[derive(Clone, Debug)]
-struct Release {
-    package: Asset,
-    executable: Asset,
-    zipped: bool,
-}
-
 /// Stable filename inside the portable installation folder.
 pub fn executable_name() -> &'static str {
     if cfg!(windows) {
         "P99LoginProxy.exe"
+    } else if cfg!(target_os = "macos") {
+        "P99LoginProxy"
     } else {
         "P99LoginProxy.AppImage"
     }
@@ -53,110 +39,21 @@ pub fn executable_name() -> &'static str {
 
 /// Only these targets have an approved portable proxy release.
 pub const fn supported() -> bool {
-    cfg!(all(
-        target_arch = "x86_64",
-        any(windows, target_os = "linux")
+    cfg!(any(
+        all(
+            target_os = "macos",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_arch = "x86_64", any(windows, target_os = "linux"))
     ))
 }
 
 pub(crate) fn require_supported() -> Result<()> {
     ensure!(
         supported(),
-        "P99 Login Proxy requires x86-64 Windows or Linux"
+        "P99 Login Proxy requires Windows x64, Linux x64 or macOS"
     );
     Ok(())
-}
-
-fn release() -> Result<Release> {
-    require_supported()?;
-    if cfg!(windows) {
-        Ok(Release {
-            package: Asset {
-                name: "P99LoginProxy-2.0.1.zip",
-                size: 9_117_752,
-                sha256: "5cfe27f2da0976dfb341ec575c8f9c5f61c6cee959bfca62dcbae9e59f782509".into(),
-            },
-            executable: Asset {
-                name: executable_name(),
-                size: 22_595_072,
-                sha256: "488158fc0d956344174c362ee2d41096d9b14ee10e1854eff984fa9cd8ad88c6".into(),
-            },
-            zipped: true,
-        })
-    } else if cfg!(target_os = "linux") {
-        let package = Asset {
-            name: "P99LoginProxy-2.0.1-x86_64.AppImage",
-            size: 87_271_928,
-            sha256: "1d1c64a79c34c29a8dd0ce5a75910102f55707ee71abfa3b8d4a06be6b4e26f2".into(),
-        };
-        Ok(Release {
-            executable: Asset {
-                name: executable_name(),
-                ..package.clone()
-            },
-            package,
-            zipped: false,
-        })
-    } else {
-        anyhow::bail!("The proxy requires x86-64 Windows or Linux")
-    }
-}
-
-/// An immutable proposal to create a new portable installation.
-#[derive(Clone, Debug)]
-pub struct Plan {
-    destination: PathBuf,
-    parent: PathBuf,
-    identity: Arc<Handle>,
-    local: Option<PathBuf>,
-    release: Release,
-    budgets: Vec<space::VolumeBudget>,
-}
-
-impl Plan {
-    pub fn budgets(&self) -> &[space::VolumeBudget] {
-        &self.budgets
-    }
-    pub fn destination(&self) -> &Path {
-        &self.destination
-    }
-    pub fn package_name(&self) -> &str {
-        self.release.package.name
-    }
-
-    fn recheck(&self) -> Result<()> {
-        space::existing_directory(&self.parent)?;
-        ensure!(
-            Handle::from_path(&self.parent)? == *self.identity,
-            "Proxy destination parent changed"
-        );
-        match fs::symlink_metadata(&self.destination) {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-            Ok(_) => anyhow::bail!("Choose a new proxy folder. Destination already exists."),
-        }
-    }
-
-    fn budget(&self, include_package: bool) -> Result<Vec<space::VolumeBudget>> {
-        let allocation = |bytes| space::Allocation {
-            directory: self.parent.clone(),
-            bytes,
-            present: 0,
-        };
-        let mut cost = space::Plan {
-            additions: vec![allocation(self.release.executable.size), allocation(0)],
-            ..Default::default()
-        };
-        if include_package {
-            cost.zip.push(allocation(self.release.package.size));
-            cost.scratch.push(allocation(0));
-        }
-        space::check(&cost)
-    }
-}
-
-fn check_local(path: &Path, package: &Asset) -> Result<()> {
-    check_local_size(path, package.name, package.size)
 }
 
 fn check_local_size(path: &Path, name: &str, size: u64) -> Result<()> {
@@ -177,6 +74,17 @@ fn check_local_size(path: &Path, name: &str, size: u64) -> Result<()> {
     Ok(())
 }
 
+fn regular(path: &Path, size: u64) -> Result<()> {
+    check_local_size(path, executable_name(), size)?;
+    #[cfg(windows)]
+    let links = winapi_util::file::information(&File::open(path)?)?.number_of_links();
+    #[cfg(unix)]
+    let links = std::os::unix::fs::MetadataExt::nlink(&path.metadata()?);
+    #[cfg(any(windows, unix))]
+    ensure!(links == 1, "Refusing a linked proxy executable");
+    Ok(())
+}
+
 /// Offline recognition of the stable proxy filename beside eqgame.exe.
 /// Missing files return None. Unknown binaries require online qualification
 /// via managed(). This function never downloads, installs or alters settings.
@@ -184,68 +92,13 @@ pub fn existing(destination: &Path, control: &Control<'_>) -> Result<Option<Path
     require_supported()?;
     active(control)?;
     space::existing_directory(destination)?;
-    match fs::symlink_metadata(destination.join(executable_name())) {
+    match fs::symlink_metadata(latest::executable(destination)) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         entry => {
             entry?;
         }
     }
-    if let Ok(Some(path)) =
-        maintenance::known(destination, &maintenance::approved(&release()?), control)
-    {
-        return Ok(Some(path));
-    }
     latest::cached(destination, &crate::config_dir()?, control).map(Some)
-}
-
-/// Check the location, local package size and space without writing or downloading.
-/// The SHA-256 pin is enforced on a fresh private copy before opening the package.
-pub fn preview(destination: &Path, local_package: Option<&Path>) -> Result<Plan> {
-    prepare(destination, local_package, release()?)
-}
-
-fn prepare(destination: &Path, local: Option<&Path>, release: Release) -> Result<Plan> {
-    validate_path(
-        destination
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("Choose a new proxy folder")?,
-    )?;
-    ensure!(
-        !destination.components().any(|c| c == Component::ParentDir),
-        "Invalid proxy destination"
-    );
-    let destination = std::path::absolute(destination)?;
-    ensure!(
-        !destination.ancestors().any(|p| p
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case(".git"))),
-        "Cannot install under repository metadata"
-    );
-    let parent = space::existing_directory(
-        destination
-            .parent()
-            .context("Choose an existing parent folder")?,
-    )?;
-    let local = local.map(std::path::absolute).transpose()?;
-    if let Some(path) = &local {
-        check_local(path, &release.package)?;
-    }
-    let mut plan = Plan {
-        destination,
-        identity: Arc::new(Handle::from_path(&parent)?),
-        parent,
-        local,
-        release,
-        budgets: vec![],
-    };
-    plan.recheck()?;
-    plan.budgets = plan.budget(true)?;
-    Ok(plan)
-}
-
-fn request(asset: &Asset) -> Result<reqwest::blocking::Response> {
-    crate::github::request(&format!("{RELEASE}/{}", asset.name), asset.size, true)
 }
 
 fn active(control: &Control<'_>) -> Result<()> {
@@ -297,6 +150,7 @@ fn copy_verified(
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn windows_member(mut file: File, expected: &str) -> Result<ZipArchive<BufReader<File>>> {
     // The pinned ZIP is a single-member ZIP32 archive without a comment.
     // Check the raw count because ZipArchive can coalesce identical names.
@@ -327,48 +181,8 @@ fn windows_member(mut file: File, expected: &str) -> Result<ZipArchive<BufReader
     Ok(archive)
 }
 
-fn unpack(
-    package: &Path,
-    executable: &Path,
-    release: &Release,
-    total: usize,
-    control: &Control<'_>,
-) -> Result<()> {
-    let file = File::open(package)?;
-    let offset = usize::try_from(release.package.size)?;
-    let payload = &release.executable;
-    if release.zipped {
-        let mut archive = windows_member(file, MEMBER)?;
-        let member = archive.by_index(0)?;
-        ensure!(
-            member.name_raw() == MEMBER.as_bytes()
-                && member.header_start() == 0
-                && member.is_file()
-                && !member.encrypted()
-                && member
-                    .unix_mode()
-                    .is_none_or(|mode| matches!(mode & 0o170000, 0 | 0o100000))
-                && matches!(
-                    member.compression(),
-                    CompressionMethod::Stored | CompressionMethod::Deflated
-                )
-                && member.size() == payload.size,
-            "Unexpected proxy ZIP executable"
-        );
-        copy_verified(member, executable, payload, None, offset, total, control)?;
-    } else {
-        copy_verified(file, executable, payload, None, offset, total, control)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(executable, fs::Permissions::from_mode(0o755))?;
-        }
-    }
-    Ok(())
-}
-
+#[cfg(target_os = "macos")]
 fn publish(payload: &Path, destination: &Path) -> Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     rustix::fs::renameat_with(
         rustix::fs::CWD,
         payload,
@@ -376,13 +190,11 @@ fn publish(payload: &Path, destination: &Path) -> Result<()> {
         destination,
         rustix::fs::RenameFlags::NOREPLACE,
     )?;
-    #[cfg(windows)]
-    tempfile::TempPath::try_from_path(payload)?.persist_noclobber(destination)?;
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    anyhow::bail!("Cannot publish a new installation on this platform");
+
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 // Only publish the expected executable. In particular, do not carry along
 // config or libraries added to the staged directory during the transfer.
 fn check_payload(payload: &Path, executable: &Asset) -> Result<()> {
@@ -393,62 +205,5 @@ fn check_payload(payload: &Path, executable: &Asset) -> Result<()> {
         file.file_name() == executable.name && files.next().is_none(),
         "Unexpected staged proxy files"
     );
-    check_local(&file.path(), executable)
-}
-
-/// Install the approved package in a new folder. Only downloads are rate-limited.
-/// The returned executable is never launched here.
-pub fn install(
-    plan: &Plan,
-    max_download_mb_per_sec: u32,
-    control: &Control<'_>,
-) -> Result<PathBuf> {
-    active(control)?;
-    let settings = Settings {
-        max_download_mb_per_sec,
-        ..Settings::default()
-    };
-    settings.validate()?;
-    plan.recheck()?;
-    plan.budget(true)?;
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    let temp = builder
-        .prefix(".eq-launcher-proxy-")
-        .tempdir_in(&plan.parent)?;
-    let package = temp.path().join("package");
-    let asset = &plan.release.package;
-    let total = usize::try_from(asset.size + plan.release.executable.size)?;
-    (control.progress)(0, total);
-    active(control)?;
-    if let Some(path) = &plan.local {
-        check_local(path, asset)?;
-        copy_verified(File::open(path)?, &package, asset, None, 0, total, control)?;
-    } else {
-        copy_verified(
-            request(asset)?,
-            &package,
-            asset,
-            settings.bytes_per_second(),
-            0,
-            total,
-            control,
-        )?;
-    }
-    active(control)?;
-    plan.recheck()?;
-    plan.budget(false)?;
-    let payload = temp.path().join("payload");
-    fs::create_dir(&payload)?;
-    let name = plan.release.executable.name;
-    unpack(&package, &payload.join(name), &plan.release, total, control)?;
-    check_payload(&payload, &plan.release.executable)?;
-    plan.recheck()?;
-    active(control)?;
-    publish(&payload, &plan.destination)?;
-    Ok(plan.destination.join(name))
+    regular(&file.path(), executable.size)
 }

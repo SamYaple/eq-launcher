@@ -258,8 +258,16 @@ impl Offer {
         receive(response, &archive, &self.package, rate, control)?;
         let staging = dir.path().join("prepared");
         fs::create_dir(&staging)?;
-        let candidate =
-            package::prepare(&archive, &staging, &self.package.executable_sha256, control)?;
+        // Extraction has a different byte count. Keep the download meter complete.
+        let candidate = package::prepare(
+            &archive,
+            &staging,
+            &self.package.executable_sha256,
+            &Control {
+                cancel: control.cancel,
+                progress: &|_, _| {},
+            },
+        )?;
         fs::remove_file(archive)?;
         self.recheck(&root, control)?;
         handoff::start(&self.current, &candidate, dir)

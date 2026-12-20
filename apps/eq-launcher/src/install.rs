@@ -295,7 +295,7 @@ impl Wizard {
                             MUTED,
                             "Up to 3.38 GiB. Retry in the same folder to resume.",
                         )
-                        .on_hover_text(titanium::URL);
+                        .on_hover_text("Internet Archive · verified Titanium disc images");
                     }
                     Media::Isos(paths) => {
                         ui.collapsing(format!("Selected disc images ({})", paths.len()), |ui| {

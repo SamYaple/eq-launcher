@@ -238,11 +238,7 @@ fn main() {
 "#,
         )?;
         let client = temp.path().join("Test Rust client.exe");
-        let proxy = portable.join(if cfg!(windows) {
-            "P99LoginProxy.exe"
-        } else {
-            "P99LoginProxy.AppImage"
-        });
+        let proxy = portable.join(eq_install::proxy_install::executable_name());
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         assert!(
             Command::new(rustc)

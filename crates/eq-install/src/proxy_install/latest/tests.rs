@@ -12,14 +12,14 @@ fn control() -> Control<'static> {
 }
 
 #[test]
-#[ignore = "Downloads GitHub's latest verified proxy into a private scratch tree. Does not run it."]
+#[ignore = "Downloads the manifest-selected proxy into a private scratch tree. Does not run it."]
 fn live_managed_proxy() -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let destination = scratch.path().join("EQ");
     fs::create_dir(&destination)?;
     let ini = destination.join("proxyconfig.ini");
     fs::write(&ini, b"preserve")?;
-    let package = latest(None, &control())?.context("No GitHub release checksums")?;
+    let package = latest(&control())?;
     let path = managed(&destination, 60, &control())?;
     ensure!(existing(&destination, &control())? == Some(path.clone()));
     ensure!(fs::read(&ini)? == b"preserve");
@@ -43,35 +43,32 @@ fn read_only_version_check_skips_missing_and_unknown_files_and_keeps_offline_ver
     let no_request = || panic!("Unexpected release request");
     assert_eq!(check_version(&game, &control())?, None);
     fs::write(&exe, b"test")?;
-    let mut pinned = release()?;
-    assert!(
-        check_with(
-            &game,
-            &control(),
-            &pinned,
-            || Ok(config.clone()),
-            no_request
-        )
-        .is_err()
-    );
+    assert!(check_with(&game, &control(), || Ok(config.clone()), no_request).is_err());
     assert!(!config.exists());
     let local = observed(&game, &control())?;
-    pinned.executable.size = local.size;
-    pinned.executable.sha256 = local.sha256;
-    let check = |reply| check_with(&game, &control(), &pinned, || Ok(config.clone()), || reply);
+    const VERSION: &str = "2.0.1";
+    let path = receipt_path(&config, &local);
+    preferences::save(
+        &path,
+        &Receipt {
+            version: VERSION.into(),
+            executable: local.clone(),
+        },
+    )?;
+    let check = |reply| check_with(&game, &control(), || Ok(config.clone()), || reply);
     let expected = |remote: Option<&str>| Some((VERSION.to_owned(), remote.map(str::to_owned)));
     assert_eq!(check(Ok(None))?, expected(None));
     assert_eq!(
         check(Err(anyhow::anyhow!("network failure")))?,
         expected(None)
     );
-    let package = |hash: String| Package {
+    let package = |inner: String| Package {
         version: VERSION.into(),
-        name: pinned.package.name.into(),
-        digest: hash,
+        inner,
+        ..Default::default()
     };
     assert_eq!(
-        check(Ok(Some(package(pinned.package.sha256.clone()))))?,
+        check(Ok(Some(package(local.sha256))))?,
         expected(Some(VERSION))
     );
     assert_eq!(check(Ok(Some(package("0".repeat(64)))))?, expected(None));
@@ -79,11 +76,12 @@ fn read_only_version_check_skips_missing_and_unknown_files_and_keeps_offline_ver
         version: "2.0.2".into(),
         name: "P99LoginProxy-2.0.2.zip".into(),
         digest: "a".repeat(64),
+        ..Default::default()
     };
     assert_eq!(check(Ok(Some(next)))?, expected(Some("2.0.2")));
     assert_eq!(fs::read(&exe)?, b"test");
     assert_eq!(fs::read_dir(&game)?.count(), 1);
-    assert!(!config.exists());
+    assert!(path.is_file());
     Ok(())
 }
 
@@ -103,16 +101,15 @@ fn receipt_version_check_detects_changes_and_cancellation() -> Result<()> {
     preferences::save(&path, &receipt)?;
     let bytes = fs::read(&path)?;
     let get = || Ok(config.clone());
-    let pinned = release()?;
+
     assert_eq!(
-        check_with(&game, &control(), &pinned, get, || Ok(None))?,
+        check_with(&game, &control(), get, || Ok(None))?,
         Some(("2.0.2".into(), None))
     );
     assert_eq!(
-        check_with(&game, &control(), &pinned, get, || Ok(Some(Package {
-            version: VERSION.into(),
-            name: pinned.package.name.into(),
-            digest: pinned.package.sha256.clone()
+        check_with(&game, &control(), get, || Ok(Some(Package {
+            version: "2.0.1".into(),
+            ..Default::default()
         })))?,
         Some(("2.0.2".into(), None))
     );
@@ -122,64 +119,20 @@ fn receipt_version_check_detects_changes_and_cancellation() -> Result<()> {
         ..control()
     };
     assert!(
-        check_with(&game, &ctl, &pinned, get, || {
+        check_with(&game, &ctl, get, || {
             stop.store(true, Ordering::Relaxed);
             Ok(None)
         })
         .is_err()
     );
     assert!(
-        check_with(&game, &control(), &pinned, get, || {
+        check_with(&game, &control(), get, || {
             fs::write(&exe, b"changed")?;
             Ok(None)
         })
         .is_err()
     );
     assert_eq!(fs::read(&path)?, bytes);
-    Ok(())
-}
-
-#[test]
-fn release_checksums_are_exact_and_stable() -> Result<()> {
-    let zip = format!("{}  P99LoginProxy-2.0.1.zip\n", "a".repeat(64));
-    let linux = format!("{}  P99LoginProxy-2.0.1-x86_64.AppImage\n", "b".repeat(64));
-    let mac = format!("{}  P99LoginProxy-2.0.1-universal.dmg\n", "c".repeat(64));
-    let sums = format!("{zip}{linux}");
-    let all = format!("{sums}{mac}");
-    for list in [&sums, &all] {
-        let win = parse(list.as_bytes(), true)?;
-        assert_eq!(win.name, "P99LoginProxy-2.0.1.zip");
-        assert_eq!(win.digest, "a".repeat(64));
-        let app = parse(list.as_bytes(), false)?;
-        assert_eq!(app.name, "P99LoginProxy-2.0.1-x86_64.AppImage");
-        assert_eq!(app.digest, "b".repeat(64));
-    }
-    let next = all.replace("2.0.1", "2.0.2");
-    assert_eq!(parse(next.as_bytes(), true)?.version, "2.0.2");
-    for invalid in [
-        sums.replace("2.0.1", "2.0.0"),
-        sums.replace("2.0.1", "2.0.2-rc.1"),
-        sums.replacen("2.0.1", "2.0.2", 1),
-        sums.replace("P99LoginProxy", "../proxy"),
-        sums.replace("aaa", "zzz"),
-        format!("{zip}{mac}"),
-        format!("{linux}{zip}"),
-        format!("{zip}{zip}"),
-        format!("{sums}{linux}"),
-        format!("{mac}{sums}"),
-        format!("{all}{mac}"),
-        format!("{sums}{}", mac.replace("2.0.1", "2.0.2")),
-        all.replace("universal.dmg", "macos-universal.dmg"),
-        all.replace("universal.dmg", "darwin.zip"),
-        all.replace("universal.dmg", "universal.app.tar.gz"),
-        all.replace("ccc", "CCC"),
-        all.replace("  P99", " P99"),
-        format!("{sums}extra\n"),
-    ] {
-        for windows in [true, false] {
-            assert!(parse(invalid.as_bytes(), windows).is_err(), "{invalid}");
-        }
-    }
     Ok(())
 }
 
@@ -195,6 +148,9 @@ fn package(root: &Path, name: &str) -> Result<(Package, Vec<u8>)> {
             version: "2.0.2".into(),
             name: "P99LoginProxy-2.0.2.zip".into(),
             digest: hash_file(&path, &control())?,
+            size: bytes.len() as u64,
+            url: String::new(),
+            inner: { crate::trust::sha256(b"synthetic") },
         },
         bytes,
     ))
@@ -258,8 +214,39 @@ fn never_publish_bad_member_hash_or_destination_race() -> Result<()> {
     };
     let (wrong, bytes) = package(tmp.path(), "other.exe")?;
     assert!(run(&wrong, &bytes, false).is_err());
-    let (good, bytes) = package(tmp.path(), "P99LoginProxy-2.0.2.exe")?;
+    let (mut good, bytes) = package(tmp.path(), "P99LoginProxy-2.0.2.exe")?;
     assert!(run(&wrong, &bytes, false).is_err());
+    let mut tampered = bytes.clone();
+    tampered[0] ^= 1;
+    assert!(run(&good, &tampered, false).is_err());
+    let digest = std::mem::replace(&mut good.inner, "0".repeat(64));
+    assert!(run(&good, &bytes, false).is_err());
+    good.inner = digest;
+    for body in [
+        &bytes[..bytes.len() - 1],
+        &[bytes.as_slice(), &[1]].concat(),
+    ] {
+        let dest = Destination::open(&folder, &control())?;
+        assert!(
+            qualify(&dest, &config, &good, None, &control(), || {
+                Ok((good.size, body))
+            })
+            .is_err()
+        );
+    }
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let ctl = Control {
+        cancel: &cancel,
+        progress: &|_, _| cancel.store(true, Ordering::Relaxed),
+    };
+    let dest = Destination::open(&folder, &ctl)?;
+    assert!(
+        qualify(&dest, &config, &good, None, &ctl, || {
+            Ok((good.size, bytes.as_slice()))
+        })
+        .is_err()
+    );
+    assert!(cancel.load(Ordering::Relaxed));
     assert_eq!(fs::read_dir(&folder)?.count(), 0);
     assert!(run(&good, &bytes, true).is_err());
     assert_eq!(fs::read_dir(&folder)?.count(), 1);
