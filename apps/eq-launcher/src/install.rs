@@ -23,6 +23,7 @@ use std::{
 pub enum Action {
     Back,
     Verify(PathBuf),
+    Play(PathBuf),
     Stay,
 }
 
@@ -87,6 +88,8 @@ impl Drop for Worker {
 }
 
 pub struct Wizard {
+    p99: bool,
+    patch: crate::server_files::Panel,
     parent: Option<PathBuf>,
     name: String,
     source: Source,
@@ -107,6 +110,8 @@ impl Default for Wizard {
             Err(e) => (None, Some(format!("Cannot read transfer limits. {e:#}"))),
         };
         Self {
+            p99: false,
+            patch: Default::default(),
             limits: saved.unwrap_or_default(),
             saved,
             settings_error,
@@ -136,7 +141,21 @@ impl Wizard {
             self.saved.is_some() || !matches!(self.source, Source::Archive),
             "Unable to read the saved download limit. Resolve the settings error before downloading."
         );
-        titanium::preview_with_settings(&parent.join(&self.name), self.source.clone(), self.limits)
+        let plan = titanium::preview_with_settings(
+            &parent.join(&self.name),
+            self.source.clone(),
+            self.limits,
+        )?;
+        if self.p99 {
+            plan.with_p99(
+                self.patch
+                    .package
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("Check P99 files first."))?,
+            )
+        } else {
+            Ok(plan)
+        }
     }
 
     fn limits_ui(&mut self, ui: &mut Ui) {
@@ -247,7 +266,39 @@ impl Wizard {
             ui.label("Setup will stop if this folder already exists.");
         });
         ui.add_space(8.);
-        if primary(ui, "Review installation…", self.parent.is_some()) {
+        card(ui, |ui| {
+            if ui
+                .checkbox(&mut self.p99, "Include Project 1999 server files")
+                .changed()
+            {
+                self.patch = Default::default();
+                self.message = None;
+            }
+            if self.p99 {
+                ui.label("Check project1999.com for the current ZIP. Reuse a matching copy in the working directory or download it for review.");
+                if ui
+                    .add_enabled(
+                        self.parent.is_some() && !self.patch.busy(),
+                        egui::Button::new("Check P99 files and fetch if needed"),
+                    )
+                    .clicked()
+                    && let Some(parent) = self.parent.clone()
+                {
+                    let settings = self
+                        .saved
+                        .map(|_| self.limits)
+                        .ok_or_else(|| anyhow::anyhow!("Invalid transfer settings"));
+                    self.patch.check(parent, None, settings);
+                }
+                self.patch.draw(ui);
+            }
+        });
+        ui.add_space(8.);
+        if primary(
+            ui,
+            "Review installation…",
+            self.parent.is_some() && (!self.p99 || self.patch.package.is_some()),
+        ) {
             self.message = None;
             match self.preview() {
                 Ok(plan) => self.plan = Some(plan),
@@ -277,6 +328,10 @@ impl Wizard {
                 ui.strong("New folder");
                 ui.label(plan.destination().display().to_string());
                 ui.label("Install 4,867 game files, including executables, and a local verification inventory. No installer or game will run.");
+                if let Some(pkg)=plan.p99_package(){
+                    crate::server_files::describe(ui,pkg);
+                    ui.label("Replaced stock files and five conflicting zone files will be saved under Titanium.stock. No existing installation will be changed.");
+                }
                 storage(ui,std::slice::from_ref(plan.budget()),None);
                 ui.colored_label(GOLD,"The checksums identify this Archive copy. Publisher authenticity has not been established.");
             });
@@ -359,7 +414,7 @@ impl Wizard {
 
     pub fn draw(&mut self, ui: &mut Ui) -> Action {
         ui.heading("New Titanium installation");
-        ui.label("Install the full five-disc game into a new folder. Server patches and account setup are separate.");
+        ui.label("Install Titanium into a new folder. Optionally include Project 1999 files, then set up SSO.");
         ui.add_space(8.);
         if self.worker.is_some() {
             self.progress(ui);
@@ -369,12 +424,15 @@ impl Wizard {
         ui.add_enabled_ui(self.plan.is_none(), |ui| {
             if let Some(path) = &self.installed {
                 card(ui, |ui| {
-                    ui.colored_label(MINT, "Installation complete  ·  4,867 game files verified");
+                    ui.colored_label(MINT, "Installation complete  ·  All staged files verified");
                     ui.label(path.display().to_string());
                     ui.label(
                         "The local inventory records these media files. Keep it for future checks.",
                     );
-                    if primary(ui, "Open in installation health", true) {
+                    if primary(ui, "Continue to Play & SSO", true) {
+                        action = Action::Play(path.clone());
+                    }
+                    if ui.button("Open in installation health").clicked() {
                         action = Action::Verify(path.clone());
                     }
                 });

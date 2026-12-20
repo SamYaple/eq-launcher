@@ -229,9 +229,19 @@ fn rust_client_launch_is_a_separate_non_sso_decision() -> Result<()> {
     let s = &mut f.session;
     s.native = Some(f.client.clone());
     s.ready = true;
-    assert!(s.preview_game().is_err());
+    let Review::Game(plan, _) = s.preview_game()? else {
+        panic!()
+    };
+    assert_eq!(
+        plan.native_mode(),
+        Some(play::NativeMode::Proxy("127.0.0.1:6998".parse()?))
+    );
     s.use_sso = false;
     s.ready = false;
+    let Review::Game(plan, _) = s.preview_game()? else {
+        panic!()
+    };
+    assert_eq!(plan.native_mode(), Some(play::NativeMode::P99));
     s.ask(s.preview_game());
     confirm(s, false);
     assert!(s.game.is_none());

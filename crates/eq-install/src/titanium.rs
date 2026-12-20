@@ -1,8 +1,9 @@
 //! Full Titanium media installation into a new directory. Keep this separate
 //! from donor repair: only the exact qualified media may supply executables.
 mod discs;
-mod fetch;
+pub(crate) mod fetch;
 mod images;
+pub mod p99;
 #[cfg(test)]
 mod tests;
 
@@ -69,11 +70,37 @@ pub struct Plan {
     identity: Handle,
     destination: PathBuf,
     source: Source,
+    p99: Option<p99::Package>,
     budget: VolumeBudget,
     settings: crate::transfers::Settings,
 }
 
 impl Plan {
+    pub fn with_p99(mut self, package: p99::Package) -> Result<Self> {
+        self.p99 = Some(package);
+        self.budget = self.initial_budget()?;
+        Ok(self)
+    }
+    pub fn p99_package(&self) -> Option<&p99::Package> {
+        self.p99.as_ref()
+    }
+    fn initial_budget(&self) -> Result<VolumeBudget> {
+        let remaining = if matches!(self.source, Source::Isos(_)) {
+            Remaining::Images
+        } else {
+            Remaining::All
+        };
+        self.stage_budget(remaining)
+    }
+    fn stage_budget(&self, remaining: Remaining) -> Result<VolumeBudget> {
+        let mut plan = allocation_plan(&self.parent, remaining);
+        if let Some(pkg) = &self.p99 {
+            p99::budget(&mut plan, &self.parent, pkg);
+        }
+        space::check(&plan)?
+            .pop()
+            .context("Cannot establish storage requirements")
+    }
     pub fn settings(&self) -> crate::transfers::Settings {
         self.settings
     }
@@ -221,6 +248,7 @@ pub fn preview_with_settings(
     };
     Ok(Plan {
         settings,
+        p99: None,
         identity: Handle::from_path(&parent)?,
         budget: budget(&parent, remaining)?,
         parent,
@@ -312,6 +340,17 @@ fn read_images(
 }
 
 fn inventory(files: &[Entry]) -> Result<Vec<u8>> {
+    if let Some(component) = files
+        .iter()
+        .map(|f| &f.component)
+        .find(|id| id.starts_with("p99-v"))
+    {
+        return Ok(serde_json::to_vec(&serde_json::json!({
+            "schema":1,"revision":format!("titanium-{component}"),"generation":"titanium",
+            "profiles":[{"id":"titanium","server":"p99","executable":"original","components":["titanium",component]}],
+            "components":[{"id":"titanium"},{"id":component}],"files":files
+        }))?);
+    }
     Ok(serde_json::to_vec(&serde_json::json!({
         "schema":1,"revision":"titanium-cds-1","generation":"titanium",
         "profiles":[{"id":"titanium","server":"eqemu","executable":"original","components":["titanium"]}],
@@ -361,14 +400,8 @@ fn publish_new(payload: &Path, destination: &Path) -> Result<()> {
 pub fn install(plan: Plan, control: &Control<'_>, stage: &dyn Fn(&'static str)) -> Result<()> {
     active(control)?;
     plan.recheck()?;
-    budget(
-        &plan.parent,
-        if matches!(plan.source, Source::Isos(_)) {
-            Remaining::Images
-        } else {
-            Remaining::All
-        },
-    )?;
+    plan.initial_budget()?;
+
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
@@ -382,13 +415,13 @@ pub fn install(plan: Plan, control: &Control<'_>, stage: &dyn Fn(&'static str)) 
     let paths = read_images(&plan, root, control, stage)?;
     active(control)?;
     plan.recheck()?;
-    budget(&plan.parent, Remaining::Cabinets)?;
+    plan.stage_budget(Remaining::Cabinets)?;
     let cabinets = root.join("cabinets");
     let payload = root.join("payload");
     fs::create_dir(&cabinets)?;
     fs::create_dir(&payload)?;
     stage("Reading disc cabinets and extracting game files");
-    let files = discs::extract(&paths, &cabinets, &payload, control)?;
+    let mut files = discs::extract(&paths, &cabinets, &payload, control)?;
     ensure!(
         files.len() == FILE_COUNT
             && files.iter().map(|f| f.size).sum::<u64>() == GAME_BYTES
@@ -397,6 +430,10 @@ pub fn install(plan: Plan, control: &Control<'_>, stage: &dyn Fn(&'static str)) 
                 .any(|f| f.path.eq_ignore_ascii_case("eqgame.exe")),
         "Incomplete Titanium game group"
     );
+    if let Some(bytes) = plan.p99_package() {
+        stage("Applying P99 files and preserving original files");
+        p99::apply(bytes, &payload, &mut files, control)?;
+    }
     stage("Verifying installation");
     verify_payload(&payload, &files, control)?;
     stage("Finishing installation");

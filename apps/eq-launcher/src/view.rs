@@ -163,7 +163,11 @@ pub fn confirm_graphics(
     })
 }
 
-fn confirmation(ctx: &egui::Context, action: &str, details: impl FnOnce(&mut Ui)) -> Option<bool> {
+pub fn confirmation(
+    ctx: &egui::Context,
+    action: &str,
+    details: impl FnOnce(&mut Ui),
+) -> Option<bool> {
     let id = egui::Id::new(("confirmation", action));
     let opening = ctx.memory(|mem| mem.top_modal_layer().is_none());
     let modal = egui::Modal::new(id).show(ctx, |ui| {

@@ -48,6 +48,11 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn local_endpoint(&self) -> Result<SocketAddrV4> {
+        self.check_sso()?;
+        self.route
+            .context("A local proxy address is required for P99 SSO.")
+    }
     /// Configuration eligibility only. This cannot determine runtime readiness.
     pub fn check_sso(&self) -> Result<()> {
         ensure!(

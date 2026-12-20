@@ -2,8 +2,9 @@
 
 EQ Launcher is a standalone EverQuest installation manager in development.
 This preview installs the five-disc Titanium game files in a new directory,
-checks installations against an inventory and adds verified missing data from
-a second directory. No game data is included.
+checks installations against an inventory, installs optional Project 1999
+files and P99 Login Proxy, and starts an existing game client. No game data
+or account information is included.
 
 ## Try it
 
@@ -25,13 +26,15 @@ cargo run --locked --release -p eq-launcher
    establish publisher authenticity.
 2. Choose an existing parent folder and a new folder name. Even an empty
    existing destination is refused. Use a trusted, private local volume.
-3. Select **Review installation…** to see the source, destination and peak
+3. Optionally choose **Include Project 1999 server files** and check the
+   current package. See below for source, contents and trust details.
+4. Select **Review installation…** to see the source, destination and peak
    storage estimate. No downloads or writes take place during preview.
    Approve **Download and install** or **Install from media** to continue.
-4. Setup verifies and stages the full game group, including the original
+5. Setup verifies and stages the full game group, including the original
    executable, then checks every file before moving the folder into place.
    No images are mounted and no programs from the media are executed.
-   Choose **Open in installation health** to scan the result. For later
+   Choose **Continue to Play & SSO** or **Open in installation health**. For later
    checks open `Titanium.inventory.json` from the installation. It records
    the installed bytes locally and is unsigned. Protect it from changes.
 
@@ -58,10 +61,62 @@ The torrent connection setting defaults to 50 simultaneous peers. It is
 stored for future torrent support. This build does not connect to a swarm.
 Saving these settings never enables uploads.
 
-This is file installation only. Setup does not patch for a server, install
-system prerequisites, configure the registry, launch the game or verify
-that a particular server accepts the client. Partial media installs and
-overwriting an existing game folder are unsupported.
+Setup leaves prerequisites, registry configuration, login and game launch
+to separate steps. Server acceptance and compatibility with every client
+build are untested. Partial media installs are unsupported.
+
+### Project 1999 server files
+
+Choose a destination, then check P99 files. The launcher checks the
+[official homepage](https://www.project1999.com/) for a version link. It
+looks in its working directory for a matching `P99FilesV<number>.zip`
+and otherwise requests that version from the official site. If the site
+requires a browser, save the official ZIP in the working directory shown
+by the launcher and retry. If version discovery fails, the launcher can
+offer the highest local version with a warning. Never use a ZIP you don't
+trust. Version 62 has a built-in SHA-256 pin. For later releases the hash
+identifies the reviewed bytes and cannot establish publisher authenticity.
+
+Review the version, source, package contents and hash before approving.
+The package includes a DLL that the game can load. The launcher never runs
+the supplied batch file. Setup keeps the displaced stock files and five
+conflicting files from the [P99 setup guide](https://www.project1999.com/forums/showthread.php?nojs=1&p=2905654)
+in `Titanium.stock` inside the new installation.
+
+For managed P99 installations, opening Play checks the official listing for
+updates. Fetch a newer version for review and approve it to let the launcher
+back up and replace changed files. Close the game and proxy first. Updates
+preserve `eqhost.txt` and stop if other managed files have been edited or
+the package layout has changed. An interrupted update may require manual
+recovery from `.eq-launcher-p99-v*-backup-*`. Do not delete backups.
+
+## Play and optional SSO
+
+Select your installation and open **Play & SSO…**. The original Windows
+client starts with `eqgame.exe patchme`. Linux requires system Wine.
+For an existing Rust client, choose its executable. Project 1999 is the
+default mode. A current build opens its interactive login screen using
+`EQ_PROTOCOL=p99`. Choose **Offline viewer** for `--offline`. Older
+builds may lack these modes. The launcher never supplies login credentials.
+
+1. For SSO, select **Use P99 Login Proxy for SSO**. Choose an existing
+   trusted proxy or use **Install proxy…** to review a separate portable
+   install. The installer accepts the pinned [GitHub v2.0.1 release](https://github.com/eq-p99-tools/p99-login-proxy/releases/tag/v2.0.1)
+   or matching local Windows ZIP or Linux AppImage on x86-64. It downloads
+   only after approval and never runs the installed program automatically.
+2. For first use, open proxy settings, select this installation as primary
+   and configure SSO in the proxy. Opening it may set up WebView2, change
+   login routing or launch its configured game. Keep existing settings and
+   account files with the proxy. The proxy keeps its standalone controls.
+3. Reuse a running proxy or start it in the tray. If the proxy launches
+   the game, leave Play to the proxy. Otherwise confirm that the proxy is
+   ready and review the launch. Original EQ requires a matching loopback
+   endpoint in `eqhost.txt`. Rust receives the local host and port for its
+   P99 preset. The player confirms readiness because the proxy has no
+   external readiness signal. Closing the launcher leaves the proxy running.
+4. Review the executable, installation and mode before starting. Keep both
+   directories trusted and free from concurrent changes. Never patch an
+   active game. The launcher tracks its own child processes only.
 
 ## Check or repair an existing installation
 

@@ -29,13 +29,13 @@ mod tests;
 
 /// A directory's canonical path and identity at the time of preview.
 #[derive(Clone, Debug)]
-struct Root {
-    path: PathBuf,
+pub(crate) struct Root {
+    pub(crate) path: PathBuf,
     identity: Arc<Handle>,
 }
 
 impl Root {
-    fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         ensure!(!path.as_os_str().is_empty(), "choose a directory");
         let path = std::path::absolute(path)?;
         check_dir(&path)?;
@@ -46,7 +46,7 @@ impl Root {
         })
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         check_dir(&self.path)?;
         ensure!(
             *self.identity == Handle::from_path(&self.path)?,
@@ -69,7 +69,7 @@ impl Root {
     /// Return the size of an existing regular file. Check each component
     /// before descending, including dangling links. Paths are validated at
     /// preview and cannot be changed through the public API.
-    fn size(&self, entry: &Entry, create_parents: bool) -> Result<Option<u64>> {
+    pub(crate) fn size(&self, entry: &Entry, create_parents: bool) -> Result<Option<u64>> {
         let mut path = self.path.clone();
         let mut parts = entry.path.split('/').peekable();
         while let Some(part) = parts.next() {
@@ -172,7 +172,7 @@ fn check_mounts_with(
 }
 
 #[cfg(target_os = "linux")]
-fn check_mounts(target: &Root, entry: &Entry) -> Result<()> {
+pub(crate) fn check_mounts(target: &Root, entry: &Entry) -> Result<()> {
     use std::os::fd::AsRawFd;
     check_mounts_with(target, entry, |handle| {
         let fd = handle.as_file().as_raw_fd();
@@ -183,7 +183,7 @@ fn check_mounts(target: &Root, entry: &Entry) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn check_mounts(_: &Root, _: &Entry) -> Result<()> {
+pub(crate) fn check_mounts(_: &Root, _: &Entry) -> Result<()> {
     Ok(())
 }
 

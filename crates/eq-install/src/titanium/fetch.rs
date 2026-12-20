@@ -107,7 +107,7 @@ fn validate(status: StatusCode, headers: &HeaderMap, start: u64, end: u64) -> Re
 
 /// Keep at most 50 ms of credit (at least one byte), even after a stall.
 /// Credit uses billionths of a byte to retain fractions between short reads.
-struct Pace {
+pub(crate) struct Pace {
     rate: Option<u64>,
     credit: u128,
     measured: Duration,
@@ -118,7 +118,7 @@ struct Pace {
 impl Pace {
     const BYTE: u128 = 1_000_000_000;
 
-    fn new(rate: Option<u64>) -> Result<Self> {
+    pub(crate) fn new(rate: Option<u64>) -> Result<Self> {
         ensure!(rate != Some(0), "Download rate must be positive");
         Ok(Self {
             rate,
@@ -164,13 +164,13 @@ impl Pace {
         Err(Duration::from_nanos(nanos as u64))
     }
 
-    fn charge(&mut self, bytes: usize) {
+    pub(crate) fn charge(&mut self, bytes: usize) {
         if self.rate.is_some() {
             self.credit -= bytes as u128 * Self::BYTE;
         }
     }
 
-    fn limit(
+    pub(crate) fn limit(
         &mut self,
         control: &Control<'_>,
         max: usize,

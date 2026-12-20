@@ -8,9 +8,12 @@ use serde::{Deserialize, Serialize};
 pub mod allow;
 pub mod manifest;
 pub mod packs;
+pub mod play;
+pub mod proxy_install;
 pub mod repair;
 pub mod scan;
 pub mod space;
+pub mod sso;
 pub mod titanium;
 pub mod transfers;
 

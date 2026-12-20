@@ -112,6 +112,14 @@ impl FileSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NativeMode {
+    #[default]
+    P99,
+    Proxy(std::net::SocketAddrV4),
+    Offline,
+}
+
 /// A single launch attempt shared across clones. Drop to cancel.
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -121,9 +129,41 @@ pub struct Plan {
     wine_game: Option<FileSnapshot>,
     args: Vec<OsString>,
     used: Arc<AtomicBool>,
+    native: Option<NativeMode>,
 }
 
 impl Plan {
+    pub fn native_mode(&self) -> Option<NativeMode> {
+        self.native
+    }
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(self.executable());
+        cmd.args(self.args()).current_dir(self.root());
+        for key in [
+            "EQ_ACCOUNT",
+            "EQ_PASSWORD",
+            "EQ_CHARACTER",
+            "EQ_SERVER",
+            "EQ_PRESET",
+            "EQ_LOGIN_HOST",
+            "EQ_LOGIN_PORT",
+            "EQ_PROTOCOL",
+        ] {
+            cmd.env_remove(key);
+        }
+        match self.native {
+            Some(NativeMode::P99) => {
+                cmd.env("EQ_PROTOCOL", "p99");
+            }
+            Some(NativeMode::Proxy(addr)) => {
+                cmd.env("EQ_PROTOCOL", "p99")
+                    .env("EQ_LOGIN_HOST", addr.ip().to_string())
+                    .env("EQ_LOGIN_PORT", addr.port().to_string());
+            }
+            _ => {}
+        }
+        cmd
+    }
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -141,6 +181,21 @@ impl Plan {
 /// No process starts until the caller explicitly confirms with launch().
 pub fn preview(root: &Path, native: Option<&Path>) -> Result<Plan> {
     prepare(root, native, system_wine)
+}
+
+/// Use the interactive login screen. Never supply account credentials or --online.
+pub fn preview_native(root: &Path, executable: &Path, mode: NativeMode) -> Result<Plan> {
+    let mut plan = preview(root, Some(executable))?;
+    match mode {
+        NativeMode::Proxy(addr) => ensure!(
+            addr.ip().is_loopback() && addr.port() != 0,
+            "Expected a local proxy endpoint"
+        ),
+        NativeMode::Offline => plan.args.push("--offline".into()),
+        NativeMode::P99 => {}
+    }
+    plan.native = Some(mode);
+    Ok(plan)
 }
 
 #[cfg(target_os = "linux")]
@@ -193,6 +248,7 @@ fn prepare(
         wine_game,
         args,
         used: Arc::new(AtomicBool::new(false)),
+        native: native.map(|_| NativeMode::default()),
     })
 }
 
@@ -215,9 +271,7 @@ pub fn launch(plan: &Plan) -> Result<Child> {
         *plan.directory == Handle::from_path(plan.root())?,
         "EQ directory changed since preview"
     );
-    Command::new(plan.executable())
-        .args(plan.args())
-        .current_dir(plan.root())
+    plan.command()
         .spawn()
         .context("Could not start the selected client")
 }
@@ -238,6 +292,53 @@ mod tests {
             fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).unwrap();
         }
         (temp, root, client)
+    }
+
+    #[test]
+    fn native_defaults_to_interactive_p99_and_pins_proxy_only_for_sso() {
+        let (_temp, root, client) = fixture();
+        let default = preview(&root, Some(&client)).unwrap();
+        let get = |plan: &Plan, key: &str| {
+            plan.command()
+                .get_envs()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+        };
+        assert_eq!(get(&default, "EQ_PROTOCOL").as_deref(), Some("p99"));
+        assert!(!default.args().iter().any(|a| a == "--online"));
+        for key in [
+            "EQ_ACCOUNT",
+            "EQ_PASSWORD",
+            "EQ_LOGIN_HOST",
+            "EQ_LOGIN_PORT",
+            "EQ_PRESET",
+        ] {
+            assert!(
+                default
+                    .command()
+                    .get_envs()
+                    .any(|(k, v)| k == key && v.is_none())
+            );
+        }
+        let proxy = preview_native(
+            &root,
+            &client,
+            NativeMode::Proxy("127.0.0.1:6998".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(get(&proxy, "EQ_LOGIN_HOST").as_deref(), Some("127.0.0.1"));
+        assert_eq!(get(&proxy, "EQ_LOGIN_PORT").as_deref(), Some("6998"));
+        assert!(
+            preview_native(
+                &root,
+                &client,
+                NativeMode::Proxy("203.0.113.5:6998".parse().unwrap())
+            )
+            .is_err()
+        );
+        let offline = preview_native(&root, &client, NativeMode::Offline).unwrap();
+        assert_eq!(offline.args().last().unwrap(), "--offline");
+        assert!(get(&offline, "EQ_PROTOCOL").is_none());
     }
 
     #[test]
