@@ -36,6 +36,38 @@ fn preflight_counts_the_zip_only_until_the_verified_images_exist() -> Result<()>
 }
 
 #[test]
+fn cd_install_rechecks_remaining_space_after_the_prompt_before_reading() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let drive = tmp.path().join("cd");
+    let dest = tmp.path().join("new");
+    assert!(preview(&dest, Source::Cds(drive.clone())).is_err());
+    fs::create_dir(&drive)?;
+    let plan = space::with_available(&[u64::MAX], || preview(&dest, Source::Cds(drive.clone())))?;
+    assert!((GAME_BYTES..4 * 1024 * 1024 * 1024).contains(&plan.budget().required));
+    space::with_available(&[space::MARGIN + 128 * 1024 * 1024], || {
+        plan.disc_budget(tmp.path(), GAME_BYTES)
+    })?;
+    let mut prompted = false;
+    let result = space::with_available(&[u64::MAX, 0], || {
+        install_with_discs(
+            plan,
+            &control(),
+            &|_| panic!("read with no free space"),
+            &mut |disc, reason| {
+                assert_eq!((disc, reason), (1, None));
+                prompted = true;
+                Ok(drive.clone())
+            },
+        )
+    });
+    assert!(prompted);
+    assert!(format!("{:#}", result.unwrap_err()).contains("shortfall"));
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
 fn archive_retry_and_failed_zip_cleanup_require_fresh_space() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let dest = tmp.path().join("new");

@@ -21,7 +21,10 @@ cargo run --locked --release -p eq-launcher
 1. Select **New install** under **Install Titanium**. Choose **Internet Archive** for the
    [five-disc Titanium download](https://archive.org/details/EverQuestTitanium)
    or **Local ISOs** to select all five matching images in any order.
-   If you already have the ZIP, extract the ISOs first. Only use media you are authorized to
+   If you already have the ZIP, extract the ISOs first.
+   For **Physical CDs**, insert disc 1 and select the root of the drive.
+   Dismiss any AutoPlay prompts. Swap discs only when prompted and update
+   the drive selection if its mount point changes. Only use media you are authorized to
    install. The checksums identify one specific Archive copy. They do not
    establish publisher authenticity.
 2. Choose an existing parent folder and a new folder name. Even an empty
@@ -43,6 +46,11 @@ The Archive download is 3,632,472,747 bytes. Allow around 10.32 GiB free
 on a typical 4 KiB allocation volume. The 3.38 GiB temporary ZIP coexists
 with all five images until they pass verification, then setup removes it
 before staging the installer cabinets. Local source files are preserved.
+Physical CDs use a different path. Setup checks the cabinet hashes and reads
+each disc directly without copying images or cabinets to disk. It rechecks
+space after each swap. You can retry the current disc without starting over.
+This path has been tested with individually mounted images on Windows.
+Testing with an optical drive is still pending.
 All temporary data is on the installation volume. The check runs again
 before each major stage. A normal cancellation cleans up the staging tree.
 If cleanup fails or a process is killed, a private `.eq-launcher-install-*`
