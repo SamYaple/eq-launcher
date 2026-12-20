@@ -29,7 +29,11 @@ pub struct Source<'a> {
 /// An inventory read from bytes authenticated against a caller-trusted pin.
 pub struct Release(Catalog);
 
-fn validate_layer(data: &[u8], group: &Group<'_>, visibility: Visibility) -> Result<Selection> {
+pub(crate) fn validate_layer(
+    data: &[u8],
+    group: &Group<'_>,
+    visibility: Visibility,
+) -> Result<Selection> {
     group.layer.verify(data)?;
     let selection = select_for(data, &group.requests(), visibility)?;
     ensure!(

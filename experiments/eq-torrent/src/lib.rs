@@ -1,11 +1,14 @@
 //! Offline public/private v1 catalog checks, private loopback tests and
-//! explicit public downloads via [layers::Release::prepare_public].
+//! explicit public downloads via [layers::Release::prepare_public], and a
+//! separate opt-in read-only seed session via [layers::Release::seed_public].
 //!
 //! Call from a dedicated synchronous worker. Before calling, verify the SHA-256
 //! pin of the complete metainfo and the manifest's repair eligibility rules.
 //! Supply a fresh private staging directory, never the game or a donor. Discard
 //! it on error, and recheck each payload SHA-256 before publication.
 pub mod layers;
+mod seed;
+mod seed_storage;
 mod storage;
 #[cfg(test)]
 mod tests;
