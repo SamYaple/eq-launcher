@@ -1,0 +1,164 @@
+name: Desktop packages
+on:
+  workflow_dispatch:
+  push:
+    branches: ['codex/launcher-acceptance', main]
+
+# This workflow builds review artifacts. It cannot create a release or tag.
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: "1.99.0"
+  CARGO_INCREMENTAL: "0"
+  EQ_LAUNCHER_COMMIT: ${{ github.sha }}
+  TAG: v0.1.0-rc.1
+jobs:
+  build:
+    if: github.repository == 'eq-p99-tools/eq-launcher' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[packages]'))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            ext: .exe
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+      EXT: ${{ matrix.ext }}
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-Ctarget-feature=+crt-static"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y xvfb xauth x11-utils libgl1-mesa-dri libxkbcommon-x11-0
+      - name: Confirm source and native toolchain
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc -vV
+          rustc -vV | tr -d '\r' | grep -Fx "host: $TARGET"
+          cargo fetch --locked
+          if [[ "$RUNNER_OS" = Windows ]]; then py=python; else py=python3; fi
+          "$py" -I tools/package_notices.py "$TARGET" notices
+      - name: Build and smoke test the native launcher
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$TARGET" -p eq-launcher --bin eq-launcher
+          test -z "$(git status --porcelain --untracked-files=no)"
+          mkdir -p bin out
+          cp "target/$TARGET/release/eq-launcher$EXT" "bin/eq-launcher$EXT"
+          cd bin
+          actual=$(./eq-launcher"$EXT" --version | tr -d '\r')
+          echo "$actual"
+          test "$actual" = "eq-launcher ${TAG#v} (git $GITHUB_SHA, $TARGET)"
+      - if: runner.os == 'Windows'
+        name: Package Windows ZIP
+        run: |
+          cp -R notices/. bin/
+          python -I -m zipfile -c "out/eq-launcher-$TAG-windows-x64.zip" bin/*
+          python -I -m zipfile -t "out/eq-launcher-$TAG-windows-x64.zip"
+      - if: runner.os == 'Linux'
+        name: Package and test AppImage
+        run: |
+          export NOTICES="$PWD/notices"
+          bash tools/package_appimage.sh bin/eq-launcher "$PWD/out/eq-launcher-$TAG-linux-x64.AppImage"
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: thin-${{ matrix.target }}
+          path: |
+            bin/eq-launcher
+            notices/
+          if-no-files-found: error
+          retention-days: 3
+      - if: runner.os != 'macOS'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: package-${{ runner.os }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  universal:
+    needs: build
+    if: always() && !cancelled() && needs.build.result != 'skipped'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: thin-*
+          path: builds
+      - name: Check both inputs and test the mounted universal application
+        run: |
+          set -euo pipefail
+          arm=builds/thin-aarch64-apple-darwin
+          intel=builds/thin-x86_64-apple-darwin
+          for dir in "$arm" "$intel"; do
+            test "$(cat "$dir/notices/SOURCE_COMMIT")" = "$GITHUB_SHA"
+          done
+          export NOTICES="$PWD/notices"
+          cp -R "$arm/notices" "$NOTICES"
+          mv "$NOTICES/DEPENDENCIES.txt" "$NOTICES/DEPENDENCIES-arm64.txt"
+          cp "$intel/notices/DEPENDENCIES.txt" "$NOTICES/DEPENDENCIES-x86_64.txt"
+          bash tools/package_dmg.sh "$arm/bin/eq-launcher" "$intel/bin/eq-launcher" "$PWD/out/eq-launcher-$TAG-macos-universal.dmg"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: package-macOS
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    needs: [build, universal]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: package-*
+          path: draft
+          merge-multiple: true
+      - name: Check final artifact set and generate hashes
+        working-directory: draft
+        run: |
+          set -euo pipefail
+          test "$(find . -type f | wc -l)" = 3
+          for suffix in windows-x64.zip linux-x64.AppImage macos-universal.dmg; do
+            test -s "eq-launcher-$TAG-$suffix"
+          done
+          sha256sum eq-launcher-* | tee SHA256SUMS
+          sha256sum -c SHA256SUMS
+          echo "$GITHUB_SHA" > SOURCE_COMMIT
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: draft/eq-launcher-*
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: reviewed-desktop-packages
+          path: draft/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

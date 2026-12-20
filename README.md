@@ -8,13 +8,34 @@ or account information is included.
 
 ## Try it
 
-Use current stable Rust on Windows or Linux. The desktop app uses egui and
+Use current stable Rust on Windows, Linux or macOS. The desktop app uses egui and
 eframe with a native folder picker. The same installation library powers the
 command line, which can run without the GUI dependencies.
 
 ```console
 cargo run --locked --release -p eq-launcher
 ```
+
+### Desktop packages
+
+| Feature | Windows x64 | Linux x64 | macOS Intel and Apple silicon |
+| --- | --- | --- | --- |
+| Launcher | Extract ZIP | Make AppImage executable | Copy the app from the DMG |
+| Install, verify, packs and torrent repair | Native | Native | Native |
+| Titanium Client | Native | Requires Wine | Requires compatible Wine |
+| MA Client | Managed release or local | Local until a Linux release is available | Local native build only |
+| P99 Login Proxy | Portable EXE | AppImage | Unavailable |
+
+The launcher does not include Wine or either game client. The Linux
+package targets Ubuntu 22.04 or compatible newer systems. It needs a
+graphical session and OpenGL. If FUSE is unavailable, try the launcher's
+`--appimage-extract-and-run` option. The separate proxy AppImage still
+needs its own runtime support. On macOS the launcher searches Wine Stable
+under Applications and the usual Homebrew locations. Gaming through Wine,
+physical optical drives and public login require separate acceptance tests.
+The Mac beta has an ad hoc signature and no Apple notarization.
+
+See [release verification](.github/RELEASE.md) and the [MIT license](LICENSE).
 
 ## Install Titanium from scratch
 
@@ -142,7 +163,7 @@ Opening the launcher does not start a game scan, the proxy or the game.
 
 Under **Play EverQuest**, use **Choose folder** to open an installation.
 If a folder is already selected, Play opens directly. **Titanium Client**
-starts with `eqgame.exe patchme`. Linux requires system Wine.
+starts with `eqgame.exe patchme`. Linux and macOS require Wine.
 Selecting **MA Client** asks you to accept the third-party client risk
 before switching. You could lose access to your characters or accounts.
 Cancel keeps your current selection. On Windows x64 the launcher downloads
@@ -291,8 +312,9 @@ unreadable files remain visible.
 Allowances affect the desktop review and repair preview for this installation.
 They never change files, the inventory, the raw CLI report or source checks.
 Changing the local bytes or the expected bytes reopens the difference.
-Settings are stored under `%LOCALAPPDATA%\eq-launcher` on Windows and
-`$XDG_CONFIG_HOME/eq-launcher` (normally `~/.config/eq-launcher`) on Linux.
+Settings are stored under `%LOCALAPPDATA%\eq-launcher` on Windows,
+`$XDG_CONFIG_HOME/eq-launcher` (normally `~/.config/eq-launcher`) on Linux
+and `~/Library/Application Support/eq-launcher` on macOS.
 
 ## Diagnostic CLI
 
@@ -354,4 +376,4 @@ cargo build --workspace --locked
 
 Work in isolated checkouts with one Cargo target directory per checkout.
 Set `CARGO_TARGET_DIR` to the checkout's own `target` if a parent Cargo
-configuration would otherwise share build artifacts. CI covers Windows and Linux.
+configuration would otherwise share build artifacts. CI covers Windows, Linux and macOS.

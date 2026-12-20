@@ -14,10 +14,7 @@ use std::{
     time::Duration,
 };
 
-pub const SUPPORTED: bool = cfg!(all(
-    target_arch = "x86_64",
-    any(windows, target_os = "linux")
-));
+pub const SUPPORTED: bool = proxy_install::supported();
 
 fn destination(game: &Path) -> Result<PathBuf> {
     ensure!(!game.as_os_str().is_empty(), "Choose an existing EQ folder");

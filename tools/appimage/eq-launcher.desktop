@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=EQ Launcher
+Comment=Check and launch an EverQuest installation
+Exec=eq-launcher
+Icon=eq-launcher
+Terminal=false
+Categories=Game;RolePlaying;

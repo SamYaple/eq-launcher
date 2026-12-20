@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>EQ Launcher compass</title>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#22465c"/>
+      <stop offset="1" stop-color="#0e1928"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="244" height="244" rx="52" fill="url(#sky)"/>
+  <circle cx="128" cy="128" r="82" stroke="#b28449" stroke-width="7" fill="none"/>
+  <path d="M71 71 128 104 185 71 152 128 185 185 128 152 71 185 104 128Z" fill="#dbac63"/>
+  <path d="M128 17 149 107 239 128 149 149 128 239 107 149 17 128 107 107Z" fill="#b28449"/>
+  <path d="M128 128V17L107 107 17 128ZM128 128V239L149 149 239 128Z" fill="#ffe8af"/>
+  <circle cx="128" cy="128" r="19" fill="#0e1928"/>
+  <circle cx="128" cy="128" r="10" fill="#ffdb88"/>
+</svg>

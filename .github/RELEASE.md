@@ -1,5 +1,34 @@
 # Verify a launcher release draft
 
+## Desktop packages
+
+[Desktop packages](workflows/packages.yml) builds the Windows ZIP, Linux
+AppImage and universal macOS DMG. Run it manually or include `[packages]`
+in the commit message on a listed branch. Update the workflow tag together
+with the workspace version. The four native jobs use the checked-out
+commit and lockfile, verify their version strings and collect notices.
+The Mac job joins both native executables and verifies the mounted DMG.
+The final job binds the three packaged files to GitHub build provenance.
+This workflow has no permission to create tags or publish releases.
+
+Use the `reviewed-desktop-packages` artifact from the successful run.
+Check its `SOURCE_COMMIT` against the reviewed revision. Verify each file
+and the source repository before attaching them to a draft.
+
+```bash
+sha256sum -c SHA256SUMS
+for file in eq-launcher-*; do
+  gh attestation verify "$file" --repo eq-p99-tools/eq-launcher \
+    --signer-workflow eq-p99-tools/eq-launcher/.github/workflows/packages.yml
+done
+```
+
+The Windows build is unsigned. The Mac bundle is ad hoc signed and
+unnotarized. Test native installation and launch on clean machines before
+approving publication. Keep the release in draft while acceptance is pending.
+
+## Raw executable checks
+
 The [manual workflow](workflows/release.yml) creates temporary Actions
 artifacts only. It has read-only repository access. It does not create
 tags, publish files, sign executables or issue attestations.
@@ -24,10 +53,8 @@ rejection of expired metadata. No torrent descriptors are embedded.
 - Require reviewed changes on protected `main`, including workflow changes.
   The workflow checks the protected ref and expected commit. Review approvals
   and the protection policy remain the maintainer's responsibility.
-- Commit the approved root `LICENSE` and `THIRD-PARTY-NOTICES.md`. These
-  are missing from the initial launcher tree and block packaging. Generate
-  notices from the locked dependencies for both targets, include other
-  bundled material, review them and commit the result before dispatch.
+- Check the root `LICENSE` and `THIRD-PARTY-NOTICES.md`. Desktop package
+  builds also use `tools/package_notices.py` to collect dependency notices.
   The workflow checks their presence and preserves bytes. It cannot assess
   license coverage.
 - Use **Verify release draft** on `main`. Enter the full reviewed commit
