@@ -221,6 +221,7 @@ fn install(
     entry: &Entry,
     index: usize,
     journal: &mut TempDir,
+    recheck_idle: &mut impl FnMut() -> Result<()>,
     folder: &Root,
     control: &Control<'_>,
 ) -> Result<()> {
@@ -293,12 +294,14 @@ fn install(
             "Staged file changed"
         );
         confirm_original(&plan.target, entry, before, control)?;
+        recheck_idle()?;
         staged.persist(&destination).map_err(|e| e.error)?;
     } else {
         ensure!(
             plan.target.size(entry, false)?.is_none(),
             "target changed during staging"
         );
+        recheck_idle()?;
         check_cancel(control)?;
         staged
             .persist_noclobber(&destination)
@@ -331,6 +334,17 @@ pub(super) fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
     }
     plan.donor.check()?;
     budget(plan)?;
+    crate::play::check_idle(&plan.target.path)?;
+    // Recheck before staging and publication during large batches without
+    // enumerating all processes twice per tiny file.
+    let mut checked = std::time::Instant::now();
+    let mut recheck_idle = || -> Result<()> {
+        if checked.elapsed() >= std::time::Duration::from_millis(500) {
+            crate::play::check_idle(&plan.target.path)?;
+            checked = std::time::Instant::now();
+        }
+        Ok(())
+    };
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
@@ -348,8 +362,17 @@ pub(super) fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
     #[cfg(test)]
     checkpoint("journal");
     for (i, entry) in operations(plan).enumerate() {
-        install(plan, entry, i, &mut journal, &folder, control)
-            .with_context(|| format!("could not install {}", entry.path))?;
+        recheck_idle()?;
+        install(
+            plan,
+            entry,
+            i,
+            &mut journal,
+            &mut recheck_idle,
+            &folder,
+            control,
+        )
+        .with_context(|| format!("could not install {}", entry.path))?;
         (control.progress)(i + 1, total);
     }
     folder.check()?;

@@ -2,7 +2,9 @@
 //! For manual clients the user trusts the initial selection, and the digest
 //! guards against changes after preview. The installation and executable
 //! directories must remain trusted during the final check and launch.
+mod active;
 pub mod choice;
+pub use active::{check_idle, check_ma_idle, check_ma_store_idle};
 
 use crate::{Control, hash_file, ma_store, space::existing_directory};
 use anyhow::{Context, Result, ensure};
@@ -326,6 +328,7 @@ pub fn launch(plan: &Plan) -> Result<Child> {
         *plan.directory == Handle::from_path(plan.root())?,
         "EQ directory changed since preview"
     );
+    check_idle(plan.root())?;
     plan.command()
         .spawn()
         .context("Could not start the selected client")

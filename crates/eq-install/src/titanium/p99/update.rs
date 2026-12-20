@@ -308,6 +308,7 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<()> {
     active(control)?;
     let root = &plan.root;
     root.check()?;
+    crate::play::check_idle(&root.path)?;
     let lock = entry(LOCK, &[]);
     ensure!(
         size(root, &lock)?.unwrap_or(0) == 0,
@@ -347,6 +348,7 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<()> {
         verify(&staged, &change.after, control)?;
         backup(root, &backups, &change.before, control)?;
     }
+    crate::play::check_idle(&root.path)?;
     plan.recheck(false, control)?;
     // A panic in a progress callback must not discard the only verified
     // backup. Re-enable automatic cleanup only after a complete rollback.

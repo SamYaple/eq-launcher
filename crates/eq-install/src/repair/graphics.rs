@@ -406,6 +406,7 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
     }
     let target = &plan.target;
     target.check()?;
+    crate::play::check_idle(&target.path)?;
     plan.budget()?;
     for switch in &plan.switches {
         verify(target, &switch.before, control)?;
@@ -445,6 +446,7 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
         )?;
         staged.push((switch, next, undo));
     }
+    crate::play::check_idle(&target.path)?;
     let mut committed = Vec::with_capacity(staged.len());
     let result = (|| -> Result<()> {
         for (switch, next, undo) in staged {

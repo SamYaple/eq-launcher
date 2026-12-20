@@ -283,6 +283,7 @@ fn publish(
     tmp.as_file().sync_all()?;
     asset.verify(tmp.path(), control)?;
     check_cancel(control)?;
+    crate::play::check_ma_store_idle(root)?;
     tmp.persist_noclobber(&path).map_err(|e| e.error)?;
     Ok(path)
 }
@@ -306,6 +307,7 @@ pub(super) fn install_checked(
     validate: impl Fn() -> Result<()>,
 ) -> Result<PathBuf> {
     check_cancel(control)?;
+    crate::play::check_ma_store_idle(root)?;
     preflight(root, asset)?;
     let _lock = lock(root)?;
     validate()?;
@@ -323,6 +325,7 @@ pub(super) fn install_checked(
     };
     budget(root, None)?;
     check_cancel(control)?;
+    crate::play::check_ma_store_idle(root)?;
     preferences::save(&root.join("current.json"), &next)?;
     Ok(path)
 }
@@ -331,6 +334,7 @@ pub(super) fn install_checked(
 /// accepted so a subsequent ordinary update cannot silently downgrade it.
 pub fn rollback(root: &Path, control: &Control<'_>) -> Result<PathBuf> {
     check_cancel(control)?;
+    crate::play::check_ma_store_idle(root)?;
     let mut next = state(root)?.context("No installed MA Client")?;
     let previous = next
         .previous
@@ -347,6 +351,7 @@ pub fn rollback(root: &Path, control: &Control<'_>) -> Result<PathBuf> {
     previous.verify(&path, control)?;
     next.active = previous;
     check_cancel(control)?;
+    crate::play::check_ma_store_idle(root)?;
     preferences::save(&root.join("current.json"), &next)?;
     Ok(path)
 }
