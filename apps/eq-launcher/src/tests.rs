@@ -166,6 +166,63 @@ fn source_and_inventory_follow_the_target_without_a_file_picker() -> Result<()> 
 }
 
 #[test]
+fn more_link_and_chevron_open_the_same_play_menu() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for chevron in [false, true] {
+        let mut app = Launcher::new()?;
+        app.select_game(root.path(), SelectionSource::Resume)?;
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let mut frame = |click: Option<egui::Pos2>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, DEFAULT_SIZE)),
+                ..Default::default()
+            };
+            if let Some(pos) = click {
+                input.events.push(egui::Event::PointerMoved(pos));
+                input
+                    .events
+                    .extend([true, false].map(|pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }));
+            }
+            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+            out.textures_delta.clear();
+            out
+        };
+        let label = |out: &egui::FullOutput, name: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing {name}"))
+        };
+        let play = frame(None);
+        let more = label(&play, "More");
+        assert!(more.left() > DEFAULT_SIZE.x - 90.);
+        let pos = if chevron {
+            more.right_center() + egui::vec2(12., 0.)
+        } else {
+            more.center()
+        };
+        frame(Some(pos));
+        let menu = frame(None);
+        let files = label(&menu, "Files & packs");
+        assert!(files.top() > more.bottom());
+        frame(Some(files.center()));
+        assert!(app.files);
+    }
+    Ok(())
+}
+
+#[test]
 fn back_link_above_title_returns_to_the_calling_page() -> Result<()> {
     let root = tempfile::tempdir()?;
     for install in [false, true] {

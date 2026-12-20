@@ -454,31 +454,26 @@ impl Session {
             ui.horizontal(|ui| {
                 ui.heading("Play EverQuest");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_enabled_ui(can_navigate, |ui| {
-                        ui.menu_button("More", |ui| {
-                            if ui.button("Files & packs").clicked() {
-                                action = Action::Files;
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(
-                                    !self.offline,
-                                    egui::Button::new("Advanced proxy setup"),
-                                )
-                                .clicked()
-                            {
-                                self.setup = Some(Setup::default());
-                                ui.close();
-                            }
-                            if ui.button("Change game folder").clicked() {
-                                action = Action::Change;
-                                ui.close();
-                            }
-                            if ui.button("Install another copy").clicked() {
-                                action = Action::Install;
-                                ui.close();
-                            }
-                        });
+                    more_menu(ui, can_navigate, |ui| {
+                        if ui.button("Files & packs").clicked() {
+                            action = Action::Files;
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(!self.offline, egui::Button::new("Advanced proxy setup"))
+                            .clicked()
+                        {
+                            self.setup = Some(Setup::default());
+                            ui.close();
+                        }
+                        if ui.button("Change game folder").clicked() {
+                            action = Action::Change;
+                            ui.close();
+                        }
+                        if ui.button("Install another copy").clicked() {
+                            action = Action::Install;
+                            ui.close();
+                        }
                     });
                 });
             });
