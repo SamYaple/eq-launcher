@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata},
     io::{BufRead, BufReader, Read},
+    net::{Ipv4Addr, SocketAddrV4},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -40,6 +41,7 @@ pub struct Settings {
     pub proxy_only: bool,
     pub launch_startup: bool,
     pub launch_admin: bool,
+    route: Option<SocketAddrV4>,
     exe: Executable,
     target: PathBuf,
     identity: std::sync::Arc<same_file::Handle>,
@@ -179,6 +181,9 @@ struct Options {
     proxy_only: Option<bool>,
     startup: Option<bool>,
     admin: Option<bool>,
+    host: Option<String>,
+    port: Option<u16>,
+    allow_non_loopback: Option<bool>,
 }
 
 const INVALID: &str = "Ambiguous proxyconfig.ini. Review and save the settings in P99 Login Proxy.";
@@ -250,6 +255,17 @@ fn read_options(path: &Path) -> Result<Options> {
             "proxy_only" => flag(&mut options.proxy_only, value)?,
             "launch_startup" => flag(&mut options.startup, value)?,
             "launch_admin" => flag(&mut options.admin, value)?,
+            "allow_non_loopback" => flag(&mut options.allow_non_loopback, value)?,
+            "listen_host" => {
+                ensure!(options.host.is_none(), INVALID);
+                options.host = Some(value.to_owned());
+            }
+            "listen_port" => {
+                ensure!(options.port.is_none(), INVALID);
+                let port = value.parse::<u16>().context(INVALID)?;
+                ensure!(port != 0, INVALID);
+                options.port = Some(port);
+            }
             "eq_directory" => {
                 ensure!(options.directory.is_none(), INVALID);
                 options.directory = Some(PathBuf::from(value));
@@ -261,7 +277,10 @@ fn read_options(path: &Path) -> Result<Options> {
                         "proxy_only",
                         "launch_startup",
                         "launch_admin",
-                        "eq_directory"
+                        "eq_directory",
+                        "listen_host",
+                        "listen_port",
+                        "allow_non_loopback"
                     ]
                     .iter()
                     .any(|field| key.eq_ignore_ascii_case(field)),
@@ -279,6 +298,85 @@ fn read_options(path: &Path) -> Result<Options> {
     Ok(options)
 }
 
+impl Options {
+    fn matches(&self, target: &Path) -> bool {
+        self.directory.as_deref().is_some_and(|dir| {
+            local_path(dir) && same_file::is_same_file(dir, target).unwrap_or(false)
+        })
+    }
+
+    fn route(&self) -> Option<SocketAddrV4> {
+        // The v2.0.1 reader falls back to loopback unless externally bound
+        // addresses were explicitly enabled. A wildcard bind still advertises
+        // loopback to EQ. Never resolve a configured name over the network.
+        let host = match self.host.as_deref().unwrap_or("") {
+            "" | "localhost" | "0.0.0.0" => Ipv4Addr::LOCALHOST,
+            raw => match raw.parse::<Ipv4Addr>() {
+                Ok(ip) if ip.is_loopback() => ip,
+                _ if self.allow_non_loopback != Some(true) => Ipv4Addr::LOCALHOST,
+                _ => return None,
+            },
+        };
+        Some(SocketAddrV4::new(host, self.port.unwrap_or(6998)))
+    }
+}
+
+const BAD_ROUTE: &str = "The active login address in eqhost.txt must point only to the selected local proxy. Check routing in P99 Login Proxy.";
+
+/// Check the original client's current, unambiguous local login destination
+/// in addition to inspect() and the player's readiness confirmation. Call at
+/// review and again before launching EQ, never before the proxy sets up EQ.
+pub fn check_route(exe: &Path, target: &Path) -> Result<()> {
+    regular_file(exe)?;
+    let options = read_options(&exe.with_file_name("proxyconfig.ini"))?;
+    ensure!(
+        local_path(target)
+            && options.matches(target)
+            && options.enabled != Some(false)
+            && options.proxy_only != Some(true),
+        "Check the proxy installation and SSO settings."
+    );
+    let expected = options
+        .route()
+        .context("Use the proxy directly for non-loopback login routing.")?;
+    let path = target.join("eqhost.txt");
+    const MAX_SIZE: u64 = 64 * 1024;
+    ensure!(
+        regular_file(&path).context(BAD_ROUTE)?.len() <= MAX_SIZE,
+        BAD_ROUTE
+    );
+    let mut text = String::new();
+    File::open(path)?
+        .take(MAX_SIZE + 1)
+        .read_to_string(&mut text)
+        .context(BAD_ROUTE)?;
+    ensure!(text.len() as u64 <= MAX_SIZE, BAD_ROUTE);
+    ensure!(
+        !text.lines().any(|line| line.contains(['\r', '\0'])),
+        BAD_ROUTE
+    );
+    let mut lines = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(['#', ';']));
+    ensure!(
+        lines
+            .next()
+            .is_some_and(|line| line.eq_ignore_ascii_case("[LoginServer]")),
+        BAD_ROUTE
+    );
+    let line = lines.next().context(BAD_ROUTE)?;
+    ensure!(
+        lines.next().is_none()
+            && (line.eq_ignore_ascii_case(&format!("Host={expected}"))
+                || (*expected.ip() == Ipv4Addr::LOCALHOST
+                    && line.eq_ignore_ascii_case(&format!("Host=localhost:{}", expected.port())))),
+        BAD_ROUTE
+    );
+    Ok(())
+}
+
 /// Inspect only the primary installation and launch-related options. The
 /// secondary directory cannot substitute for the active proxy installation.
 pub fn inspect(exe: &Path, target: &Path) -> Result<Settings> {
@@ -289,11 +387,9 @@ pub fn inspect(exe: &Path, target: &Path) -> Result<Settings> {
         local_path(target) && target.is_dir(),
         "Choose an existing local EQ installation."
     );
-    let matches_target = options.directory.is_some_and(|dir| {
-        local_path(&dir) && same_file::is_same_file(&dir, target).unwrap_or(false)
-    });
     Ok(Settings {
-        matches_target,
+        matches_target: options.matches(target),
+        route: options.route(),
         proxy_enabled: options.enabled.unwrap_or(true),
         proxy_only: options.proxy_only.unwrap_or(false),
         launch_startup: options.startup.unwrap_or(false),

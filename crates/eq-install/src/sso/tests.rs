@@ -195,3 +195,71 @@ fn refuse_symlinks_and_non_executable_appimages() -> Result<()> {
     assert!(validate(&f.exe).is_err());
     Ok(())
 }
+
+#[test]
+fn route_requires_one_active_login_server_and_never_repairs_it() -> Result<()> {
+    let f = Fixture::new()?;
+    f.setup("")?;
+    let path = f.target.join("eqhost.txt");
+    assert!(check_route(&f.exe, &f.target).is_err());
+    assert!(!path.exists());
+    for text in [
+        "",
+        "Host=127.0.0.1:6998",
+        "[LoginServer]\n# Host=127.0.0.1:6998",
+        "[Other]\nHost=127.0.0.1:6998",
+        "[LoginServer]\nHost=127.0.0.1:6999",
+        "[LoginServer]\nHost=direct.example:5998",
+        "[LoginServer]\nHost=127.0.0.1:6998\nHost=127.0.0.1:6998",
+        "[LoginServer]\nHost=direct.example:5998\nHost=localhost:6998",
+        "[LoginServer]\nHost=localhost:6998\n[LoginServer]\nHost=direct.example:5998",
+        "[LoginServer]\n#note\rHost=direct.example:5998\nHost=localhost:6998",
+        "[LoginServer]\n#note\0\nHost=localhost:6998",
+    ] {
+        fs::write(&path, text)?;
+        assert!(check_route(&f.exe, &f.target).is_err(), "{text:?}");
+        assert_eq!(fs::read_to_string(&path)?, text);
+    }
+    for text in [
+        "[LoginServer]\nHost=127.0.0.1:6998\n",
+        "\u{feff}[loginserver]\r\n#Host=direct.example:5998\r\nHOST=LOCALHOST:6998\r\n",
+    ] {
+        fs::write(&path, text)?;
+        check_route(&f.exe, &f.target)?;
+        assert_eq!(fs::read_to_string(&path)?, text);
+    }
+    Ok(())
+}
+
+#[test]
+fn route_matches_reviewed_endpoint_and_v201_bind_defaults() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.target.join("eqhost.txt");
+    fs::write(&path, "[LoginServer]\nHost=127.0.0.1:6998")?;
+    let reviewed = f.setup("")?;
+    for value in [
+        "listen_host=0.0.0.0\nallow_non_loopback=true",
+        "listen_host=192.0.2.9",
+        "listen_host=localhost",
+    ] {
+        f.setup(value)?;
+        check_route(&f.exe, &f.target)?;
+    }
+    let changed = f.setup("listen_host=127.0.0.2\nlisten_port=7060")?;
+    assert_ne!(reviewed, changed);
+    assert!(check_route(&f.exe, &f.target).is_err());
+    fs::write(&path, "[LoginServer]\nHost=127.0.0.2:7060")?;
+    check_route(&f.exe, &f.target)?;
+    fs::write(&path, "[LoginServer]\nHost=192.0.2.9:6998")?;
+    f.setup("listen_host=192.0.2.9\nallow_non_loopback=on")?;
+    assert!(check_route(&f.exe, &f.target).is_err());
+    for options in [
+        "listen_port=0",
+        "listen_port=65536",
+        "listen_port=6998\nlisten_port=6998",
+        "listen_host=localhost\nlisten_host=127.0.0.1",
+    ] {
+        assert!(f.setup(options).is_err());
+    }
+    Ok(())
+}
