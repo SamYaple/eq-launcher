@@ -30,16 +30,30 @@ pub(super) struct Cache {
 impl Cache {
     pub(super) fn open(parent: &Path) -> Result<Self> {
         let directory = parent.join(DIRECTORY);
-        #[cfg(unix)]
-        let created = {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(&directory)
+        let create = || {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&directory)
+            }
+            #[cfg(not(unix))]
+            fs::create_dir(&directory)
         };
-        #[cfg(not(unix))]
-        let created = fs::create_dir(&directory);
-        match created {
+        match create() {
             Ok(()) => drop(File::create_new(directory.join(LOCK))?),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                // A crash between creating/removing the lock and the parent
+                // can leave the reserved directory empty. Recreate it with
+                // private permissions. A nonempty or linked tree must fail.
+                if fs::symlink_metadata(directory.join(LOCK))
+                    .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+                {
+                    crate::check_stage(&directory)?;
+                    fs::remove_dir(&directory)?;
+                    create()?;
+                    drop(File::create_new(directory.join(LOCK))?);
+                }
+            }
             Err(e) => return Err(e.into()),
         }
         // Do not adopt an unrelated directory or a redirected lock.
@@ -205,12 +219,46 @@ mod tests {
     }
 
     #[test]
+    fn recovers_empty_directory_after_interrupted_lock_creation_or_cleanup() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let directory = parent.join(DIRECTORY);
+        fs::create_dir(&directory)?;
+        let cache = Cache::open(&parent)?;
+        assert!(directory.join(LOCK).is_file());
+        assert!(Cache::open(&parent).is_err());
+        drop(cache);
+        fs::remove_file(directory.join(LOCK))?;
+        let cache = Cache::open(&parent)?;
+        let ctl = Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        };
+        cache.finish(&[], &parent, &ctl)?;
+        assert!(!directory.exists());
+        Ok(())
+    }
+
+    #[test]
     fn checkpoint_refuses_linked_or_unowned_files_without_modifying_them() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let parent = temp.path().canonicalize()?;
         fs::create_dir(parent.join(DIRECTORY))?;
+        let unknown = parent.join(DIRECTORY).join("unknown.dat");
+        fs::write(&unknown, b"do not remove")?;
         assert!(Cache::open(&parent).is_err());
+        assert_eq!(fs::read(&unknown)?, b"do not remove");
+        fs::remove_file(unknown)?;
         fs::remove_dir(parent.join(DIRECTORY))?;
+        #[cfg(unix)]
+        {
+            let empty = parent.join("elsewhere");
+            fs::create_dir(&empty)?;
+            std::os::unix::fs::symlink(&empty, parent.join(DIRECTORY))?;
+            assert!(Cache::open(&parent).is_err());
+            assert!(empty.read_dir()?.next().is_none());
+            fs::remove_file(parent.join(DIRECTORY))?;
+        }
         let cache = Cache::open(&parent)?;
         let victim = parent.join("original");
         fs::write(&victim, b"unrelated")?;
