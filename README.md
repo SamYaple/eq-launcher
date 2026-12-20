@@ -198,6 +198,16 @@ Cancelling during the copy keeps files already added.
 
 ### Building with a repair bundle
 
+The [data release procedure](tools/DATA_RELEASES.md) covers signed refresh,
+offline verification and preparing a new catalog. A configured channel
+refreshes before a pack scan or preview. Review the new selection if the
+file list changes. The launcher rechecks the reviewed version before writing.
+Publisher links appear on pack tooltips. No archive downloads are triggered
+by a scan or by reading the catalog.
+
+The embedded development bundle remains available for private testing
+until a stable HTTPS directory and trusted public keys are provisioned.
+
 Set `EQ_REPAIR_DIR` to a trusted metadata directory containing `manifest.json`,
 `catalog.json` and only the [published torrent files](tools/REPAIR_TORRENTS.md)
 listed in the catalog. Use public torrents with the project HTTPS tracker.

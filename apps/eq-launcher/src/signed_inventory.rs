@@ -3,7 +3,10 @@
 use super::{DEMO_NAME, GOLD, Job, Launcher, Outcome, Request, Result, TryRecvError, Ui, torrents};
 use torrents::Bundle;
 
-pub struct Pending(Option<Request>);
+pub struct Pending {
+    request: Option<Request>,
+    retry: bool,
+}
 
 impl Launcher {
     pub(super) fn needs_refresh(&self, request: &Request) -> bool {
@@ -20,8 +23,8 @@ impl Launcher {
         self.output = None;
         self.review = None;
         self.confirming = false;
-        self.inventory_error = None;
-        self.refresh = Some(Pending(request));
+        let retry = self.inventory_error.take().is_some();
+        self.refresh = Some(Pending { request, retry });
         self.job = Some(Job::inventory());
     }
 
@@ -33,9 +36,12 @@ impl Launcher {
             _ => Err(anyhow::anyhow!("File list check stopped")),
         };
         self.job = None;
-        let Pending(request) = self.refresh.take().unwrap();
+        let Pending { request, retry } = self.refresh.take().unwrap();
         if self.closing {
             return;
+        }
+        if retry && let Some(sharing) = &mut self.sharing {
+            sharing.refresh();
         }
         if let Err(e) = result.and_then(|bundle| self.use_inventory(bundle, request)) {
             if let Some(sharing) = &mut self.sharing {

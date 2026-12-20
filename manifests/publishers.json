@@ -1,0 +1,41 @@
+{
+  "brewalls": {
+    "page": "https://www.eqmaps.info/eq-map-files/",
+    "archives": [
+      {
+        "url": "https://www.eqmaps.info/wp-content/uploads/2024/01/brewall-20240109.zip",
+        "sha256": "9b8d17e3e1058ceb7276b1d1e6fcee46b9930ba8bf68450bcb572d9641b5305d",
+        "size": 21769826,
+        "strip_prefix": "",
+        "destination": "maps/packs/brewalls"
+      }
+    ]
+  },
+  "goods": {
+    "page": "https://www.redguides.com/community/resources/goods-everquest-map-pack.303/",
+    "archives": [
+      {
+        "url": "https://codeload.github.com/RedGuides/goodurden-maps/zip/036a4632c1fb617c5a4a416d34a8a18813c01d8c",
+        "sha256": "bc5da9d9d985c8f66e0bb9d4d5c06022ef15d0dbe2b959e23e62c214f192439c",
+        "size": 37900029,
+        "strip_prefix": "goodurden-maps-036a4632c1fb617c5a4a416d34a8a18813c01d8c/Good's Maps",
+        "destination": "maps/packs/goods"
+      }
+    ]
+  },
+  "skin-duxaui": {
+    "page": "https://www.project1999.com/forums/showthread.php?t=28335"
+  },
+  "skin-rustle": {
+    "page": "https://www.eqinterface.com/downloads/fileinfo.php?id=6828"
+  },
+  "skin-rustle-4k": {
+    "page": "https://www.eqinterface.com/downloads/fileinfo.php?id=6829"
+  },
+  "eq-classic-hd": {
+    "page": "https://www.project1999.com/forums/showthread.php?t=280545"
+  },
+  "highres-4x-hd": {
+    "page": "https://drive.google.com/drive/folders/1eDDIsm-mADYgEz-2rcRUlkygXBCHjZrJ"
+  }
+}

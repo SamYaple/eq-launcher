@@ -343,6 +343,11 @@ impl Catalog {
                             .checkbox(&mut enabled, name)
                             .on_hover_ui(|ui| {
                                 ui.label(&item.id);
+                                if self.name == torrents::NAME
+                                    && let Some(source) = &item.publisher
+                                {
+                                    ui.hyperlink_to("Publisher page", &source.page);
+                                }
                                 if !item.requires.is_empty() {
                                     ui.label(format!("Requires {}", item.requires.join(", ")));
                                 }

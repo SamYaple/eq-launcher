@@ -15,6 +15,7 @@ Titanium.inventory.json
 *.exe
 *.dll
 *.torrent
+!manifests/releases/*/*.torrent
 *.ini
 *.log
 *.private.*
