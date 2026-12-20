@@ -163,6 +163,7 @@ fn independently_reviewed_bootstrap_requires_exact_name_and_digest() -> Result<(
         release: "0.1.0",
         size: 3,
         name: "bad.exe",
+        notes: "Test release",
         commit: "0123456789012345678901234567890123456789",
         digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
     };
@@ -176,6 +177,7 @@ fn independently_reviewed_bootstrap_requires_exact_name_and_digest() -> Result<(
     assert!(bootstrap(dir.path(), &control, &pin).is_err());
     pin.target = ma_store::host_target()?;
     let plan = bootstrap(dir.path(), &control, &pin)?;
+    assert!(plan.notes().contains(pin.notes));
     preferences::save(&dir.path().join("automatic.json"), &Automatic::Legacy(true))?;
     assert!(
         apply(

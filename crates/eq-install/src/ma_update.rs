@@ -22,7 +22,16 @@ const REPO: &str = "https://github.com/eq-p99-tools/eq-client/releases";
 // Only reviewed keys and release pins shipped with the launcher are trusted.
 // No remote fallback when the signed channel is unavailable.
 const KEYS: &[TrustedKey<'static>] = &[];
-const PINS: &[Pin] = &[];
+// Public release assets matched the attested output of eq-client run 50594106727.
+const PINS: &[Pin] = &[Pin {
+    release: "0.1.0",
+    target: "x86_64-pc-windows-msvc",
+    name: "eq-client-v0.1.0-x86_64-pc-windows-msvc.exe",
+    size: 132_730_880,
+    digest: "8d0110557d15eae3d3c6c4039e1b70e207ecaa899b80c6397861d4d205451cae",
+    commit: "ad96726068574d284e45d77870b5823649620fa8",
+    notes: "First Windows x64 release. Requires the x64 Visual C++ runtime and a separate game installation.",
+}];
 
 struct Pin {
     release: &'static str,
@@ -31,6 +40,7 @@ struct Pin {
     size: u64,
     digest: &'static str,
     commit: &'static str,
+    notes: &'static str,
 }
 
 fn root() -> Result<PathBuf> {
@@ -209,7 +219,7 @@ fn bootstrap(root: &Path, control: &Control<'_>, pin: &Pin) -> Result<Plan> {
         root,
         control,
         asset,
-        format!("Pinned build from source commit {}", pin.commit),
+        format!("{}\nSource commit {}", pin.notes, pin.commit),
         None,
         u64::MAX,
     )

@@ -142,7 +142,13 @@ updates after resuming.
 Under **Play EverQuest**, use **Choose folder** to open an installation.
 If a folder is already selected, Play opens directly. **Titanium Client**
 starts with `eqgame.exe patchme`. Linux requires system Wine.
-For **MA Client**, choose its executable. Project 1999 is the
+For **MA Client**, choose an existing executable or, on Windows x64,
+select **Check available download** and review [MA Client v0.1.0](https://github.com/eq-p99-tools/eq-client/releases/tag/v0.1.0).
+The launcher checks the executable size and SHA-256 before selecting it.
+The executable needs the Windows x64 Visual C++ runtime. Managed releases
+live under the per-user launcher directory, separate from the game.
+You can reuse a verified copy offline. Automatic updates remain disabled
+until the signed release channel is available. Project 1999 is the
 default mode. A current build opens its interactive login screen using
 `EQ_PROTOCOL=p99`. Choose **Offline viewer** for `--offline`. Older
 builds may lack these modes. The launcher never supplies login credentials.
@@ -185,7 +191,11 @@ whether a real EQ installation is complete. Follow the
    folder and choose **Preview repair**. Inspect the
    additions, peak space needed on each drive and unresolved items. If there
    is too little space, free space or change the destination and preview again.
-   A partial donor is fine.
+   A partial donor is fine. By default repair fills only missing files.
+   **Include damaged files** also previews replacements for eligible game
+   data with a different size or SHA-256. This can include intentional
+   edits. Review the list before approving. Allowed differences are skipped.
+   Setup backs up originals before replacing them.
 4. Choose **Review repair** to check the source, destination, file count,
    bytes and unresolved issues. **Cancel** or Escape returns to the preview
    without writing. Choose **Add verified files** for a local source
@@ -238,7 +248,7 @@ dialog and works alongside public discovery. This is useful when the router
 cannot loop traffic back to a local seed. Leave it unset for distribution.
 
 Only open local manifests and sources you trust. Scans and donor repairs work
-offline. Donor repair cannot replace damaged files or install executables.
+offline. Donor repair cannot install executables.
 Existing maps, skins and settings are preserved. Close the game before
 making changes. Use stable, trusted directories without links or concurrent
 writers. Space checks cannot reserve a drive against other programs. A crash can leave a temporary
