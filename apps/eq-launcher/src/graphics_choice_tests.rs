@@ -101,6 +101,10 @@ fn titanium_pack_download_selects_the_verified_cache_and_preserves_stock() -> Re
     let select = |doc: &serde_json::Value| -> Result<Selection> {
         let mut catalog = Catalog::load(serde_json::to_vec(doc)?, torrents::NAME.into())?;
         catalog.switch_profile("legacy".into())?;
+        let out = frame(&mut catalog, &egui::Context::default(), vec![]);
+        label(&out, "Titanium graphics");
+        assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.text() == TITANIUM_CLIENT)));
         catalog.extras.insert("legacy-bright".into());
         catalog.repair_selection()
     };

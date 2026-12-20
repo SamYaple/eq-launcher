@@ -348,7 +348,8 @@ impl Catalog {
                     if let titanium::profile::Profile::Project1999(v) = profile {
                         ui.colored_label(MUTED, format!("Server files v{v} required"));
                     }
-                } else {
+                } else if !self.single_graphics || !self.profile_labels.contains_key(&self.profile)
+                {
                     ui.colored_label(
                         MUTED,
                         if self.single_graphics {
@@ -1128,6 +1129,13 @@ impl Launcher {
                     "Last scan"
                 };
                 format!("{scope}   {verified} verified  ·  {differences} {unit}")
+            }
+            _ if self
+                .catalog
+                .profile_labels
+                .contains_key(&self.catalog.profile) =>
+            {
+                self.catalog.profile_labels[&self.catalog.profile].clone()
             }
             _ if self.catalog.name != titanium::INVENTORY => {
                 format!("{}  ·  {}", self.catalog.name, self.catalog.profile)
