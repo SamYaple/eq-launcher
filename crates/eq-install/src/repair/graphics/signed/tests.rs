@@ -164,3 +164,71 @@ fn switch_preview_rejects_unsafe_cache_directory() -> Result<()> {
     assert!(preview().is_err());
     Ok(())
 }
+
+#[test]
+fn automatic_pack_switch_uses_installed_cache_and_restores_both_profiles() -> Result<()> {
+    for profile in [STOCK, SERVER] {
+        let (_dir, root, manifest) = setup(profile)?;
+        let preview = |pack| pack_plan(&root.path, &manifest, pack, &control());
+        assert_eq!(active_pack(&root.path)?, None);
+        let (plan, found, archives) = preview(Some("bright"))?;
+        assert_eq!(found, profile);
+        assert!(plan.donor.is_none());
+        assert!(!root.path.join(CACHE).exists());
+        assert_eq!(apply(&plan, &control())?, 1);
+        verify_files(&root, &archives, 0, &control())?;
+        save_receipt(&root, &archives)?;
+        assert_eq!(active_pack(&root.path)?.as_deref(), Some("bright"));
+        assert_eq!(fs::read(root.path.join("a.s3d"))?, b"bbb");
+
+        let (restore, found, archives) = preview(None)?;
+        assert_eq!(found, profile);
+        assert_eq!(apply(&restore, &control())?, 1);
+        verify_files(&root, &archives, 0, &control())?;
+        save_receipt(&root, &archives)?;
+        assert_eq!(active_pack(&root.path)?, None);
+        assert_eq!(fs::read(root.path.join("a.s3d"))?, b"aaa");
+        assert_eq!(detect(&root, &manifest, &control())?, profile);
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_pack_switch_refuses_unknown_missing_or_mixed_inputs() -> Result<()> {
+    let (_dir, root, manifest) = setup(SERVER)?;
+    let preview = |pack| pack_plan(&root.path, &manifest, pack, &control());
+    for id in ["../bright", "legacy-bright", "unknown", "dark"] {
+        assert!(preview(Some(id)).is_err(), "{id}");
+    }
+    fs::write(root.path.join(PROTECTED[0]), b"old")?;
+    assert!(preview(Some("bright")).is_err());
+    assert!(preview(None).is_err());
+    assert!(!root.path.join(CACHE).exists());
+    assert_eq!(fs::read(root.path.join("a.s3d"))?, b"aaa");
+    Ok(())
+}
+
+#[test]
+fn last_pack_is_advisory_and_does_not_override_file_checks() -> Result<()> {
+    let (_dir, root, manifest) = setup(STOCK)?;
+    fs::create_dir(root.path.join(CACHE))?;
+    fs::write(root.path.join(CACHE).join("active.json"), b"obsolete")?;
+    assert_eq!(active_pack(&root.path)?, None);
+    let preview = || pack_plan(&root.path, &manifest, Some("bright"), &control());
+    let (plan, _, archives) = preview()?;
+    let receipt = root.path.join(RECEIPT);
+    fs::write(&receipt, br#"{"version":1,"pack":"../unsafe"}"#)?;
+    assert!(active_pack(&root.path).is_err());
+    assert!(save_receipt(&root, &archives).is_err());
+    assert!(preview().is_ok());
+    fs::remove_file(receipt)?;
+    save_receipt(&root, &archives)?;
+    let record = Journal::new(&plan);
+    record.write(&plan)?;
+    assert_eq!(active_pack(&root.path)?, None);
+    record.clear(&root)?;
+    fs::write(root.path.join("a.s3d"), b"edited")?;
+    assert_eq!(active_pack(&root.path)?.as_deref(), Some("bright"));
+    assert!(preview().is_err());
+    Ok(())
+}

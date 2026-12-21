@@ -15,7 +15,10 @@ impl Launcher {
                 request,
                 Request::PreviewTorrent(_) | Request::PreviewPacks(_)
             ) || self.catalog.name == torrents::NAME
-                && matches!(request, Request::Scan | Request::PreviewGraphics(..)))
+                && matches!(
+                    request,
+                    Request::Scan | Request::PreviewGraphics(..) | Request::PreviewSwitch
+                ))
     }
 
     pub(super) fn refresh_inventory(&mut self, request: Option<Request>) {

@@ -163,33 +163,6 @@ impl Job {
             }
         }
     }
-
-    fn draw(&self, ui: &mut Ui) {
-        if ui.ctx().input(|i| i.viewport().close_requested()) {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.cancel.store(true, Ordering::Relaxed);
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spinner();
-            ui.label(self.title);
-            if self.cancel.load(Ordering::Relaxed) {
-                ui.label("Cancelling…");
-            } else if ui.button("Cancel").clicked() {
-                self.cancel.store(true, Ordering::Relaxed);
-            }
-        });
-        let (done, total) = *self.progress.lock().unwrap();
-        if total > 0 {
-            ui.add(
-                egui::ProgressBar::new(done as f32 / total as f32).text(format!(
-                    "{:.1} / {:.1} MiB",
-                    done as f64 / 1048576.,
-                    total as f64 / 1048576.
-                )),
-            );
-        }
-    }
 }
 
 impl Drop for Job {
@@ -516,27 +489,10 @@ impl Dialog {
                 return Action::Close;
             }
         }
-        let dismiss =
-            ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested());
-        let modal = egui::Modal::new(egui::Id::new("ma-client")).show(ctx, |ui| {
-            ui.set_width(440.);
-            if let Some(job) = &self.job {
-                job.draw(ui);
-                return Action::Stay;
-            }
-            let available = (ctx.content_rect().height() - 80.).max(120.);
-            egui::ScrollArea::vertical()
-                .min_scrolled_height(available)
-                .max_height(available)
-                .show(ui, |ui| self.choices(ui, manual))
-                .inner
-        });
-        // Handle dismissal before a simultaneous successful launch check.
-        let close = modal.should_close() || dismiss;
         if let Some(job) = &self.job {
-            if close {
-                job.cancel.store(true, Ordering::Relaxed);
-            }
+            let progress = *job.progress.lock().unwrap();
+            super::install_progress(ctx, job.title, &job.cancel, progress);
+            // Handle dismissal before a simultaneous successful launch check.
             let Some(result) = job.poll(ctx) else {
                 return Action::Stay;
             };
@@ -548,7 +504,18 @@ impl Dialog {
             }
             return self.finish(result);
         }
-        if close {
+        let dismiss =
+            ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested());
+        let modal = egui::Modal::new(egui::Id::new("ma-client")).show(ctx, |ui| {
+            ui.set_width(440.);
+            let available = (ctx.content_rect().height() - 80.).max(120.);
+            egui::ScrollArea::vertical()
+                .min_scrolled_height(available)
+                .max_height(available)
+                .show(ui, |ui| self.choices(ui, manual))
+                .inner
+        });
+        if modal.should_close() || dismiss {
             return Action::Close;
         }
         modal.inner

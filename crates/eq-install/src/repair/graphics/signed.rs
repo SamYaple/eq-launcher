@@ -1,7 +1,7 @@
 //! Bind explicit Titanium switches to a signed selection. The expectation is
 //! kept only in the reviewed plan. Launching a client never uses it.
 use super::*;
-use crate::{manifest, trust::data::Release};
+use crate::{manifest, preferences, trust::data::Release};
 use std::fs;
 
 #[cfg(test)]
@@ -132,6 +132,95 @@ fn check_cache(root: &Root) -> Result<()> {
     Ok(())
 }
 
+const RECEIPT: &str = ".eq-launcher-graphics/last-pack.json";
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    version: u8,
+    pack: Option<String>,
+}
+
+impl preferences::Preference for Receipt {
+    const MAX_BYTES: u64 = 1024;
+
+    fn validate(&self) -> Result<()> {
+        ensure!(self.version == 1, "Unknown graphics receipt");
+        if let Some(id) = &self.pack {
+            packs::validate_pack_id(id)?;
+        }
+        Ok(())
+    }
+}
+
+/// Last approved signed pack, for display only. No receipt, originals and an
+/// interrupted switch all leave the selection unset. Never used for launch,
+/// profile detection, repair or as evidence that installed files still match.
+pub fn active_pack(root: &Path) -> Result<Option<String>> {
+    let target = Root::open(root)?;
+    if size(&target, &journal::internal(RECEIPT))?.is_none() || Journal::read(&target)?.is_some() {
+        return Ok(None);
+    }
+    Ok(preferences::load::<Receipt>(&target.path.join(RECEIPT))?.and_then(|r| r.pack))
+}
+
+fn save_receipt(target: &Root, archives: &[Archive]) -> Result<()> {
+    let pack = selected_pack(archives).map(str::to_owned);
+    target.check()?;
+    check_mounts(target, &journal::internal(RECEIPT))?;
+    preferences::save(&target.path.join(RECEIPT), &Receipt { version: 1, pack })
+}
+
+// While the switch lock is held, after successful verification and journal
+// removal. Failing to save a UI hint must not invalidate an approved switch.
+pub(super) fn remember(plan: &Plan) {
+    if let Some(selection) = &plan.selection {
+        let _ = save_receipt(&plan.target, &selection.archives);
+    }
+}
+
+/// Preview a pack from `graphics/packs/<id>` or restore the verified originals
+/// with None. Only the signed profile matching the installed files is eligible.
+pub fn preview_pack(
+    target: &Path,
+    data: &Release,
+    pack: Option<&str>,
+    control: &Control<'_>,
+) -> Result<Plan> {
+    data.recheck(control)?;
+    let (plan, profile, archives) = pack_plan(target, data.manifest(), pack, control)?;
+    Ok(bind(plan, data, profile, archives))
+}
+
+fn pack_plan(
+    target: &Path,
+    bytes: &[u8],
+    pack: Option<&str>,
+    control: &Control<'_>,
+) -> Result<(Plan, String, Vec<Archive>)> {
+    check_cancel(control)?;
+    let root = Root::open(target)?;
+    let profile = detect(&root, bytes, control)?;
+    let mut extras = Vec::new();
+    if let Some(id) = pack {
+        packs::validate_pack_id(id)?;
+        extras.push(format!("legacy-{id}"));
+    }
+    let (plan, archives) = preview_detected(&root, None, bytes, &profile, &extras, control)?;
+    ensure!(
+        selected_pack(&archives) == pack,
+        "Graphics pack is unavailable for this installation"
+    );
+    Ok((plan, profile, archives))
+}
+
+fn selected_pack(archives: &[Archive]) -> Option<&str> {
+    archives
+        .iter()
+        .find(|a| a.desired != a.stock)
+        .map(|a| a.desired.graphics_pack_id())
+}
+
 /// Read and verify a Titanium switch without creating any files.
 pub fn preview_signed(
     target: &Path,
@@ -142,14 +231,18 @@ pub fn preview_signed(
     control: &Control<'_>,
 ) -> Result<Plan> {
     data.recheck(control)?;
-    let (mut plan, archives) =
+    let (plan, archives) =
         preview_profile(target, donor, data.manifest(), profile, extras, control)?;
+    Ok(bind(plan, data, profile.to_owned(), archives))
+}
+
+fn bind(mut plan: Plan, data: &Release, profile: String, archives: Vec<Archive>) -> Plan {
     plan.selection = Some(Box::new(Selection {
         data: data.clone(),
-        profile: profile.to_owned(),
+        profile,
         archives,
     }));
-    Ok(plan)
+    plan
 }
 
 fn preview_profile(
@@ -165,10 +258,21 @@ fn preview_profile(
         detect(&root, bytes, control)? == profile,
         "Select the graphics profile that matches this installation"
     );
-    check_cache(&root)?;
+    preview_detected(&root, donor, bytes, profile, extras, control)
+}
+
+fn preview_detected(
+    root: &Root,
+    donor: Option<&Path>,
+    bytes: &[u8],
+    profile: &str,
+    extras: &[String],
+    control: &Control<'_>,
+) -> Result<(Plan, Vec<Archive>)> {
+    check_cache(root)?;
     let changes = manifest::texture_changes(bytes, profile, extras)?;
     ensure!(!changes.is_empty(), "Missing graphics profile");
-    let plan = preview(target, donor, &changes, control)?;
+    let plan = preview(&root.path, donor, &changes, control)?;
     let switching = plan
         .switches
         .iter()

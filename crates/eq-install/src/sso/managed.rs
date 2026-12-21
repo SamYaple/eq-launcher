@@ -3,14 +3,16 @@ use super::*;
 use crate::{Control, proxy_install};
 use std::sync::atomic::Ordering;
 
-fn managed_command(exe: &Path, background: bool, config: Option<&Path>) -> Result<Command> {
+fn managed_command(exe: &Path, background: bool) -> Result<Command> {
     let dir = directory(exe)?;
     let mut cmd = crate::independent_command(exe);
     cmd.current_dir(dir);
-    // A missing or empty file needs visible setup. Only inspect metadata as
-    // a window preference. Credentials and routing belong to the proxy.
-    if background && config.is_some_and(|path| regular_file(path).is_ok_and(|m| m.len() > 0)) {
-        cmd.arg("--background");
+    if background {
+        // Only this launcher can write to the proxy's private control pipe.
+        // Closing the launcher only sends EOF, which is not a quit request.
+        cmd.arg("--background")
+            .env("P99_LOGIN_PROXY_CONTROL", "stdin-v1")
+            .stdin(std::process::Stdio::piped());
     }
     Ok(cmd)
 }
@@ -43,8 +45,7 @@ pub fn start_managed(exe: &Path, background: bool, control: &Control<'_>) -> Res
         return Ok(None);
     }
     verify(exe, control)?;
-    let config = config_path(exe).ok();
-    let mut cmd = managed_command(exe, background, config.as_deref())?;
+    let mut cmd = managed_command(exe, background)?;
     ensure!(!control.cancel.load(Ordering::Relaxed), "Cancelled");
     cmd.spawn()
         .map(Some)
@@ -67,7 +68,7 @@ mod tests {
     }
 
     #[test]
-    fn first_launch_stays_visible_and_only_tray_requests_check_metadata() -> Result<()> {
+    fn tray_start_never_depends_on_configuration() -> Result<()> {
         let root = tempfile::tempdir()?;
         let base = root.path().canonicalize()?;
         let exe = fixture(&base)?;
@@ -77,41 +78,43 @@ mod tests {
             config_path(&exe)?
         };
         fs::create_dir_all(config.parent().unwrap())?;
-        let build = |background| managed_command(&exe, background, Some(&config));
+        let build = |background| managed_command(&exe, background);
         let command = build(true)?;
         assert_eq!(command.get_program(), exe);
         assert_eq!(command.get_current_dir(), Some(base.as_path()));
-        assert_eq!(command.get_args().count(), 0);
+        assert!(command.get_args().eq(["--background"]));
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "P99_LOGIN_PROXY_CONTROL" && value == Some(std::ffi::OsStr::new("stdin-v1"))
+        }));
         assert!(!config.exists());
 
         fs::write(&config, [])?;
-        assert_eq!(build(true)?.get_args().count(), 0);
+        assert!(build(true)?.get_args().eq(["--background"]));
         let opaque = b"\xff\x00";
         fs::write(&config, opaque)?;
         assert!(build(true)?.get_args().eq(["--background"]));
         assert_eq!(build(false)?.get_args().count(), 0);
+        assert!(
+            !build(false)?
+                .get_envs()
+                .any(|(name, _)| name == "P99_LOGIN_PROXY_CONTROL")
+        );
         assert_eq!(fs::read(&config)?, opaque);
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn bundle_config_does_not_hide_first_setup() -> Result<()> {
+    fn bundle_config_does_not_affect_tray_request() -> Result<()> {
         let root = tempfile::tempdir()?;
         let base = root.path().canonicalize()?;
         let exe = fixture(&base)?;
         fs::write(exe.with_file_name("proxyconfig.ini"), "unrelated")?;
         fs::write(base.join("proxyconfig.ini"), "unrelated")?;
         let shared = mac_config(&base.join("Home"));
-        assert_eq!(
-            managed_command(&exe, true, Some(&shared))?
-                .get_args()
-                .count(),
-            0
-        );
-        assert_eq!(managed_command(&exe, true, None)?.get_args().count(), 0);
+        assert!(managed_command(&exe, true)?.get_args().eq(["--background"]));
         assert!(!shared.exists());
-        assert!(managed_command(&base.join("P99LoginProxy"), true, None).is_err());
+        assert!(managed_command(&base.join("P99LoginProxy"), true).is_err());
         Ok(())
     }
 

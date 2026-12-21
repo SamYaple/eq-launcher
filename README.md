@@ -238,8 +238,13 @@ On macOS the proxy uses shared preferences and may ask for the game folder. The 
 respects transfer limits and verifies downloads. It preserves existing
 files and verifies a changed proxy against the published release before
 starting it. A running proxy is reused. The proxy manages its own setup,
-login routing and updates. First launch opens its window. Later starts
-can run in the tray. No saved proxy configuration is required.
+login routing and updates. The launcher requests tray startup even on the
+first run. No saved proxy configuration is required.
+
+Uncheck **Use P99 Login Proxy** to ask a compatible proxy started by this
+launcher session to quit through its normal tray cleanup. A standalone
+proxy or a proxy started by an earlier launcher session stays running.
+Use **Quit** from the tray for those copies and for older versions.
 
 **Launch EQ** starts the selected client and restarts the proxy if
 selected and no longer running. MA Client uses the loopback address from
@@ -250,18 +255,18 @@ Keep the game folder trusted and close the game before modifying files.
 ## Check or repair an existing installation
 
 1. Open **Manage files** or **More → Files & packs** and choose one
-   installation folder. On a managed install, **Installation** checks the
-   local inventory. Switch to **Zones & packs** for the GitHub inventory.
+   installation folder. **Files & packs** follows the client selected on
+   Play. For a full scan of a launcher-managed installation, use **Verify**
+   on Play. The installation scan also offers **Preview installation repair**.
 2. Choose **Verify files** for a read-only check. Both this scan and
    **Preview repair** show installed MA Client and P99 Login Proxy versions
    separately from game file differences. Versions are identified by
    SHA-256. Unrecognized copies and unavailable update information are
    labeled separately. Game repairs leave these programs and unlisted
    files alone. Kunark and Velious are
-   selected by default. Add Luclin if needed. Combine compatible map packs
-   and UI skins. Skin selection controls installation
-   only. Conflicting files must be resolved by deselecting a pack.
-3. For new packs, use **Zones & packs**. Choose the packs and select
+   selected by default. Add Luclin if needed. Both clients can install
+   multiple UI skins. Choose the active skin in the game.
+3. Choose packs and select **Review changes** for a Titanium switch or
    **Install packs**. Review download sizes and free space. Expand **Files
    to install** to inspect paths. Choose **Download and install** to approve.
    The launcher uses HTTPS for approved ZIPs and individual graphics files.
@@ -269,8 +274,7 @@ Keep the game folder trusted and close the game before modifying files.
 4. Use **Preview repair** for torrent repairs. Inspect additions, peak
    space and unresolved issues. Repair fills missing files and offers updates
    for selected pack files that match a previously verified version. Local
-   edits to maps and UI skins are preserved. Check **Zones & packs**
-   separately from the installation inventory.
+   edits to maps and UI skins are preserved.
    **Include damaged files** also previews replacements for eligible game
    data and signed graphics pack files with a different size or SHA-256.
    This can include intentional edits. Review the list before approving. Allowed differences are skipped.
@@ -283,10 +287,8 @@ Keep the game folder trusted and close the game before modifying files.
    cached from an interrupted torrent transfer are checked against the
    newly approved list. Incomplete or outdated files download again.
 
-For torrent repairs, **Installation** checks a managed Titanium inventory
-and offers only exact matching eligible files. **Zones & packs** checks
-the configured MA content selection separately, including optional packs.
-This is a partial check. A pack selection cannot install the game engine.
+**Verify files** in **Files & packs** checks the selected zones and packs.
+A pack selection cannot install the game engine.
 The launcher checks the signed file list before previewing staging space. After confirmation,
 the tracker, DHT and peers can see your IP and requested torrent identifiers.
 The repair downloader exchanges metadata and peer addresses. File uploads
@@ -338,7 +340,7 @@ making changes. Use stable, trusted directories without links or concurrent
 writers. Space checks cannot reserve a drive against other programs. A crash can leave a temporary
 `.eq-launcher-*.part` file in the installation.
 
-## Switching graphics packs
+## Installing maps and graphics
 
 Brewall's and Good's maps, DuxaUI, Rustle and Rustle 4K have HTTPS
 archives in the current catalog. Each UI skin has a separate folder.
@@ -348,51 +350,37 @@ Google Drive. Only the listed graphics files are installed.
 
 ### MA Client
 
-Install graphics under **Zones & packs**. Each pack goes in its own
-`graphics/packs/<id>/` folder. Play starts MA Client with the graphics in
-your EQ folder. Installing a pack alone does not activate it in MA Client
-0.1.1. When starting MA directly, use `--graphics-pack <id>` for each
-pack. The last matching pack wins. UI skins stay in `uifiles/`.
+In **Files & packs**, select any combination of named maps and graphics.
+The launcher installs them in `maps/packs/<id>/` and `graphics/packs/<id>/`.
+This leaves the main game files alone. MA Client handles pack loading.
+Version 0.1.1 uses command-line options to activate these packs when
+started separately. The launcher passes no pack arguments.
 
 ### Titanium Client
 
-Titanium uses one pack at a time. Both clients use the same downloaded
-files under `graphics/packs/<pack-id>/`.
+1. Choose one map set and one graphics set in **Files & packs**. Select
+   **Stock maps** or **Original graphics** to restore saved files.
+2. Choose **Review changes**. If a download is needed, approve it first.
+   The launcher checks the installed graphics against the stock and P99
+   inventories automatically. It preserves server-specific replacements.
+3. Close the game. Expand the map or graphics list to check the files,
+   then choose **Apply changes**. The launcher saves originals before
+   copying verified files into the locations Titanium reads.
 
-1. Verify the installation before the first switch. In **Zones & packs**,
-   choose **Titanium graphics** for a stock installation or **Titanium +
-   P99 v62** for the matching server patch.
-2. Select a graphics pack and choose **Install packs** to download it into
-   its separate folder. To restore stock, clear the selection instead.
-   **Preview graphics change** checks the active files, backups, pack
-   contents and available space.
-3. Close the game. Inspect the proposed replacements, then choose
-   **Review graphics change** and **Apply graphics change**. The launcher
-   preserves stock under `.eq-launcher-graphics/original/`, saves pack
-   files in the same directories used by the MA Client and copies verified
-   textures into place. Keep both directories for offline switching.
-
-A Titanium switch stops on unknown edits, damaged backups or missing originals.
-The launcher records the switch before replacing any active files and
-uses verified local backups to undo changes on cancellation or error.
-If a switch is interrupted, game launch pauses. In **Files & packs** choose
-the same pack to finish, the previous pack to revert, or clear the selection
-for stock. Preview, review and apply again, even if every texture already
-matches. This verifies the files and clears the interruption record.
-Preserve any later edits separately before recovering the approved files.
-Server replacements remain in place during graphics changes and restoration.
-The signed graphics profile checks the active textures separately from the
-original installation inventory.
+Keep the downloaded packs and the `.eq-launcher-maps` and
+`.eq-launcher-graphics` backup directories to switch back offline.
+If a switch is interrupted, select the pack again and review the remaining
+changes. Save any personal edits separately before recovering files.
 
 ### Sharing one installation
 
 MA Client uses the graphics in your EQ folder, including any Titanium
-pack or personal edits. Selected MA packs take priority at launch.
+pack or personal edits. Switch back to originals in Titanium first if you want a stock base.
 Keep `.eq-launcher-graphics/original/` if you want to restore the original
 Titanium files later.
 
 **Launch EQ** does not check texture hashes. To review changes, use
-**Verify files** for the installation or select the packs in **Zones & packs**.
+**Verify files** for the installation or select the packs in **Files & packs**.
 You can keep your edits, allow specific differences or review a repair.
 
 ## Reviewing local overrides

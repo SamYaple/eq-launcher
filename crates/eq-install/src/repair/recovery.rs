@@ -137,6 +137,9 @@ pub fn pending_with_control(target: &Path, control: &Control<'_>) -> Result<Vec<
     let target = Root::open(target)?;
     let mut unresolved = std::collections::BTreeSet::new();
     unresolved.extend(super::graphics::pending(&target.path)?);
+    if super::maps::pending(&target.path)? {
+        unresolved.insert("Titanium maps (select the pack again to finish)".to_owned());
+    }
     for item in fs::read_dir(&target.path)? {
         check_cancel(control)?;
         let item = item?;
@@ -338,6 +341,7 @@ pub(super) fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
         return Ok(0);
     }
     plan.donor.check()?;
+    let _maps = super::torrent::guard_maps(&plan.target.path, operations(plan))?;
     let server = crate::titanium::profile::ServerFiles::load(&plan.target.path)?;
     ensure!(
         plan.additions

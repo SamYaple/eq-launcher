@@ -17,9 +17,50 @@ use std::{
 };
 
 pub mod catalog;
+#[cfg(test)]
+mod map_tests;
 pub mod remote;
 
 use super::Replacements;
+
+// An installation receipt still names stock maps when Titanium is using
+// projected files. Only a reviewed map switch may restore those originals.
+fn loose_map(file: &Entry) -> bool {
+    file.path
+        .split_once('/')
+        .is_some_and(|(dir, name)| dir.eq_ignore_ascii_case("maps") && !name.contains('/'))
+}
+
+fn stock_maps_available(root: &Path) -> bool {
+    matches!(super::maps::active_pack(root), Ok(None))
+        && matches!(super::maps::pending(root), Ok(false))
+}
+
+fn check_maps(root: &Path, files: &[Entry]) -> Result<()> {
+    ensure!(
+        !files.iter().any(loose_map) || stock_maps_available(root),
+        "Titanium map settings changed. Review Files & packs before repairing stock maps."
+    );
+    Ok(())
+}
+
+/// A verified donor plan can outlive the final torrent check. Hold the same
+/// non-blocking locks as maps::apply across publication, in the same order.
+pub(super) fn guard_maps<'a>(
+    root: &Path,
+    mut files: impl Iterator<Item = &'a Entry>,
+) -> Result<Option<(fs::File, Option<fs::File>)>> {
+    if !files.any(loose_map) {
+        return Ok(None);
+    }
+    let gate = super::graphics::startup_lock(root)?;
+    let graphics = super::graphics::launch_guard(root)?;
+    ensure!(
+        stock_maps_available(root),
+        "Titanium map settings changed. Review Files & packs before repairing stock maps."
+    );
+    Ok(Some((gate, graphics)))
+}
 
 #[derive(Clone, Debug)]
 pub struct Plan {
@@ -89,6 +130,7 @@ impl Plan {
     pub fn recheck_layer(&self, remaining: &HashSet<&str>) -> Result<()> {
         self.target.check()?;
         self.base.check()?;
+        check_maps(&self.target.path, self.additions())?;
         self.budget_for(Some(remaining))?;
         Ok(())
     }
@@ -144,6 +186,7 @@ impl Plan {
         }
         self.target.check()?;
         self.base.check()?;
+        check_maps(&self.target.path, self.additions())?;
         let server = crate::titanium::profile::ServerFiles::load(&self.target.path)?;
         for entry in self.additions() {
             ensure!(
@@ -526,6 +569,7 @@ pub(super) fn preview_impl(
     );
     let rules = load_rules(config, &target.path, selected, replace.enabled())?;
     let server = crate::titanium::profile::ServerFiles::load(&target.path)?;
+    let protect_maps = selected.files.iter().any(loose_map) && !stock_maps_available(&target.path);
     let mut replacements = Vec::new();
     let mut graphics = HashSet::new();
     let mut before = HashMap::new();
@@ -547,6 +591,9 @@ pub(super) fn preview_impl(
         let (action, previous) =
             target_candidate(&target, file, control, rules.as_ref(), replace, &server);
         let decision = match action {
+            Action::Add if protect_maps && loose_map(file) => {
+                Action::Skip("stock maps reserved for a Titanium map switch")
+            }
             Action::Add
                 if file.kind == Kind::Required
                     && previous.as_ref().is_some_and(|actual| {

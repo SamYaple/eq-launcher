@@ -18,7 +18,7 @@ mod signed;
 use journal::Journal;
 pub use journal::pending;
 pub(crate) use journal::{launch_guard, startup_lock};
-pub use signed::preview_signed;
+pub use signed::{active_pack, preview_pack, preview_signed};
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
@@ -542,6 +542,7 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
         if let Some(prior) = &plan.prior {
             prior.clear(target)?;
         }
+        signed::remember(plan);
         return Ok(0);
     }
     let record = Journal::new(plan);
@@ -612,5 +613,6 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
         return Err(error);
     }
     record.clear(target)?;
+    signed::remember(plan);
     Ok(committed.len())
 }

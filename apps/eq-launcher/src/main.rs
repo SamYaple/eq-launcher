@@ -6,6 +6,7 @@ mod install;
 mod job;
 #[cfg(embedded_notices)]
 mod notices;
+mod pack_change;
 mod proxy_setup;
 mod review;
 mod self_update;
@@ -124,7 +125,7 @@ struct Catalog {
     bytes: Vec<u8>,
     name: String,
     profiles: Vec<String>,
-    profile_labels: std::collections::BTreeMap<String, String>,
+    client: Option<pack_choices::Client>,
     profile: String,
     single_graphics: bool,
     installed_profile: Option<titanium::profile::Profile>,
@@ -132,6 +133,8 @@ struct Catalog {
     extras: BTreeSet<String>,
     conflict: Option<String>,
 }
+
+mod pack_choices;
 
 impl Catalog {
     fn demo() -> Result<Self> {
@@ -166,7 +169,7 @@ impl Catalog {
         let (options, extras) = Self::profile_options(&bytes, &profile)?;
         let single_graphics = manifest::single_graphics(&bytes, &profile)?;
         let mut catalog = Self {
-            profile_labels: manifest::profile_labels(&bytes)?,
+            client: None,
             bytes,
             name,
             profiles,
@@ -203,7 +206,7 @@ impl Catalog {
             bytes: Vec::new(),
             name: String::new(),
             profiles: vec![],
-            profile_labels: Default::default(),
+            client: None,
             profile: String::new(),
             single_graphics: false,
             installed_profile: None,
@@ -222,6 +225,7 @@ impl Catalog {
         ) {
             eq_install::resources::apply_p99_scope(&mut selected);
         }
+        self.protect_maps(&mut selected);
         Ok(selected)
     }
 
@@ -288,6 +292,7 @@ impl Catalog {
     fn switch_profile(&mut self, profile: String) -> Result<()> {
         let (options, extras) = Self::profile_options(&self.bytes, &profile)?;
         let single_graphics = manifest::single_graphics(&self.bytes, &profile)?;
+        self.client = None;
         self.profile = profile;
         self.options = options;
         self.single_graphics = single_graphics;
@@ -317,7 +322,7 @@ impl Catalog {
     fn controls(&mut self, ui: &mut Ui) -> Result<bool> {
         let mut changed = false;
         if self.profiles.is_empty() {
-            field(ui, "Profile", |ui| {
+            field(ui, "Files", |ui| {
                 ui.colored_label(
                     GOLD,
                     "No matching file list is available for this installation.",
@@ -330,50 +335,21 @@ impl Catalog {
                 ui.colored_label(GOLD, "Options use sample files only.")
             });
         }
-        field(ui, "Profile", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let mut profile = self.profile.clone();
-                if self.profiles.len() == 1 {
-                    ui.label(if self.name == torrents::NAME {
-                        "Classic zones + selected packs"
-                    } else if let Some(installed) = &self.installed_profile {
-                        match installed {
-                            titanium::profile::Profile::Stock => "Stock Titanium",
-                            titanium::profile::Profile::Project1999(_) => "Titanium + Project 1999",
-                        }
-                    } else {
-                        &profile
-                    });
-                } else {
-                    for name in &self.profiles {
-                        let label = self.profile_labels.get(name).unwrap_or(name);
-                        if choice(ui, profile == *name, label.as_str()).clicked() {
-                            profile = name.clone();
-                        }
-                    }
-                }
-                if profile != self.profile {
-                    self.switch_profile(profile)?;
-                    changed = true;
-                }
-                if let Some(titanium::profile::Profile::Project1999(v)) = &self.installed_profile {
-                    ui.colored_label(MUTED, format!("Server files v{v} required"));
-                }
-                Ok::<_, anyhow::Error>(())
-            })
-        })
-        .inner?;
         for (kind, label) in [
             (Some(Kind::Required), "Content"),
             (Some(Kind::Map), "Map packs"),
             (Some(Kind::Skin), "UI skins"),
             (None, "Graphics packs"),
         ] {
+            let single = self.titanium_choices() && matches!(kind, None | Some(Kind::Map));
             let mut options = self
                 .options
                 .iter()
                 .enumerate()
                 .filter(|(_, item)| {
+                    if !self.show_choice(item) {
+                        return false;
+                    }
                     if item.graphics {
                         kind.is_none()
                     } else {
@@ -381,15 +357,29 @@ impl Catalog {
                     }
                 })
                 .peekable();
-            if options.peek().is_none() {
+            if !single && options.peek().is_none() {
                 continue;
             }
             let normal_height = ui.spacing().interact_size.y;
             ui.spacing_mut().interact_size.y = 22.;
             let mut toggles = Vec::new();
+            let mut requested = None;
             field(ui, label, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    if single {
+                        let stock = if kind.is_none() {
+                            "Original graphics"
+                        } else {
+                            "Stock maps"
+                        };
+                        let selected = !options
+                            .clone()
+                            .any(|(_, item)| self.extras.contains(&item.id));
+                        if ui.radio(selected, stock).clicked() {
+                            requested = Some(None);
+                        }
+                    }
                     for (index, item) in options {
                         let mut enabled = self.extras.contains(&item.id);
                         let name = if self.name == DEMO_NAME {
@@ -399,21 +389,25 @@ impl Catalog {
                         };
                         // Let the wrapping row allocate a whole checkbox, including
                         // its label. A nested UI can inherit only a few spare pixels.
-                        if ui
-                            .checkbox(&mut enabled, name)
-                            .on_hover_ui(|ui| {
-                                ui.label(&item.id);
-                                if self.name == torrents::NAME
-                                    && let Some(source) = &item.publisher
-                                {
-                                    ui.hyperlink_to("Publisher page", &source.page);
-                                }
-                                if !item.requires.is_empty() {
-                                    ui.label(format!("Requires {}", item.requires.join(", ")));
-                                }
-                            })
-                            .changed()
-                        {
+                        let response = if single {
+                            ui.radio(enabled, name)
+                        } else {
+                            ui.checkbox(&mut enabled, name)
+                        };
+                        let response = response.on_hover_ui(|ui| {
+                            ui.label(&item.id);
+                            if self.name == torrents::NAME
+                                && let Some(source) = &item.publisher
+                            {
+                                ui.hyperlink_to("Publisher page", &source.page);
+                            }
+                            if !item.requires.is_empty() {
+                                ui.label(format!("Requires {}", item.requires.join(", ")));
+                            }
+                        });
+                        if single && response.clicked() {
+                            requested = Some(Some(item.id.clone()));
+                        } else if response.changed() {
                             toggles.push((index, enabled));
                         }
                     }
@@ -423,6 +417,11 @@ impl Catalog {
                 })
             });
             ui.spacing_mut().interact_size.y = normal_height;
+            if let Some(pack) = requested {
+                self.request_pack(kind.is_none(), pack);
+                ui.ctx().request_discard("Refresh the active pack");
+                changed = true;
+            }
             for (index, enabled) in toggles {
                 if self.set_extra(index, enabled) {
                     ui.ctx()
@@ -593,7 +592,10 @@ impl Launcher {
             Ok(selection) => {
                 if matches!(
                     &request,
-                    Request::ApplyPacks(_) | Request::ApplyGraphics(_) | Request::ApplyTorrent(_)
+                    Request::ApplyPacks(_)
+                        | Request::ApplyGraphics(_)
+                        | Request::ApplySwitch(_)
+                        | Request::ApplyTorrent(_)
                 ) && (self.session.root() == target
                     || matches!(&request, Request::ApplyTorrent(_) | Request::ApplyPacks(_)))
                     && let Some(sharing) = &mut self.sharing
@@ -620,6 +622,7 @@ impl Launcher {
                     selection,
                     self.include_damaged,
                     pin,
+                    self.catalog.activation(),
                 ));
                 self.reveal_results = true;
             }
@@ -747,7 +750,17 @@ impl Launcher {
                         review::Review::load(review::config_path(), target, selection)
                     });
                 self.unfinished = pending;
-                self.output = Some(result);
+                if matches!(result, Outcome::Switched(..)) {
+                    self.catalog.activation_done();
+                }
+                self.output = Some(match result {
+                    Outcome::Scanned(report, 0)
+                        if self.catalog.name == titanium::INVENTORY && self.bundle.is_some() =>
+                    {
+                        Outcome::Installed(report)
+                    }
+                    other => other,
+                });
             }
             Ok(Err(e)) => {
                 self.error = Some(format!(
@@ -785,29 +798,19 @@ impl Launcher {
                 }
             }
             let mut changed = false;
-            if let (Some(bundle), Some(root)) = (self.bundle.clone(), self.target.clone())
-                && root.join(titanium::INVENTORY).is_file()
+            // Play can scan the entire local installation receipt. Files &
+            // packs always offers the signed choices when they are available.
+            if self.job.is_none()
+                && self.catalog.name == titanium::INVENTORY
+                && let Some(bundle) = &self.bundle
             {
-                ui.separator();
-                field(ui, "Check", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let packs = self.catalog.name == torrents::NAME;
-                        if choice(ui, !packs, "Installation").clicked() && packs {
-                            self.set_inventory(&root);
-                        }
-                        if choice(ui, packs, torrents::NAME).clicked() && !packs {
-                            match bundle.inventory() {
-                                Ok(catalog) => {
-                                    self.catalog = catalog;
-                                    self.include_damaged = false;
-                                    self.review = None;
-                                    changed = true;
-                                }
-                                Err(e) => self.error = Some(format!("{e:#}")),
-                            }
-                        }
-                    });
-                });
+                match bundle.inventory() {
+                    Ok(catalog) => self.catalog = catalog,
+                    Err(e) => self.error = Some(format!("{e:#}")),
+                }
+            }
+            if let Some(root) = &self.target {
+                self.catalog.bind_client(root, self.session.is_ma());
             }
             ui.separator();
             self.inventory_status(ui);
@@ -853,19 +856,30 @@ impl Launcher {
                     self.catalog.extras.contains(&o.id)
                         && o.publisher.as_ref().is_some_and(|p| p.downloadable())
                 });
+            let switching = self.catalog.activation().pending();
             if let Some(bundle) = &self.bundle {
                 let bundle = bundle.clone();
                 if ui
                     .add_enabled(
-                        ready && packs,
-                        egui::Button::new("Install packs")
-                            .min_size(egui::vec2(120., BUTTON_HEIGHT)),
+                        ready && (packs || switching),
+                        egui::Button::new(if switching {
+                            "Review changes"
+                        } else {
+                            "Install packs"
+                        })
+                        .min_size(egui::vec2(120., BUTTON_HEIGHT)),
                     )
-                    .on_hover_text("Preview HTTPS downloads for missing pack files.")
+                    .on_hover_text(
+                        "Review downloads and any changes to Titanium files before applying them.",
+                    )
                     .on_disabled_hover_text("Select a pack with an HTTPS download.")
                     .clicked()
                 {
-                    self.start(Request::PreviewPacks(bundle.clone()));
+                    self.start(if packs {
+                        Request::PreviewPacks(bundle.clone())
+                    } else {
+                        Request::PreviewSwitch
+                    });
                 }
                 if ui
                     .add_enabled(
@@ -895,7 +909,7 @@ impl Launcher {
 
     fn results(&mut self, ui: &mut Ui) {
         if !self.unfinished.is_empty() && self.output.is_some() {
-            ui.colored_label(GOLD, "An earlier repair or graphics switch was interrupted. Preview and apply the remaining changes before playing.");
+            ui.colored_label(GOLD, "An earlier repair or pack change was interrupted. Preview and apply the remaining changes before playing.");
             egui::CollapsingHeader::new(format!("Unfinished files ({})", self.unfinished.len()))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -952,6 +966,43 @@ impl Launcher {
         } else {
             match &mut self.output {
                 None | Some(Outcome::Inventory(..)) => {}
+                Some(Outcome::Switch(plan)) => {
+                    if let Some(approved) = plan.review(ui)
+                        && let Some(Outcome::Switch(plan)) = self.output.take()
+                        && approved
+                    {
+                        self.start(Request::ApplySwitch(plan));
+                    }
+                }
+                Some(Outcome::Switched(result, count)) => {
+                    ui.colored_label(
+                        MINT,
+                        format!("Titanium packs updated. {count} files changed."),
+                    );
+                    if let Some(review) = &mut self.review {
+                        review.draw(ui, result, 0);
+                    }
+                }
+                Some(Outcome::Installed(result)) => {
+                    ui.strong("Installation scan");
+                    if let Some(check) = &mut self.versions {
+                        check.draw(ui);
+                    }
+                    if let Some(review) = &mut self.review {
+                        review.draw(ui, result, 0);
+                    }
+                    if let Some(bundle) = self.bundle.clone()
+                        && let Some(root) = self.target.clone()
+                        && ui.button("Preview installation repair").clicked()
+                    {
+                        let damaged = self.include_damaged;
+                        self.set_inventory(&root);
+                        self.include_damaged = damaged;
+                        if self.catalog.name == titanium::INVENTORY {
+                            self.start(Request::PreviewTorrent(bundle));
+                        }
+                    }
+                }
                 Some(Outcome::Scanned(result, added)) => {
                     ui.strong(format!("Scan results   /   {}", result.revision));
                     if let Some(check) = &mut self.versions {
@@ -1115,7 +1166,12 @@ impl Launcher {
             return "File list unavailable".into();
         }
         match &self.output {
-            Some(Outcome::Scanned(report, _) | Outcome::GraphicsApplied(report, _)) => {
+            Some(
+                Outcome::Scanned(report, _)
+                | Outcome::GraphicsApplied(report, _)
+                | Outcome::Switched(report, _)
+                | Outcome::Installed(report),
+            ) => {
                 use eq_install::State;
                 let verified = report
                     .findings
@@ -1137,7 +1193,9 @@ impl Launcher {
                 } else {
                     "differences"
                 };
-                let scope = if self.catalog.name == torrents::NAME {
+                let scope = if self.catalog.name == torrents::NAME
+                    && !matches!(self.output, Some(Outcome::Installed(_)))
+                {
                     "Zones & packs only"
                 } else {
                     "Last scan"
@@ -1286,6 +1344,12 @@ impl Launcher {
                 session::Action::Files => self.files = true,
                 session::Action::Verify => {
                     // The updater can replace the inventory in this same frame.
+                    let root = self.session.root().to_owned();
+                    if root.join(titanium::INVENTORY).is_file() {
+                        self.set_inventory(&root);
+                    } else {
+                        self.catalog.bind_client(&root, self.session.is_ma());
+                    }
                     if self.can_verify_game() {
                         self.start(Request::Scan);
                     } else {
@@ -1317,7 +1381,12 @@ impl Launcher {
             // Never carry a pending repair plan across a game session.
             if matches!(
                 self.output,
-                Some(Outcome::Packs(_) | Outcome::Graphics(_) | Outcome::Torrent(_))
+                Some(
+                    Outcome::Packs(_)
+                        | Outcome::Graphics(_)
+                        | Outcome::Switch(_)
+                        | Outcome::Torrent(_)
+                )
             ) {
                 self.output = None;
                 self.review = None;

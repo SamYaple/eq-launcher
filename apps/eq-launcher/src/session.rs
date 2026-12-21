@@ -5,15 +5,53 @@ use eframe::egui::{self, Ui};
 use eq_install::play::choice::Choice;
 use eq_install::{play, sso};
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     process::Child,
-    time::Duration,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 mod ma_client;
 mod remembered;
 #[cfg(test)]
 mod tests;
+
+pub(super) fn install_progress(
+    ctx: &egui::Context,
+    title: &str,
+    cancel: &AtomicBool,
+    (done, total): (usize, usize),
+) {
+    let closing = ctx.input(|i| i.viewport().close_requested());
+    if closing {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+    }
+    let modal = egui::Modal::new(egui::Id::new("play-install")).show(ctx, |ui| {
+        ui.set_width(440.);
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label(title);
+            if cancel.load(Ordering::Relaxed) {
+                ui.label("Cancelling…");
+            } else if ui.button("Cancel").clicked() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        if total > 0 {
+            ui.add(
+                egui::ProgressBar::new(done as f32 / total as f32).text(format!(
+                    "{:.1} / {:.1} MiB",
+                    done as f64 / 1048576.,
+                    total as f64 / 1048576.
+                )),
+            );
+        }
+    });
+    if closing || modal.should_close() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -52,6 +90,7 @@ pub struct Session {
     managed: Option<Job>,
     launch_after_proxy: bool,
     proxy_child: Option<Child>,
+    proxy_quit_deadline: Option<Instant>,
     game: Option<Child>,
     message: Option<String>,
 }
@@ -118,6 +157,10 @@ impl Session {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub(super) fn is_ma(&self) -> bool {
+        self.native.is_some()
     }
 
     pub fn manual_client(&self, root: &Path) -> Option<PathBuf> {
@@ -210,13 +253,51 @@ impl Session {
         ensure!(self.downloads.proxy, "P99 Login Proxy is unavailable.");
         self.message = None;
         self.managed = Some(Job::managed(self.root.clone())?);
+        self.proxy_quit_deadline = None;
         self.launch_after_proxy = launch;
         Ok(())
     }
 
+    // Called only by explicit proxy opt-out. Closing Play, switching folders
+    // or going offline must never stop an independent proxy.
+    fn turn_off_proxy(&mut self) {
+        self.use_sso = false;
+        let Some(child) = &mut self.proxy_child else {
+            return;
+        };
+        if self.proxy_quit_deadline.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        self.proxy_quit_deadline = match child.try_wait() {
+            Ok(Some(_)) => {
+                self.proxy_child = None;
+                None
+            }
+            Ok(None)
+                if child
+                    .stdin
+                    .take()
+                    .is_some_and(|mut pipe| pipe.write_all(b"quit\n").is_ok()) =>
+            {
+                Some(now + Duration::from_secs(5))
+            }
+            // A previous release can ignore the request or close its pipe.
+            Ok(None) | Err(_) => Some(now),
+        };
+    }
+
     fn finish_proxy(&mut self, result: Result<Option<Child>>) {
-        self.managed = None;
+        let cancelled = self.managed.take().is_some_and(|task| task.cancelled());
         let launch = std::mem::take(&mut self.launch_after_proxy);
+        if cancelled {
+            self.use_sso = false;
+            // A proxy that already started still belongs to the user.
+            if let Ok(Some(child)) = result {
+                self.proxy_child = Some(child);
+            }
+            return;
+        }
         match result {
             Err(error) => {
                 self.use_sso = false;
@@ -237,9 +318,6 @@ impl Session {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(result) = self.managed.as_ref().and_then(Job::poll) {
-            self.finish_proxy(result);
-        }
         for (child, game) in [(&mut self.game, true), (&mut self.proxy_child, false)] {
             let Some(running) = child else { continue };
             match running.try_wait() {
@@ -252,6 +330,9 @@ impl Session {
                 }
                 Err(err) => self.message = Some(format!("Check the running application. {err}")),
             }
+        }
+        if self.proxy_child.is_none() {
+            self.proxy_quit_deadline = None;
         }
     }
 
@@ -344,7 +425,7 @@ impl Session {
                 }
                 if ui
                     .add_enabled(self.downloads.ma, |ui: &mut Ui| {
-                        choice(ui, self.native.is_some(), MA_CLIENT)
+                        choice(ui, self.is_ma(), MA_CLIENT)
                     })
                     .on_disabled_hover_text("No MA Client download is available for this system.")
                     .clicked()
@@ -353,7 +434,7 @@ impl Session {
                 }
             });
         });
-        if self.native.is_some() && self.downloads.ma {
+        if self.is_ma() && self.downloads.ma {
             field(ui, "Start in", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if choice(ui, !self.offline, "Project 1999").clicked() {
@@ -371,14 +452,32 @@ impl Session {
     fn proxy_ui(&mut self, ui: &mut Ui) {
         field(ui, "Single sign-on", |ui| {
             let available = self.downloads.proxy && crate::proxy_setup::SUPPORTED;
-            if ui.add_enabled(available && !self.offline,egui::Checkbox::new(&mut self.use_sso,"Use P99 Login Proxy"))
+            let quitting = self
+                .proxy_quit_deadline
+                .is_some_and(|deadline| Instant::now() < deadline);
+            if ui
+                .add_enabled(
+                    available && !self.offline && !quitting,
+                    egui::Checkbox::new(&mut self.use_sso, "Use P99 Login Proxy"),
+                )
                 .on_hover_text("Installs P99 Login Proxy in this EQ folder if missing and starts it if needed.")
-                .on_disabled_hover_text(if available { "Unavailable offline" } else { "No P99 Login Proxy download is available for this system." })
-                .changed() && self.use_sso && let Err(error)=self.begin_proxy(false) {
+                .on_disabled_hover_text(if quitting {
+                    "Waiting for P99 Login Proxy to quit."
+                } else if available {
+                    "Unavailable offline"
+                } else {
+                    "No P99 Login Proxy download is available for this system."
+                })
+                .changed()
+            {
+                if !self.use_sso {
+                    self.turn_off_proxy();
+                } else if let Err(error) = self.begin_proxy(false) {
                     self.finish_proxy(Err(error));
                 }
+            }
             if self.use_sso && !available && ui.link("Turn off proxy").clicked() {
-                self.use_sso = false;
+                self.turn_off_proxy();
             }
             #[cfg(target_os = "macos")]
             ui.small(
@@ -516,11 +615,14 @@ impl Session {
         });
         // The header reflects the last frame. Check this frame's exclusive
         // update state before navigating or enabling launch controls.
-        self.updating = enabled
+        self.updating = !self.active()
             && self.updates.visible()
-            && self
-                .updates
-                .draw(ui, &self.root, self.proxy_child.is_none(), release);
+            && ui
+                .add_enabled_ui(enabled, |ui| {
+                    self.updates
+                        .draw(ui, &self.root, self.proxy_child.is_none(), release)
+                })
+                .inner;
         if self.updating {
             return Action::Stay;
         }
@@ -534,13 +636,27 @@ impl Session {
                 self.launch_ui(ui);
             }
         });
-        if let Some(task) = &self.managed {
-            task.draw(ui);
-        }
         if let Some(msg) = &self.message {
             ui.colored_label(GOLD, msg);
         }
-        if self.selection.is_some() {
+        if self
+            .proxy_quit_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            ui.colored_label(
+                GOLD,
+                "To close P99 Login Proxy, choose Quit from its tray menu.",
+            );
+        }
+        if let Some(task) = &self.managed {
+            // Only finish on a frame with Play disabled. Handle dismissal first,
+            // even when the worker has already reported a successful setup.
+            task.draw(ui.ctx());
+            if !enabled && let Some(result) = task.poll() {
+                self.finish_proxy(result);
+                ui.ctx().request_repaint();
+            }
+        } else if self.selection.is_some() {
             self.confirm_client(ui.ctx());
         } else if let Some(dialog) = &mut self.ma_dialog {
             let manual = self.native.as_deref().filter(|_| !self.managed_client);

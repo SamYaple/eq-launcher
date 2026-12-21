@@ -33,6 +33,7 @@ use std::{
 };
 
 pub mod graphics;
+pub mod maps;
 mod recovery;
 pub use recovery::{pending, pending_with_control};
 pub mod torrent;

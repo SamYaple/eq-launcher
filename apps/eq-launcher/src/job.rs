@@ -1,3 +1,4 @@
+use crate::pack_change::{Activation, Plan};
 use anyhow::Result;
 use eq_install::{
     Control, Report, Selection,
@@ -23,6 +24,8 @@ pub enum Request {
     ApplyPacks(Box<crate::https_packs::Preview>),
     PreviewGraphics(GraphicsChoice),
     ApplyGraphics(graphics::Plan),
+    PreviewSwitch,
+    ApplySwitch(Box<Plan>),
 }
 
 pub enum GraphicsChoice {
@@ -46,9 +49,12 @@ pub enum Outcome {
     Inventory(Box<Result<crate::torrents::Bundle>>, Downloads),
     Torrent(Box<crate::torrents::Preview>),
     Scanned(Report, usize),
+    Installed(Report),
     Packs(Box<crate::https_packs::Preview>),
     Graphics(graphics::Plan),
     GraphicsApplied(Report, usize),
+    Switch(Box<Plan>),
+    Switched(Report, usize),
 }
 
 impl Request {
@@ -57,6 +63,8 @@ impl Request {
             Self::PreviewTorrent(_) => "Checking files and free space",
             Self::ApplyTorrent(_) => "Downloading from peers",
             Self::Scan => "Checking installation",
+            Self::PreviewSwitch => "Checking Titanium packs and saved originals",
+            Self::ApplySwitch(_) => "Applying Titanium packs",
             Self::PreviewPacks(_) => "Checking installed packs and free space",
             Self::ApplyPacks(_) => "Downloading and verifying packs over HTTPS",
             Self::PreviewGraphics(..) => "Checking textures, saved originals and packs",
@@ -71,7 +79,16 @@ impl Request {
         control: &Control<'_>,
         include_damaged: bool,
         approved: Option<&crate::torrents::Bundle>,
+        activation: Activation,
     ) -> Result<(Outcome, Option<Selection>)> {
+        let preview_switch = || -> Result<_> {
+            Ok((
+                Outcome::Switch(activation.preview(&root, approved, control)?),
+                None,
+            ))
+        };
+        let after_download = matches!(&self, Self::ApplyPacks(_) | Self::ApplyTorrent(_));
+        let switched = matches!(&self, Self::ApplySwitch(_));
         let graphics_changed = matches!(&self, Self::ApplyGraphics(_));
         let added = match self {
             Self::PreviewTorrent(bundle) => {
@@ -105,13 +122,26 @@ impl Request {
                 let staging = eq_install::config_dir()?.join("staging");
                 let preview =
                     crate::https_packs::preview(bundle, &root, &staging, &selection, control)?;
+                if activation.pending()
+                    && preview.plan.additions().is_empty()
+                    && preview.unresolved().is_empty()
+                {
+                    return preview_switch();
+                }
                 return Ok((Outcome::Packs(Box::new(preview)), None));
             }
             Self::ApplyPacks(preview) => preview.apply(control)?,
             Self::Scan => 0,
+            Self::ApplySwitch(plan) => plan.apply(&root, control)?,
+            Self::PreviewSwitch => return preview_switch(),
         };
+        if after_download && activation.pending() {
+            return preview_switch();
+        }
         let (report, expected) = scan::inspect_for_review(&root, selection, control)?;
-        let outcome = if graphics_changed {
+        let outcome = if switched {
+            Outcome::Switched(report, added)
+        } else if graphics_changed {
             Outcome::GraphicsApplied(report, added)
         } else {
             Outcome::Scanned(report, added)
@@ -177,6 +207,7 @@ impl Job {
         selection: Selection,
         include_damaged: bool,
         approved: Option<crate::torrents::Bundle>,
+        activation: Activation,
     ) -> Self {
         let label = request.label();
         let download_bytes = match &request {
@@ -194,6 +225,7 @@ impl Job {
                 control,
                 include_damaged,
                 approved.as_ref(),
+                activation,
             )?;
             let unfinished = repair::pending_with_control(&root, control)?;
             Ok((outcome, unfinished, expected))

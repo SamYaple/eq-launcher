@@ -122,7 +122,7 @@ fn missing_downloads_preserve_saved_choices_without_launching_them() {
 }
 
 #[test]
-fn checkbox_starts_worker_without_opening_any_dialog() {
+fn checkbox_starts_proxy_setup_without_a_second_prompt() {
     if !crate::proxy_setup::SUPPORTED {
         return;
     }
@@ -164,7 +164,112 @@ fn checkbox_starts_worker_without_opening_any_dialog() {
     frame(events).textures_delta.clear();
     assert!(session.use_sso && session.managed.is_some());
     assert!(!session.launch_after_proxy && !session.active());
-    assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+}
+
+#[test]
+fn proxy_progress_is_modal_without_changing_play_layout_or_leaking_clicks() {
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let mut session = Session::default();
+    session.downloads.proxy = true;
+    session.use_sso = true;
+    let frame = |s: &mut Session, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                crate::DEFAULT_SIZE,
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut height = 0.;
+        let mut out = ctx.run_ui(input, |ui| {
+            assert_eq!(
+                s.draw(ui, "Not yet verified", true, None, None),
+                Action::Stay
+            );
+            height = ui.min_rect().height();
+        });
+        out.textures_delta.clear();
+        (height, out)
+    };
+    let rect = |out: &egui::FullOutput, label: &str| {
+        out.shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"))
+    };
+    let (height, initial) = frame(&mut session, vec![]);
+    let (job, _tx) = Job::pending();
+    session.managed = Some(job);
+    for _ in 0..3 {
+        frame(&mut session, vec![]);
+    }
+    let (busy_height, busy) = frame(&mut session, vec![]);
+    assert_eq!(busy_height, height);
+    for label in [
+        "Verify files",
+        "MA Client",
+        "Use P99 Login Proxy",
+        "Launch EQ",
+    ] {
+        assert_eq!(rect(&initial, label), rect(&busy, label));
+    }
+    assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
+    for label in ["Starting P99 Login Proxy…", "Cancel", "1.0 / 2.0 MiB"] {
+        assert!(ctx.content_rect().contains_rect(rect(&busy, label)));
+    }
+    // A backdrop click over Verify must cancel setup without navigating.
+    let pos = rect(&busy, "Verify files").center();
+    let mut events = vec![egui::Event::PointerMoved(pos)];
+    events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }));
+    frame(&mut session, events);
+    assert!(session.managed.as_ref().unwrap().cancelled());
+    let (_, cancelling) = frame(&mut session, vec![]);
+    rect(&cancelling, "Cancelling…");
+}
+
+#[test]
+fn escape_precedes_completed_proxy_setup_and_prevents_launch() {
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let (job, tx) = Job::pending();
+    let mut session = Session {
+        managed: Some(job),
+        use_sso: true,
+        launch_after_proxy: true,
+        ..Session::default()
+    };
+    session.downloads.proxy = true;
+    tx.send(Ok(None)).unwrap();
+    let input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| {
+        assert_eq!(
+            session.draw(ui, "Not yet verified", true, None, None),
+            Action::Stay
+        );
+    })
+    .textures_delta
+    .clear();
+    assert!(!session.use_sso && !session.launch_after_proxy && session.managed.is_none());
+    assert!(!session.active() && session.message.is_none());
 }
 
 #[test]
@@ -292,6 +397,11 @@ fn main() {
     let cwd = env::current_dir().unwrap().canonicalize().unwrap();
     let args: Vec<_> = env::args_os().skip(1).collect();
     writeln!(output, "{}\t{:?}", cwd.display(), args).unwrap();
+    if env::var_os("RECORD_PROXY_STDIN").is_some() {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes).unwrap();
+        std::fs::write(env::current_exe().unwrap().with_extension("input"), bytes).unwrap();
+    }
     if let Ok(port) = std::fs::read_to_string(env::current_exe().unwrap().with_extension("hold")) {
         let exe = env::current_exe().unwrap();
         let _socket = std::net::UdpSocket::bind(format!("127.0.0.1:{port}")).unwrap();
@@ -382,6 +492,75 @@ fn wait_until_bound(proxy: &Path) -> Result<()> {
         );
         std::thread::sleep(Duration::from_millis(15));
     }
+    Ok(())
+}
+
+#[test]
+fn only_explicit_proxy_opt_out_writes_one_quit_line() -> Result<()> {
+    let mut f = Fixture::new(false)?;
+    for explicit in [false, true] {
+        let child = Command::new(&f.proxy)
+            .env("RECORD_PROXY_STDIN", "1")
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        let s = &mut f.session;
+        s.use_sso = true;
+        s.finish_proxy(Ok(Some(child)));
+        if explicit {
+            s.turn_off_proxy();
+            let deadline = s.proxy_quit_deadline.expect("pending graceful exit");
+            s.turn_off_proxy();
+            assert_eq!(s.proxy_quit_deadline, Some(deadline));
+            assert!(!s.use_sso);
+            assert!(s.proxy_child.as_ref().unwrap().stdin.is_none());
+            assert!(s.proxy_child.as_mut().unwrap().wait()?.success());
+            s.poll(&egui::Context::default());
+            assert!(s.proxy_child.is_none() && s.proxy_quit_deadline.is_none());
+        } else {
+            // Closing a launcher drops only the control pipe.
+            let mut child = s.proxy_child.take().unwrap();
+            drop(child.stdin.take());
+            assert!(child.wait()?.success());
+        }
+        let expected = if explicit { "quit\n" } else { "" };
+        assert_eq!(
+            fs::read(f.proxy.with_extension("input"))?,
+            expected.as_bytes()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn older_proxy_gets_tray_fallback_and_stays_running() -> Result<()> {
+    let mut f = Fixture::new(false)?;
+    f.hold()?;
+    let child = Command::new(&f.proxy)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    let s = &mut f.session;
+    s.finish_proxy(Ok(Some(child)));
+    wait_until_bound(&f.proxy)?;
+    s.turn_off_proxy();
+    assert!(
+        s.proxy_quit_deadline
+            .is_some_and(|end| end > Instant::now())
+    );
+    s.proxy_quit_deadline = Some(Instant::now());
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        s.draw(ui, "Not yet verified", true, None, None);
+    });
+    out.textures_delta.clear();
+    assert!(out.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(t) if t.galley.text().contains("Quit from its tray menu")
+    )));
+    assert!(s.proxy_child.as_mut().unwrap().try_wait()?.is_none());
+    fs::write(f.proxy.with_extension("stop"), b"")?;
+    assert!(s.proxy_child.as_mut().unwrap().wait()?.success());
+    s.poll(&ctx);
+    assert!(s.proxy_child.is_none() && s.proxy_quit_deadline.is_none());
     Ok(())
 }
 
@@ -485,6 +664,8 @@ fn reuse_standalone_without_relaunch_or_preference_changes() -> Result<()> {
     assert!(s.game.as_mut().unwrap().wait()?.success());
     s.poll(&egui::Context::default());
     assert!(s.proxy_child.is_none() && s.managed.is_none());
+    s.turn_off_proxy();
+    assert!(s.proxy_quit_deadline.is_none() && standalone.0.try_wait()?.is_none());
     one_call(
         &f.client,
         &s.root,

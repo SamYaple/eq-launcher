@@ -103,7 +103,8 @@ fn titanium_pack_download_selects_the_verified_cache_and_preserves_stock() -> Re
         let mut catalog = Catalog::load(serde_json::to_vec(doc)?, torrents::NAME.into())?;
         catalog.switch_profile("legacy".into())?;
         let out = frame(&mut catalog, &egui::Context::default(), vec![]);
-        label(&out, "Titanium graphics");
+        assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if matches!(t.galley.text(), "Profile" | "Titanium graphics"))));
         assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(t) if t.galley.text() == TITANIUM_CLIENT)));
         catalog.extras.insert("legacy-bright".into());
@@ -243,5 +244,183 @@ fn install_packs_requires_a_selected_archive_and_target() -> Result<()> {
     app.catalog.extras.insert("skin-rustle-4k".into());
     assert!(!accessible(&mut app));
     assert!(app.job.is_none());
+    Ok(())
+}
+
+fn signed_choices() -> Result<Catalog> {
+    let mut doc: serde_json::Value = serde_json::from_slice(DEMO)?;
+    for (id, label, path, kind) in [
+        ("stock", "Default zone maps", "maps/Qeynos.txt", "map"),
+        ("atlas", "Atlas", "maps/packs/atlas/qeynos.txt", "map"),
+        ("routes", "Routes", "maps/packs/routes/qeynos.txt", "map"),
+        ("one", "First skin", "uifiles/one/wnd.xml", "skin"),
+        ("two", "Second skin", "uifiles/two/wnd.xml", "skin"),
+        ("kunark", "Kunark", "kunark.s3d", "required"),
+        ("velious", "Velious", "velious.s3d", "required"),
+    ] {
+        doc["profiles"][0]["optional"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(id));
+        doc["components"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":id,"label":label}));
+        doc["files"].as_array_mut().unwrap().push(json!({
+            "component":id,"path":path,"kind":kind,"size":1,"sha256":"a".repeat(64)
+        }));
+    }
+    Catalog::load(serde_json::to_vec(&doc)?, torrents::NAME.into())
+}
+
+#[test]
+fn titanium_requests_only_clicked_switches_and_ma_installs_multiple_packs() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut catalog = signed_choices()?;
+    let ctx = egui::Context::default();
+    catalog.bind_client(root.path(), false);
+    let out = frame(&mut catalog, &ctx, vec![]);
+    assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::Text(t) if matches!(t.galley.text(), "Profile" | "native" | "legacy" | "Default zone maps"))));
+    click(&mut catalog, &ctx, "First skin");
+    click(&mut catalog, &ctx, "Second skin");
+    assert!(!catalog.activation().pending());
+    click(&mut catalog, &ctx, "Atlas");
+    assert_eq!(catalog.activation().graphics, None);
+    click(&mut catalog, &ctx, "Routes");
+    click(&mut catalog, &ctx, "EQ Classic HD (demo)");
+    click(&mut catalog, &ctx, "Highres 4X HD (demo)");
+    catalog.bind_client(root.path(), false);
+    assert_eq!(catalog.activation().maps, Some(Some("routes".into())));
+    assert_eq!(catalog.activation().graphics, Some(Some("dark".into())));
+    assert_eq!(
+        catalog.extras,
+        BTreeSet::from(["kunark", "velious", "one", "two", "routes", "dark"].map(String::from))
+    );
+    catalog.activation_done();
+    assert!(!catalog.activation().pending());
+    click(&mut catalog, &ctx, "Stock maps");
+    click(&mut catalog, &ctx, "Original graphics");
+    assert_eq!(catalog.activation().maps, Some(None));
+    assert_eq!(catalog.activation().graphics, Some(None));
+    assert!(!catalog.extras.contains("stock"));
+
+    catalog.bind_client(root.path(), true);
+    for label in [
+        "Atlas",
+        "Routes",
+        "EQ Classic HD (demo)",
+        "Highres 4X HD (demo)",
+    ] {
+        click(&mut catalog, &ctx, label);
+    }
+    catalog.bind_client(root.path(), true);
+    assert!(!catalog.activation().pending());
+    assert_eq!(catalog.extras.len(), 8);
+    let files = catalog.repair_selection()?.files;
+    for path in [
+        "maps/packs/atlas/qeynos.txt",
+        "maps/packs/routes/qeynos.txt",
+        "graphics/packs/bright/example.dds",
+        "graphics/packs/dark/example.dds",
+    ] {
+        assert!(files.iter().any(|f| f.path == path));
+    }
+    assert!(
+        files
+            .iter()
+            .all(|f| f.kind != Kind::Map || f.path.starts_with("maps/packs/"))
+    );
+    assert!(
+        files
+            .iter()
+            .any(|f| f.path == "example.dds" && f.component == "base")
+    );
+    Ok(())
+}
+
+#[test]
+fn active_receipts_are_display_only_and_protect_loose_maps_for_both_clients() -> Result<()> {
+    use std::fs;
+    let game = tempfile::tempdir()?;
+    let root = game.path();
+    let mut catalog = signed_choices()?;
+    catalog.bind_client(root, true);
+    let ctx = egui::Context::default();
+    click(&mut catalog, &ctx, "Default zone maps");
+    assert!(
+        catalog
+            .selection()?
+            .files
+            .iter()
+            .any(|f| f.component == "stock")
+    );
+    fs::create_dir(root.join(".eq-launcher-graphics"))?;
+    fs::write(
+        root.join(".eq-launcher-graphics/last-pack.json"),
+        br#"{"version":1,"pack":"dark"}"#,
+    )?;
+    fs::create_dir(root.join(".eq-launcher-maps"))?;
+    let state = root.join(".eq-launcher-maps/state.json");
+    let entry = json!({"component":"atlas","path":"maps/packs/atlas/qeynos.txt",
+        "kind":"map","size":1,"sha256":"a".repeat(64)});
+    fs::write(
+        &state,
+        serde_json::to_vec(&json!({
+            "version":1,"pending":false,"pack":"atlas","files":[
+                {"name":"Qeynos.txt","original":null,"before":null,"after":entry}
+            ]
+        }))?,
+    )?;
+    // A different launcher has activated a map after the original review.
+    assert!(
+        catalog
+            .repair_selection()?
+            .excluded
+            .contains(&"maps/Qeynos.txt".into())
+    );
+    catalog.bind_client(root, false);
+    assert!(catalog.extras.contains("atlas") && catalog.extras.contains("dark"));
+    assert!(!catalog.activation().pending());
+    click(&mut catalog, &ctx, "Stock maps");
+    assert_eq!(catalog.activation().maps, Some(None));
+    assert_eq!(catalog.activation().graphics, None);
+    assert!(
+        catalog
+            .selection()?
+            .excluded
+            .contains(&"maps/Qeynos.txt".into())
+    );
+    catalog.bind_client(root, true);
+    assert!(!catalog.activation().pending());
+    assert!(!catalog.extras.contains("atlas") && !catalog.extras.contains("dark"));
+    catalog.extras.insert("stock".into());
+    assert!(
+        catalog
+            .selection()?
+            .excluded
+            .contains(&"maps/Qeynos.txt".into())
+    );
+
+    fs::write(
+        state,
+        serde_json::to_vec(&json!({
+            "version":1,"pending":true,"pack":null,"files":[
+                {"name":"Qeynos.txt","original":null,"before":entry,"after":null}
+            ]
+        }))?,
+    )?;
+    catalog.bind_client(root, false);
+    click(&mut catalog, &ctx, "Stock maps");
+    assert!(
+        catalog
+            .repair_selection()?
+            .excluded
+            .contains(&"maps/Qeynos.txt".into())
+    );
+    let other = tempfile::tempdir()?;
+    catalog.bind_client(other.path(), false);
+    assert!(!catalog.activation().pending());
+    assert!(!catalog.extras.contains("dark"));
     Ok(())
 }

@@ -1,14 +1,14 @@
 //! The proxy auto-detects the game beside its executable.
 //! The proxy owns setup, login, and its updates.
 use anyhow::{Context, Result, ensure};
-use eframe::egui::{self, Ui};
+use eframe::egui;
 use eq_install::{Control, proxy_install, sso, transfers};
 use std::{
     path::{Path, PathBuf},
     process::Child,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, TryRecvError},
     },
     time::Duration,
@@ -42,7 +42,7 @@ fn prepare(game: &Path, preferences: Result<PathBuf>, control: &Control<'_>) -> 
 }
 pub(super) struct Job {
     cancel: Arc<AtomicBool>,
-    percent: Arc<AtomicUsize>,
+    progress: Arc<Mutex<(usize, usize)>>,
     result: mpsc::Receiver<Result<Option<Child>>>,
 }
 
@@ -60,19 +60,19 @@ impl Job {
         let (send, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
-        let percent = Arc::new(AtomicUsize::new(0));
-        let progress = percent.clone();
+        let progress = Arc::new(Mutex::new((0, 0)));
+        let state = progress.clone();
         std::thread::Builder::new().spawn(move || {
             let _ = send.send(run(&Control {
                 cancel: &stop,
                 progress: &|done, total| {
-                    progress.store(done.saturating_mul(100) / total.max(1), Ordering::Relaxed);
+                    *state.lock().unwrap() = (done, total);
                 },
             }));
         })?;
         Ok(Self {
             cancel,
-            percent,
+            progress,
             result,
         })
     }
@@ -87,16 +87,25 @@ impl Job {
         }
     }
 
-    pub(super) fn draw(&self, ui: &mut Ui) {
-        ui.label("Starting P99 Login Proxy…");
-        let fraction = self.percent.load(Ordering::Relaxed) as f32 / 100.;
-        ui.add(egui::ProgressBar::new(fraction).show_percentage());
-        if self.cancel.load(Ordering::Relaxed) {
-            ui.label("Cancelling…");
-        } else if ui.button("Cancel").clicked() {
-            self.cancel.store(true, Ordering::Relaxed);
-        }
-        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn draw(&self, ctx: &egui::Context) {
+        let progress = *self.progress.lock().unwrap();
+        crate::session::install_progress(ctx, "Starting P99 Login Proxy…", &self.cancel, progress);
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending() -> (Self, mpsc::Sender<Result<Option<Child>>>) {
+        let (tx, result) = mpsc::channel();
+        let job = Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Mutex::new((1 << 20, 2 << 20))),
+            result,
+        };
+        (job, tx)
     }
 }
 

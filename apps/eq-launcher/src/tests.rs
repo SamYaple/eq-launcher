@@ -106,9 +106,6 @@ fn play_health_shows_pack_scope_only_after_verification() -> Result<()> {
     let mut app = Launcher::new()?;
     app.select_game(&root, SelectionSource::Resume)?;
     app.catalog.name = torrents::NAME.into();
-    app.catalog
-        .profile_labels
-        .insert(app.catalog.profile.clone(), torrents::NAME.into());
     assert_eq!(app.health(), "Not yet verified");
     app.start(Request::Scan);
     assert!(matches!(finish(&mut app), Outcome::Scanned(_, 0)));
