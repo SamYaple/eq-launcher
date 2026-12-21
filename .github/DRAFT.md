@@ -6,7 +6,7 @@
 ### Play
 
 * MA Client and P99 Login Proxy downloads now show progress in the same place without moving the Play controls.
-* P99 Login Proxy starts in the tray, including on first use. Unchecking the option asks a compatible proxy started by this launcher session to quit. With older versions, use **Quit** in the tray.
+* P99 Login Proxy starts in the tray, including on first use. Unchecking the option asks a compatible proxy started by this launcher session to quit. With older versions, use **Exit** in the tray.
 
 ### Windows
 

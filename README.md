@@ -244,7 +244,7 @@ first run. No saved proxy configuration is required.
 Uncheck **Use P99 Login Proxy** to ask a compatible proxy started by this
 launcher session to quit through its normal tray cleanup. A standalone
 proxy or a proxy started by an earlier launcher session stays running.
-Use **Quit** from the tray for those copies and for older versions.
+Use **Exit** from the tray for those copies and for older versions.
 
 **Launch EQ** starts the selected client and restarts the proxy if
 selected and no longer running. MA Client uses the loopback address from
@@ -256,7 +256,7 @@ Keep the game folder trusted and close the game before modifying files.
 
 1. Open **Manage files** or **More → Files & packs** and choose one
    installation folder. **Files & packs** follows the client selected on
-   Play. For a full scan of a launcher-managed installation, use **Verify**
+   Play. For a full scan of a launcher-managed installation, use **Verify files**
    on Play. The installation scan also offers **Preview installation repair**.
 2. Choose **Verify files** for a read-only check. Both this scan and
    **Preview repair** show installed MA Client and P99 Login Proxy versions

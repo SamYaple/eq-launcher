@@ -645,7 +645,7 @@ impl Session {
         {
             ui.colored_label(
                 GOLD,
-                "To close P99 Login Proxy, choose Quit from its tray menu.",
+                "To close P99 Login Proxy, choose Exit from its tray menu.",
             );
         }
         if let Some(task) = &self.managed {

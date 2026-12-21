@@ -554,7 +554,7 @@ fn older_proxy_gets_tray_fallback_and_stays_running() -> Result<()> {
     });
     out.textures_delta.clear();
     assert!(out.shapes.iter().any(|shape| matches!(
-        &shape.shape, egui::Shape::Text(t) if t.galley.text().contains("Quit from its tray menu")
+        &shape.shape, egui::Shape::Text(t) if t.galley.text().contains("Exit from its tray menu")
     )));
     assert!(s.proxy_child.as_mut().unwrap().try_wait()?.is_none());
     fs::write(f.proxy.with_extension("stop"), b"")?;
