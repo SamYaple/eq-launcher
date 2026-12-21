@@ -67,7 +67,8 @@ fn original_switches_graphics_and_can_return_to_stock_without_losing_maps() -> R
     catalog.switch_profile("legacy".into())?;
     let ctx = egui::Context::default();
     let out = frame(&mut catalog, &ctx, vec![]);
-    label(&out, "Titanium Client");
+    assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::Text(t) if matches!(t.galley.text(), TITANIUM_CLIENT | MA_CLIENT))));
     label(&out, "Choose one or none");
     click(&mut catalog, &ctx, "Brewall's (demo)");
     click(&mut catalog, &ctx, "EQ Classic HD (demo)");
@@ -138,7 +139,8 @@ fn native_accepts_multiple_packs_and_profile_switches_refresh_the_rule() -> Resu
     assert!(!catalog.single_graphics);
     let ctx = egui::Context::default();
     let out = frame(&mut catalog, &ctx, vec![]);
-    label(&out, "MA Client");
+    assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::Text(t) if matches!(t.galley.text(), TITANIUM_CLIENT | MA_CLIENT))));
     assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
         egui::Shape::Text(t) if t.galley.text()=="Select any")));
     click(&mut catalog, &ctx, "EQ Classic HD (demo)");

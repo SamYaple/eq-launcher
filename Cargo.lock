@@ -1614,6 +1614,8 @@ dependencies = [
  "eframe",
  "eq-install",
  "eq-torrent",
+ "find-msvc-tools",
+ "flate2",
  "rfd",
  "serde_json",
  "tempfile",

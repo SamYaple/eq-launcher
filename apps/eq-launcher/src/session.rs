@@ -472,6 +472,13 @@ impl Session {
                         self.ma_dialog = Some(ma_client::Dialog::open());
                         ui.close();
                     }
+                    #[cfg(embedded_notices)]
+                    if ui.button("Save licenses").clicked() {
+                        ui.close();
+                        if let Err(error) = crate::notices::save() {
+                            self.message = Some(format!("Could not save licenses. {error}"));
+                        }
+                    }
                     if ui.button("Change game folder").clicked() {
                         action = Action::Change;
                         ui.close();

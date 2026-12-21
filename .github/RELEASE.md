@@ -64,6 +64,11 @@ signature and timestamp and confirms the ZIP contains those same signed bytes.
 A signing failure stops the release. The shared draft workflow attests both
 the ZIP and its extracted executable.
 
+The ZIP contains only `eq-launcher.exe`. Before signing, the build compares
+the output of `--licenses` with the collected license and dependency texts.
+The release publishes `SOURCE_COMMIT` alongside the ZIP. The executable also
+reports that commit with `--version`.
+
 After verifying the ZIP as above, extract it on Windows. Compare the executable
 hash with the signing job summary and check the expected publisher and timestamp
 before running it.

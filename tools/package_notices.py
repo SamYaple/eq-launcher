@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zlib
 
 LOCAL = {"eq-launcher", "eq-install", "eq-torrent"}
 TARGET = sys.argv[1]
@@ -113,3 +114,10 @@ if __name__ == "__main__":
     (output / "DEPENDENCIES.txt").write_bytes(notices)
     for name in ["LICENSE", "THIRD-PARTY-NOTICES.md", "README.md"]:
         shutil.copyfile(root / name, output / name)
+    if TARGET == "x86_64-pc-windows-msvc":
+        # A single text stream can be exported from the EXE without unpacking a ZIP.
+        texts = [name.encode() + b"\n\n" + regular(output / name)
+                 for name in ("LICENSE", "THIRD-PARTY-NOTICES.md", "DEPENDENCIES.txt")]
+        licenses = b"\n\n".join(texts)
+        (output / "licenses.txt").write_bytes(licenses)
+        (output / "licenses.zlib").write_bytes(zlib.compress(licenses, level=9))

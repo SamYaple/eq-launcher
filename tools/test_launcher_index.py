@@ -48,14 +48,11 @@ class LauncherIndex(unittest.TestCase):
         self.assets[2].write_bytes(DMG)
         self.checksums()
 
-    def windows_zip(self, executable=WINDOWS, source=SOURCE, extra=False):
+    def windows_zip(self, executable=WINDOWS, name="eq-launcher.exe", extra=None):
         with zipfile.ZipFile(self.assets[0], "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("eq-launcher.exe", executable)
-            archive.writestr("SOURCE_COMMIT", source)
-            for name in ("LICENSE", "README.md", "DEPENDENCIES.txt", "THIRD-PARTY-NOTICES.md"):
-                archive.writestr(name, "test")
+            archive.writestr(name, executable)
             if extra:
-                archive.writestr("../extra", "test")
+                archive.writestr(extra, "test")
 
     def checksums(self):
         self.sums.write_bytes(b"".join(
@@ -133,7 +130,8 @@ class LauncherIndex(unittest.TestCase):
         self.call()
 
     def test_windows_inner_checks(self):
-        for params in (dict(executable=LINUX), dict(source=b"b" * 40 + b"\n"), dict(extra=True)):
+        for params in (dict(executable=LINUX), dict(name="eq-launcher.EXE"),
+                       dict(extra="SOURCE_COMMIT"), dict(extra="../extra")):
             self.windows_zip(**params)
             self.checksums()
             self.call()

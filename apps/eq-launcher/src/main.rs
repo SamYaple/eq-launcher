@@ -4,6 +4,8 @@ mod brand;
 mod https_packs;
 mod install;
 mod job;
+#[cfg(embedded_notices)]
+mod notices;
 mod proxy_setup;
 mod review;
 mod self_update;
@@ -51,8 +53,19 @@ fn main() -> eframe::Result {
         );
         return Ok(());
     }
+    #[cfg(embedded_notices)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--licenses")) {
+        if notices::write_to(&mut std::io::stdout().lock()).is_err() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../compass.png"))
+                    .expect("Bundled compass icon"),
+            )
             .with_inner_size(DEFAULT_SIZE)
             .with_min_inner_size(DEFAULT_SIZE),
         ..Default::default()
@@ -343,20 +356,8 @@ impl Catalog {
                     self.switch_profile(profile)?;
                     changed = true;
                 }
-                if let Some(profile) = &self.installed_profile {
-                    if let titanium::profile::Profile::Project1999(v) = profile {
-                        ui.colored_label(MUTED, format!("Server files v{v} required"));
-                    }
-                } else if !self.single_graphics || !self.profile_labels.contains_key(&self.profile)
-                {
-                    ui.colored_label(
-                        MUTED,
-                        if self.single_graphics {
-                            TITANIUM_CLIENT
-                        } else {
-                            MA_CLIENT
-                        },
-                    );
+                if let Some(titanium::profile::Profile::Project1999(v)) = &self.installed_profile {
+                    ui.colored_label(MUTED, format!("Server files v{v} required"));
                 }
                 Ok::<_, anyhow::Error>(())
             })

@@ -125,14 +125,6 @@ fn windows(package: &Path, directory: &Path, pin: &str, control: &Control<'_>) -
     use zip::{CompressionMethod, ZipArchive};
 
     const EXE: &str = "eq-launcher.exe";
-    const NAMES: [&str; 6] = [
-        EXE,
-        "LICENSE",
-        "README.md",
-        "DEPENDENCIES.txt",
-        "THIRD-PARTY-NOTICES.md",
-        "SOURCE_COMMIT",
-    ];
     const BAD: &str = "Unexpected launcher ZIP layout";
     let mut file = File::open(package)?;
     // The packaging workflow emits a single-volume, comment-free ZIP32.
@@ -141,48 +133,46 @@ fn windows(package: &Path, directory: &Path, pin: &str, control: &Control<'_>) -
     let mut tail = [0; 22];
     file.read_exact(&mut tail)?;
     ensure!(
-        tail[..12] == *b"PK\x05\x06\0\0\0\0\x06\0\x06\0" && tail[20..] == [0; 2],
+        tail[..12] == *b"PK\x05\x06\0\0\0\0\x01\0\x01\0" && tail[20..] == [0; 2],
         BAD
     );
+    // The executable must be the first and only local entry. Check the
+    // raw name here as well as the central directory name below.
     file.rewind()?;
-    let mut reader = File::open(package)?;
+    let mut local = [0; 30];
+    file.read_exact(&mut local)?;
+    let mut raw = [0; EXE.len()];
+    file.read_exact(&mut raw)?;
+    ensure!(
+        local[..4] == *b"PK\x03\x04"
+            && u16::from_le_bytes([local[26], local[27]]) as usize == raw.len()
+            && raw == EXE.as_bytes(),
+        BAD
+    );
+    active(control)?;
+    file.rewind()?;
     let mut zip = ZipArchive::new(BufReader::new(file))?;
     ensure!(
-        zip.len() == NAMES.len() && zip.offset() == 0 && !zip.has_overlapping_files()?,
+        zip.len() == 1 && zip.offset() == 0 && !zip.has_overlapping_files()?,
         BAD
     );
-    for name in NAMES {
-        active(control)?;
-        let member = zip.by_name(name).context(BAD)?;
-        ensure!(
-            member.name_raw() == name.as_bytes()
-                && member.is_file()
-                && !member.encrypted()
-                && member
-                    .unix_mode()
-                    .is_none_or(|mode| matches!(mode & 0o170000, 0 | 0o100000))
-                && matches!(
-                    member.compression(),
-                    CompressionMethod::Stored | CompressionMethod::Deflated
-                )
-                && (1..=LIMIT).contains(&member.size()),
-            BAD
-        );
-        // The central and local headers must identify the same file.
-        reader.seek(SeekFrom::Start(member.header_start()))?;
-        let mut local = [0; 30];
-        reader.read_exact(&mut local)?;
-        let mut raw = vec![0; name.len()];
-        reader.read_exact(&mut raw)?;
-        ensure!(
-            local[..4] == *b"PK\x03\x04"
-                && u16::from_le_bytes([local[26], local[27]]) as usize == raw.len()
-                && raw == name.as_bytes(),
-            BAD
-        );
-    }
+    let mut member = zip.by_name(EXE).context(BAD)?;
+    ensure!(
+        member.header_start() == 0
+            && member.name_raw() == EXE.as_bytes()
+            && member.is_file()
+            && !member.encrypted()
+            && member
+                .unix_mode()
+                .is_none_or(|mode| matches!(mode & 0o170000, 0 | 0o100000))
+            && matches!(
+                member.compression(),
+                CompressionMethod::Stored | CompressionMethod::Deflated
+            )
+            && (1..=LIMIT).contains(&member.size()),
+        BAD
+    );
     let path = directory.join(EXE);
-    let mut member = zip.by_name(EXE)?;
     let len = member.size();
     let mut head = [0; 2];
     member.read_exact(&mut head)?;
@@ -385,17 +375,10 @@ mod tests {
         }
     }
 
-    fn package(root: &Path, exe: &str) -> Result<PathBuf> {
+    fn package(root: &Path, names: &[&str]) -> Result<PathBuf> {
         let path = root.join("test.zip");
         let mut zip = ZipWriter::new(File::create_new(&path)?);
-        for name in [
-            "LICENSE",
-            "README.md",
-            "SOURCE_COMMIT",
-            "THIRD-PARTY-NOTICES.md",
-            "DEPENDENCIES.txt",
-            exe,
-        ] {
+        for &name in names {
             zip.start_file(name, SimpleFileOptions::default())?;
             zip.write_all(b"MZsynthetic")?;
         }
@@ -409,7 +392,7 @@ mod tests {
         let root = tmp.path().canonicalize()?;
         fs::write(root.join("pin"), b"MZsynthetic")?;
         let pin = crate::hash_file(&root.join("pin"), &control())?;
-        let zip = package(&root, "eq-launcher.exe")?;
+        let zip = package(&root, &["eq-launcher.exe"])?;
         let staging = root.join("new");
         fs::create_dir(&staging)?;
         assert!(windows(&zip, &staging, &"0".repeat(64), &control()).is_err());
@@ -428,11 +411,26 @@ mod tests {
     }
 
     #[test]
+    fn reject_extra_windows_zip_members_before_extraction() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let zip = package(&root, &["eq-launcher.exe", "SOURCE_COMMIT"])?;
+        let out = root.join("out");
+        fs::create_dir(&out)?;
+        let expected = root.join("expected");
+        fs::write(&expected, b"MZsynthetic")?;
+        let pin = crate::hash_file(&expected, &control())?;
+        assert!(windows(&zip, &out, &pin, &control()).is_err());
+        assert_eq!(out.read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn reject_foreign_members_inconsistent_headers_and_cancel() -> Result<()> {
         for name in ["../launcher.exe", "eq-launcher.EXE", "eq-launcher.exe"] {
             let tmp = tempfile::tempdir()?;
             let root = tmp.path().canonicalize()?;
-            let zip = package(&root, name)?;
+            let zip = package(&root, &[name])?;
             let out = root.join("out");
             fs::create_dir(&out)?;
             let expected = root.join("expected");

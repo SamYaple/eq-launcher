@@ -2,7 +2,8 @@
 
 Packaged builds include `DEPENDENCIES.txt` with the locked Rust packages,
 their sources, authors where supplied, license terms and bundled notices.
-The list includes build dependencies. The named upstream packages and
+Windows embeds these texts in the signed executable. Select **More → Save
+licenses** on Play to export them. The list includes build dependencies. The named upstream packages and
 their source archives are available at the linked crates.io pages.
 The sources for the launcher and its lockfile are at the revision recorded
 in `SOURCE_COMMIT` in [eq-launcher](https://github.com/eq-p99-tools/eq-launcher).

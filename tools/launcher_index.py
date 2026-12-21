@@ -24,8 +24,6 @@ LIMIT = 512 * 1024 * 1024
 U64 = (1 << 64) - 1
 SUFFIXES = ("windows-x64.zip", "linux-x64.AppImage", "macos-universal.dmg")
 EXE = "eq-launcher.exe"
-ZIP_MEMBERS = (EXE, "LICENSE", "README.md", "DEPENDENCIES.txt",
-               "THIRD-PARTY-NOTICES.md", "SOURCE_COMMIT")
 
 
 def require(condition, message):
@@ -64,17 +62,21 @@ def digest(stream):
     return hashed.hexdigest()
 
 
-def windows_digest(stream, commit):
+def windows_digest(stream):
+    # Match the updater's single-volume, single-entry ZIP32 policy.
+    stream.seek(-22, os.SEEK_END)
+    tail = stream.read(22)
+    require(tail[:12] == b"PK\x05\x06\0\0\0\0\x01\0\x01\0" and tail[20:] == b"\0\0",
+            "unexpected ZIP layout")
     with zipfile.ZipFile(stream) as archive:
-        require(sorted(archive.namelist()) == sorted(ZIP_MEMBERS), "unexpected ZIP contents")
-        for member in archive.infolist():
-            require(member.orig_filename == member.filename and 0 < member.file_size <= LIMIT
-                    and member.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-                    and not member.flag_bits & 1
-                    and stat.S_IFMT(member.external_attr >> 16) in (0, stat.S_IFREG),
-                    "invalid ZIP member")
-        require(archive.getinfo("SOURCE_COMMIT").file_size == len(commit)
-                and archive.read("SOURCE_COMMIT") == commit, "wrong ZIP commit")
+        require(archive.namelist() == [EXE], "unexpected ZIP contents")
+        member = archive.getinfo(EXE)
+        require(member.orig_filename == EXE and member.header_offset == 0
+                and 0 < member.file_size <= LIMIT
+                and member.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                and not member.flag_bits & 1
+                and stat.S_IFMT(member.external_attr >> 16) in (0, stat.S_IFREG),
+                "invalid ZIP member")
         with archive.open(EXE) as exe:
             dos = exe.read(64)
             offset = int.from_bytes(dos[60:64], "little")
@@ -124,7 +126,7 @@ def build(args):
             outer = digest(stream)
             stream.seek(0)
             if name.endswith(".zip"):
-                inner = windows_digest(stream, commit)
+                inner = windows_digest(stream)
             elif name.endswith(".AppImage"):
                 head = stream.read(64)
                 require(head[:7] == b"\x7fELF\x02\x01\x01" and head[8:11] == b"AI\x02"

@@ -39,6 +39,10 @@ physical optical drives and public login require separate acceptance tests.
 Check the release notes for Mac signing status. Ad hoc previews lack
 Apple notarization and may be blocked by Gatekeeper.
 
+The Windows ZIP contains only `eq-launcher.exe`. The compass icon and
+license notices are embedded in the executable. Choose **More → Save licenses**
+on Play to export the text, or redirect `eq-launcher.exe --licenses` to a file.
+
 See [release verification](.github/RELEASE.md) and the [MIT license](LICENSE).
 
 ### Updating the launcher
