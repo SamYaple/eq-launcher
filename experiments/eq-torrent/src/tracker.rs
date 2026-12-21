@@ -13,6 +13,53 @@ use std::{
     time::Duration,
 };
 
+/// A catalog-pinned announce URL must leave the entire query to the tracker client.
+/// Match the original bytes so parsers cannot silently normalize a different URL.
+pub(super) fn validate_url(value: &str) -> Result<()> {
+    let (host, path) = value
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+        .context("Expected an HTTPS tracker with an announce path")?;
+    ensure!(
+        value.len() <= 2048
+            && host.len() <= 253
+            && host.rsplit_once('.').is_some_and(|(_, suffix)| {
+                suffix.len() >= 2 && suffix.bytes().all(|b| b.is_ascii_lowercase())
+            })
+            && host.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+            && host != "home.arpa"
+            && ![
+                ".localhost",
+                ".local",
+                ".internal",
+                ".home",
+                ".lan",
+                ".home.arpa",
+                ".invalid"
+            ]
+            .iter()
+            .any(|suffix| host.ends_with(suffix)),
+        "Expected a canonical public tracker host"
+    );
+    ensure!(
+        path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+        }),
+        "Expected a canonical tracker path without a query or fragment"
+    );
+    Ok(())
+}
+
 const MAX_REPLY: usize = 64 * 1024;
 // Same fallback as librqbit with no listener. Compact responses cannot
 // identify the requester, so reserve this port in tracker replies only.
@@ -168,6 +215,39 @@ pub(super) async fn discover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracker_rejects_ambiguous_hosts_and_announce_parameters() {
+        for invalid in [
+            "http://tracker.example.org/a",
+            "https://127.0.0.1/a",
+            "https://[::1]/a",
+            "https://example.org:443/a",
+            "https://user@example.org/a",
+            "https://host.local/a",
+            "https://localhost/a",
+            "https://host.home.arpa/a",
+            "https://.example.org/a",
+            "https://example.org./a",
+            "https://-bad.example.org/a",
+            "https://a..org/a",
+            "https://EXAMPLE.org/a",
+            "https://example.org",
+            "https://example.org/",
+            "https://example.org//a",
+            "https://example.org/a/",
+            "https://example.org/a/../x",
+            "https://example.org/%2e/x",
+            "https://example.org/a?passkey=x",
+            "https://example.org/a#b",
+            "https://example.org/a\nb",
+            "https://example.org/a\\b",
+        ] {
+            assert!(validate_url(invalid).is_err(), "{invalid:?}");
+        }
+        assert!(validate_url(&format!("https://example.org/{}", "x".repeat(2048))).is_err());
+        assert!(validate_url(&format!("https://{}.org/a", "x".repeat(64))).is_err());
+    }
 
     #[test]
     fn empty_and_compact_announce_replies() -> Result<()> {

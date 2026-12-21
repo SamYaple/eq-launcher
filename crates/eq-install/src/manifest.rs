@@ -12,10 +12,8 @@ mod p99;
 #[cfg(test)]
 mod p99_precedence_tests;
 mod publisher;
-mod tracker;
 pub use p99::{P99Release, p99_release};
 pub use publisher::{Archive, Publisher, validate_graphics_url};
-pub use tracker::validate_tracker_url;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,8 +27,6 @@ struct Manifest {
     publisher_domains: Vec<String>,
     #[serde(default)]
     p99: Option<P99Release>,
-    #[serde(default, deserialize_with = "tracker::deserialize")]
-    tracker: Option<String>,
     files: Vec<Entry>,
 }
 
@@ -154,10 +150,6 @@ pub fn choices(json: &[u8], profile: &str) -> Result<Vec<Choice>> {
 /// contain additional local-only entries. A swarm cannot include any such extras.
 #[doc(hidden)]
 pub fn release_revision(json: &[u8], catalog: &[Entry]) -> Result<String> {
-    Ok(release_settings(json, catalog)?.0)
-}
-
-pub(crate) fn release_settings(json: &[u8], catalog: &[Entry]) -> Result<(String, Option<String>)> {
     let doc = Manifest::parse(json)?;
     ensure!(doc.profiles.len() <= 32, "Too many release profiles");
     for profile in &doc.profiles {
@@ -174,7 +166,7 @@ pub(crate) fn release_settings(json: &[u8], catalog: &[Entry]) -> Result<(String
             "Published layer contains a file absent or different in the manifest"
         );
     }
-    Ok((doc.revision, doc.tracker))
+    Ok(doc.revision)
 }
 
 /// Return profile IDs in declaration order after validating the manifest.

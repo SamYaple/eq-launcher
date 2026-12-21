@@ -172,7 +172,6 @@ impl Preference for Record {
 #[derive(Clone)]
 pub struct Release {
     record: Arc<Record>,
-    tracker: Option<String>,
     revision: String,
     catalog_pin: String,
     source: Source,
@@ -198,9 +197,6 @@ impl Release {
     }
     pub fn catalog_sha256(&self) -> &str {
         &self.catalog_pin
-    }
-    pub fn tracker(&self) -> Option<&str> {
-        self.tracker.as_deref()
     }
     pub fn source(&self) -> &Source {
         &self.source
@@ -356,13 +352,11 @@ impl Repository<'_> {
         ensure!(verified.version() >= self.minimum, "Withdrawn data release");
         active(control)?;
         let layers = catalog::parse(verified.catalog())?;
-        let (revision, tracker) =
-            manifest::release_settings(verified.manifest(), layers.available())?;
+        let revision = manifest::release_revision(verified.manifest(), layers.available())?;
         let catalog_pin = verified.catalog_sha256().to_owned();
         active(control)?;
         Ok(Release {
             revision,
-            tracker,
             catalog_pin,
             record: Arc::new(record),
             source: self.source.clone(),

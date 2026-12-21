@@ -53,9 +53,8 @@ a newly trusted catalog pin. Neither verification mode contacts a tracker.
 In Rust, use `Release::verify_public_files` for public catalogs and
 `Release::verify_files` for private ones. Neither starts a download.
 
-`Release::from_signed` uses the signed manifest's optional `tracker` URL
-for both downloads and seeding. If absent, the launcher uses the catalog-pinned
-torrent's `announce` URL. An override leaves the descriptor checks in force.
+Downloads and seeding use the `announce` URL in each verified torrent.
+The catalog authenticates the entire descriptor, including that URL.
 See [tracker changes](../../tools/DATA_RELEASES.md#changing-the-tracker).
 
 ## Integration contract

@@ -155,8 +155,6 @@ def select(doc, paths):
     require(isinstance(doc, dict) and type(doc.get("schema")) is int and doc["schema"] == 1
             and isinstance(doc.get("files"), list) and isinstance(doc.get("components"), list),
             "Expected a schema 1 manifest")
-    if "tracker" in doc:
-        tracker_url(doc["tracker"])
     owners = set()
     for component in doc["components"]:
         name = component.get("id") if isinstance(component, dict) else None
@@ -331,13 +329,10 @@ def layer_data(root, name, version, files, announce, public):
     }
 
 
-def generate(root, doc, spec, stage=None, *, tracker=False, public=False):
-    require(not tracker or isinstance(doc, dict) and "tracker" in doc,
-            "--tracker requires the manifest tracker URL")
-    announce = doc["tracker"] if tracker else None
+def generate(root, doc, spec, stage=None, *, tracker=None, public=False):
     catalog = {"schema": 1, "layers": []}
     for name, version, files in layers_from(doc, spec):
-        data, layer = layer_data(root, name, version, files, announce, public)
+        data, layer = layer_data(root, name, version, files, tracker, public)
         catalog["layers"].append(layer)
         if stage is not None:
             with (stage / layer["torrent"]).open("xb") as stream:
@@ -345,7 +340,7 @@ def generate(root, doc, spec, stage=None, *, tracker=False, public=False):
     return catalog
 
 
-def build_layers(manifest, source, layers, output, *, tracker=False, public=False):
+def build_layers(manifest, source, layers, output, *, tracker=None, public=False):
     root, destination = locations(source, output)
     # Bound memory to one layer at a time. Never publish a catalog for a
     # partial release. Exclusive creation prevents overwriting older outputs.
@@ -363,8 +358,7 @@ def build_layers(manifest, source, layers, output, *, tracker=False, public=Fals
         return write_pinned(destination, "catalog.json", encoded)
 
 
-def verify_release(source, release, pin, *, tracker=False, public=False):
-    require(not public or tracker, "--public requires --tracker")
+def verify_release(source, release, pin, *, public=False):
     root, release = local(source), local(release)
     require(root.name == NAME.decode(), "Point --source to the seed directory named eq-repair")
     directory(root)
@@ -387,17 +381,14 @@ def verify_release(source, release, pin, *, tracker=False, public=False):
                                "files": [f.get("path") for f in layer["files"]]})
     doc = {"schema": 1, "files": files,
            "components": [{"id": owner} for owner in {f["component"] for f in files}]}
-    announce = None
     for (name, version, entries), layer in zip(layers_from(doc, spec), catalog["layers"], strict=True):
         # Derive the filename from a validated layer ID, never an arbitrary catalog path.
         filename = name + ".torrent"
         data = read_bytes(release / filename)
         require(hashlib.sha256(data).hexdigest() == layer.get("sha256"),
                 f"Torrent SHA-256 mismatch: {filename}")
-        if tracker:
-            endpoint = embedded_tracker(data)
-            require(announce in (None, endpoint), "Mixed tracker URLs")
-            announce = endpoint
+        # Only a private descriptor can omit announce and begin directly with info.
+        announce = None if not public and data.startswith(b"d4:info") else embedded_tracker(data)
         rebuilt, expected = layer_data(root, name, version, entries, announce, public)
         require(data == rebuilt and layer == expected, "Seed data, torrent and catalog disagree")
     return pin
@@ -413,21 +404,20 @@ def main():
     parser.add_argument("--manifest", type=Path, help="Schema 1 manifest for a build")
     parser.add_argument("--output", type=Path, help="New release directory for a build")
     parser.add_argument("--pin", help="Trusted SHA-256 of catalog.json for verification")
-    parser.add_argument("--tracker", action="store_true",
-                        help="Build with the manifest tracker or verify a pinned tracked release")
+    parser.add_argument("--tracker", metavar="URL",
+                        help="Embed this HTTPS announce URL when building layers")
     parser.add_argument("--public", action="store_true",
-                        help="Omit the private flag to allow DHT and peer exchange (requires --tracker)")
+                        help="Build or verify public torrents with DHT and peer exchange")
     args = parser.parse_args()
-    if args.public and not args.tracker:
-        parser.error("--public requires --tracker")
-    if args.tracker and args.allowlist:
-        parser.error("--tracker requires --layers or --verify")
+    if args.tracker is not None and not args.layers:
+        parser.error("--tracker requires --layers")
+    if args.public and not args.verify and not args.tracker:
+        parser.error("--public requires --tracker URL when building")
     try:
         if args.verify:
             if not args.pin or args.manifest or args.output:
                 parser.error("--verify requires --pin and accepts no --manifest or --output")
-            verify_release(args.source, args.verify, args.pin, tracker=args.tracker,
-                           public=args.public)
+            verify_release(args.source, args.verify, args.pin, public=args.public)
             print("Verified all listed seed files and torrents.")
         else:
             if not args.manifest or not args.output or args.pin:

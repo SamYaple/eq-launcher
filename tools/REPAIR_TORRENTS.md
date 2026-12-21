@@ -43,13 +43,9 @@ graphics pack. Keep stock originals and backups separate.
 
 ### Configure the tracker
 
-Set the optional top-level `tracker` string in `stable/manifest.json` to
-the direct HTTPS announce URL. For a synthetic build, copy `fixtures/demo.json`
-to `/private/manifest.json` and add this field alongside `schema`.
-
-```json
-"tracker": "https://tracker.example.org/announce"
-```
+When building layers, pass `--tracker URL` to embed a direct HTTPS announce
+address in each torrent. The launcher reads the address from the verified
+descriptor for that layer. Do not put the address in the manifest.
 
 Use a lowercase DNS host with at least two labels and a nonempty path.
 The URL can contain up to 2,048 ASCII characters. Each path segment may
@@ -58,27 +54,26 @@ empty segments, `.`, `..`, trailing slashes and percent escapes. Credentials,
 ports, queries, fragments, IP literals and local hostnames are rejected.
 The endpoint must work without redirects. Neither tool makes a network call.
 
-For private tracked builds append `--tracker` to both build and verify commands.
-The builder requires the manifest field when this flag is set. Omitting
-the flag produces trackerless private torrents. The announce URL sits
+Omitting `--tracker` produces trackerless private torrents. The announce URL sits
 outside the info dictionary. Changing it preserves swarm infohashes but
 changes torrent hashes and the catalog pin. Rebuild the descriptors and
 catalog together, then sign the updated metadata before publishing.
 
 ### Public peer discovery
 
-For approved public distribution, use `--tracker --public` on both commands.
+For approved public distribution, use `--public` for both commands and
+provide the tracker URL only to the builder. Replace the example address.
 
 ```sh
-python -B tools/build_repair_torrent.py --manifest /private/manifest.json \
+python -B tools/build_repair_torrent.py --manifest fixtures/demo.json \
   --source /seed/eq-repair --layers tools/demo-repair-layers.json \
-  --output /private/release-public --tracker --public
+  --output /private/release-public --public --tracker https://tracker.example.org/announce
 python -B tools/build_repair_torrent.py --source /seed/eq-repair \
   --verify /private/release-public --pin "$TRUSTED_PUBLIC_CATALOG_SHA256" \
-  --tracker --public
+  --public
 ```
 
-The public format keeps the same single HTTPS announce URL, has no
+Each public torrent has one HTTPS announce URL, has no
 `announce-list` and omits `info.private` entirely. Compatible clients can
 use DHT and peer exchange when enabled. These peers can find one another
 without consulting the tracker, so its allowlist cannot restrict discovery.
@@ -115,10 +110,10 @@ python -B tools/build_repair_torrent.py --verify /private/release-1 \
   --pin "$TRUSTED_CATALOG_SHA256" --source /seed/eq-repair
 ```
 
-For a tracked release add `--tracker`, plus `--public` if applicable.
+For a public release add `--public`.
 The read-only verifier checks the catalog pin and each descriptor's SHA-256
-before reading its embedded announce URL. All tracked layers must use the
-same valid URL. Verification needs no manifest or external tracker setting.
+before reading its embedded announce URL. Different layers may have different
+valid tracker URLs. Verification needs no manifest or external tracker setting.
 It recomputes the listed file hashes and pieces, regenerates every torrent
 byte for byte and checks the catalog. It ignores unlisted files. Stop if any
 check fails. A successful check starts no client and publishes nothing.

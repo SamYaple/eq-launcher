@@ -131,7 +131,7 @@ fn select_for(bytes: &[u8], files: &[(&str, u64)], visibility: Visibility) -> Re
         .map(|url| std::str::from_utf8(url.0))
         .transpose()?;
     if let Some(url) = announce {
-        eq_install::manifest::validate_tracker_url(url)?;
+        tracker::validate_url(url)?;
     }
     match visibility {
         Visibility::Private => ensure!(info.private, "Expected private repair metainfo"),

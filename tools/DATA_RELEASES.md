@@ -34,19 +34,12 @@ withdrawal. A network outage can leave an unexpired verified copy in use.
 
 ## Changing the tracker
 
-Set the top-level `tracker` in `stable/manifest.json` to a single HTTPS
-URL such as `https://tracker.example.org/announce`. Use a lowercase DNS
-hostname and a path without credentials, a port, query parameters or a
-fragment. Omit the field to use each verified torrent's `announce` URL.
-An invalid value rejects the release. Private sessions never announce.
-
-Advance the stable index version and sign the updated manifest through the
-index. This redirects public launcher repairs and seeding without changing
-the catalog, descriptors or infohashes. External clients still use the
-address in their torrents. If they need the new address, update their
-tracker settings or [rebuild the descriptors](REPAIR_TORRENTS.md) with
-`--tracker` and sign the resulting catalog. Changing only `announce`
-changes the descriptor SHA-256 but leaves the infohash intact.
+Public repairs and seeding use each verified torrent's HTTPS `announce`
+URL. Private sessions never announce. To change a tracker, [rebuild the
+affected descriptors](REPAIR_TORRENTS.md) with the new address, update
+their SHA-256 values in the catalog and sign a higher stable index.
+Changing only `announce` preserves the infohash. Update external seeders
+to use the new address as well. The game manifest needs no edits.
 
 ## Verify stable data
 

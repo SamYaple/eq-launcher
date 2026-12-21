@@ -124,40 +124,38 @@ fn public_catalog_needs_separate_opt_in_and_matching_infohash() -> Result<()> {
     meta.extend_from_slice(b"4:info");
     meta.extend_from_slice(&info);
     meta.push(b'e');
-    let release = |infohash: &str| {
+    let release = |infohash: &str, bytes: &[u8]| {
         let doc = format!(
             r#"{{"schema":1,"layers":[{{"id":"base","version":"1",
             "torrent":"base.torrent","sha256":"{}","infohash":"{infohash}",
             "files":[{{"path":"a.dat","size":1,"sha256":"{}","kind":"required","component":"base"}}]}}]}}"#,
-            pin(&meta),
+            pin(bytes),
             pin(b"a")
         );
         layers::Release::authenticate(doc.as_bytes(), &pin(doc.as_bytes()))
     };
-    let publisher = release(&format!("{:x}", Sha1::digest(&info)))?;
+    let hash = format!("{:x}", Sha1::digest(&info));
+    let publisher = release(&hash, &meta)?;
     assert_eq!(publisher.verify_public_files(|_| Ok(meta.clone()))?, 1);
     assert!(publisher.verify_files(|_| Ok(meta.clone())).is_err());
     assert!(publisher.verify_public_files(|_| Ok(vec![0])).is_err());
     let select = |release: &layers::Release, bytes: &[u8]| {
         let groups = release.catalog().group(release.catalog().available())?;
-        release.validate_layer(bytes, &groups[0], Visibility::Public)
+        layers::validate_layer(bytes, &groups[0], Visibility::Public)
     };
-    let fallback = select(&publisher, &meta)?;
-    assert_eq!(fallback.tracker.as_deref().unwrap().as_bytes(), TRACKER);
-    let url = "https://new.example.org/announce";
-    let redirected = publisher.with_test_tracker(url);
-    let selected = select(&redirected, &meta)?;
-    assert_eq!(selected.tracker.as_deref(), Some(url));
-    assert_eq!(selected.infohash, fallback.infohash);
-    let mut tampered = meta.clone();
-    let host = tampered
-        .windows(TRACKER.len())
-        .position(|s| s == TRACKER)
-        .unwrap();
-    tampered[host + b"https://".len()] = b'x';
-    assert!(select(&redirected, &tampered).is_err());
+    let selected = select(&publisher, &meta)?;
+    assert_eq!(selected.tracker.as_deref().unwrap().as_bytes(), TRACKER);
+    // Editing announce preserves the infohash, but needs a fresh descriptor pin.
+    let url = "https://new.example.org/v2/announce";
+    let mut changed = format!("d8:announce{}:{url}4:info", url.len()).into_bytes();
+    changed.extend_from_slice(&info);
+    changed.push(b'e');
+    assert!(select(&publisher, &changed).is_err());
+    let updated = select(&release(&hash, &changed)?, &changed)?;
+    assert_eq!(updated.tracker.as_deref(), Some(url));
+    assert_eq!(selected.infohash, updated.infohash);
     assert!(
-        release(&"0".repeat(40))?
+        release(&"0".repeat(40), &meta)?
             .verify_public_files(|_| Ok(meta.clone()))
             .is_err()
     );

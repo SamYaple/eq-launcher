@@ -29,10 +29,7 @@ pub struct Source<'a> {
 }
 
 /// An inventory read from bytes authenticated against a caller-trusted pin.
-pub struct Release {
-    catalog: Catalog,
-    tracker: Option<String>,
-}
+pub struct Release(Catalog);
 
 /// Peer limits are for the whole launcher. A download must wait for the
 /// previous seed session to finish shutting down, even on a folder switch.
@@ -53,39 +50,31 @@ pub(crate) fn peer_session(control: &Control<'_>) -> Result<std::sync::MutexGuar
     }
 }
 
-impl Release {
-    pub(crate) fn validate_layer(
-        &self,
-        data: &[u8],
-        group: &Group<'_>,
-        visibility: Visibility,
-    ) -> Result<Selection> {
-        group.layer.verify(data)?;
-        let mut selection = select_for(data, &group.requests(), visibility)?;
-        ensure!(
-            selection.infohash.as_string() == group.layer.infohash(),
-            "Layer infohash mismatch"
-        );
-        ensure!(
-            selection.file_count == group.files.len(),
-            "Unlisted torrent files"
-        );
-        ensure!(
-            group.files.iter().enumerate().all(|(id, file)| {
-                selection
-                    .paths
-                    .get(&id)
-                    .is_some_and(|path| path == std::path::Path::new(&file.path))
-            }),
-            "Torrent file order differs from catalog"
-        );
-        // The descriptor is authenticated and structurally checked even when
-        // the signed release redirects discovery. Never announce private layers.
-        if let (Visibility::Public, Some(url)) = (visibility, &self.tracker) {
-            selection.tracker = Some(url.clone());
-        }
-        Ok(selection)
-    }
+pub(crate) fn validate_layer(
+    data: &[u8],
+    group: &Group<'_>,
+    visibility: Visibility,
+) -> Result<Selection> {
+    group.layer.verify(data)?;
+    let selection = select_for(data, &group.requests(), visibility)?;
+    ensure!(
+        selection.infohash.as_string() == group.layer.infohash(),
+        "Layer infohash mismatch"
+    );
+    ensure!(
+        selection.file_count == group.files.len(),
+        "Unlisted torrent files"
+    );
+    ensure!(
+        group.files.iter().enumerate().all(|(id, file)| {
+            selection
+                .paths
+                .get(&id)
+                .is_some_and(|path| path == std::path::Path::new(&file.path))
+        }),
+        "Torrent file order differs from catalog"
+    );
+    Ok(selection)
 }
 
 /// Keeps the private temporary donor alive for a separate [repair::apply].
@@ -111,30 +100,12 @@ impl Release {
             write!(actual, "{byte:02x}")?;
         }
         ensure!(actual == pin, "Catalog SHA-256 mismatch");
-        Ok(Self {
-            catalog: catalog::parse(bytes)?,
-            tracker: None,
-        })
-    }
-
-    /// The manifest override is accepted only from the same authenticated
-    /// release as the catalog. A local installation inventory has no say.
-    pub fn from_signed(data: &eq_install::trust::data::Release) -> Result<Self> {
-        let mut release = Self::authenticate(data.catalog(), data.catalog_sha256())?;
-        release.tracker = data.tracker().map(str::to_owned);
-        Ok(release)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_test_tracker(mut self, url: &str) -> Self {
-        eq_install::manifest::validate_tracker_url(url).unwrap();
-        self.tracker = Some(url.to_owned());
-        self
+        Ok(Self(catalog::parse(bytes)?))
     }
 
     /// Pass its available entries to [torrent::preview] before approval.
     pub fn catalog(&self) -> &Catalog {
-        &self.catalog
+        &self.0
     }
 
     /// Verify private membership with the same parser used for transfer.
@@ -158,9 +129,9 @@ impl Release {
         mut read: impl FnMut(&Layer) -> Result<Vec<u8>>,
     ) -> Result<usize> {
         let mut count = 0;
-        for group in self.catalog.group(self.catalog.available())? {
+        for group in self.0.group(self.0.available())? {
             let data = read(group.layer)?;
-            let selection = self.validate_layer(&data, &group, visibility)?;
+            let selection = validate_layer(&data, &group, visibility)?;
             count += selection.file_count;
         }
         Ok(count)
@@ -212,12 +183,12 @@ impl Release {
         let total = usize::try_from(approved.bytes())?;
         let mut ready = Vec::new();
         let complete: HashMap<_, _> = self
-            .catalog
-            .group(self.catalog.available())?
+            .0
+            .group(self.0.available())?
             .into_iter()
             .map(|group| (group.layer.id(), group))
             .collect();
-        for group in self.catalog.group(approved.additions())? {
+        for group in self.0.group(approved.additions())? {
             active(control.cancel)?;
             let input = source(group.layer)?;
             active(control.cancel)?;
@@ -225,7 +196,7 @@ impl Release {
             // Verify even the unrequested entries before any network traffic.
             // Only the approved subset is passed to storage and the engine.
             let all = &complete[group.layer.id()];
-            let mut selection = self.validate_layer(input.metainfo, all, visibility)?;
+            let mut selection = validate_layer(input.metainfo, all, visibility)?;
             let mut wanted = group.files.iter().peekable();
             selection.total = 0;
             for (id, file) in all.files.iter().enumerate() {

@@ -3,7 +3,7 @@
 //! filesystem backend at an installation.
 use crate::{
     Visibility, active,
-    layers::Release,
+    layers::{Release, validate_layer},
     seed_storage::{self, ReadOnly},
 };
 use anyhow::{Context, Result, ensure};
@@ -79,8 +79,7 @@ impl Release {
         for group in self.catalog().group(self.catalog().available())? {
             active(control.cancel)?;
             let metadata = source(group.layer)?;
-            let endpoint = self
-                .validate_layer(&metadata, &group, Visibility::Public)?
+            let endpoint = validate_layer(&metadata, &group, Visibility::Public)?
                 .tracker
                 .context("Missing public seed tracker")?;
             let progress = Control {
