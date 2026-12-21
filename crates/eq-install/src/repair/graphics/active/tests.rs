@@ -106,9 +106,10 @@ fn both_profiles_bind_every_original_and_only_the_selected_pack() -> Result<()> 
                 .read(true)
                 .write(true)
                 .open(root.path.join(CACHE).join("switch.lock"))?;
-            assert!(switch.try_lock().is_err());
+            let busy = journal::lock_for_switch(&switch).unwrap_err();
+            assert!(busy.to_string().contains("Close the game"));
             drop(guard);
-            switch.try_lock()?;
+            journal::lock_for_switch(&switch)?;
             assert!(launch_guard(&root.path).is_err());
             switch.unlock()?;
             let wrong = if profile == SERVER { STOCK } else { SERVER };

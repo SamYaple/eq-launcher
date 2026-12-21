@@ -527,8 +527,7 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
         .create(true)
         .truncate(false)
         .open(target.path.join(&lock.path))?;
-    lock.try_lock()
-        .context("Another graphics switch is running")?;
+    journal::lock_for_switch(&lock)?;
     drop(startup);
     Journal::check(target, plan.prior.as_ref())?;
     active::check_preview(plan, control)?;

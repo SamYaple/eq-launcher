@@ -165,6 +165,16 @@ fn first_switch_and_first_launch_cannot_both_pass_the_gate() -> Result<()> {
     Ok(())
 }
 
+pub(super) fn lock_for_switch(file: &File) -> Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "Graphics files are in use. Close the game or wait for the current graphics switch to finish, then try again."
+        ),
+        Err(error) => Err(error).context("Could not lock graphics files for switching"),
+    }
+}
+
 /// Hold the shared lock through spawn. A concurrent switch must also check
 /// that the game is idle after creating its exclusive lock.
 pub(crate) fn launch_guard(root: &Path) -> Result<Option<File>> {

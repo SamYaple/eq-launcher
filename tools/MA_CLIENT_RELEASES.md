@@ -11,16 +11,31 @@ the executable URL from the signed stable release and host target.
 Select **MA Client** in Play and read the risk warning. Choosing **I accept
 the risk** starts the first download and verification. The launcher stores
 the client in your user profile, separate from the EQ folder.
-Use a current MA Client build and a separate EQ installation. Windows x64
+Use a current MA Client build. Windows x64
 requires the Visual C++ runtime. The signed index must offer the host target
 to enable both **MA Client** and **More → MA Client options**. Local
 executables selected there stay outside managed updates.
 
-Every supported build accepts one `--map-pack ID` argument per selected
+Before updating the signed index, verify that the build accepts the pack
+arguments below. The original Windows 0.1.0 release predates these controls.
+
+The launcher sends one `--map-pack ID` argument per selected
 pack, in draw order. Each ID is an exact directory name under `maps/packs/`.
 Later packs draw over earlier ones. With no selected packs the launcher omits
 the argument. Map selection belongs to the launch settings and requires no
 release metadata.
+
+Test [graphics packs](../README.md#switching-graphics-packs) in both
+orders. Each `--graphics-pack ID` names a folder under `graphics/packs/`.
+The last selected pack wins when both contain the same file. Clear both
+selections to test the original textures.
+
+Also test the same EQ folder after a Titanium graphics switch. Even with
+no MA packs selected, the client must accept `--graphics-profile`,
+`--graphics-manifest-sha256` and `--graphics-active-sha256`, verify the
+managed originals and hold the shared switch lock until exit. Confirm
+that a switch is refused while the client is running and succeeds after
+it closes. Test both stock Titanium and the P99 profile before release.
 
 Linux builds remain unsupported during development. The x86-64 AppImage
 expects glibc 2.28 or newer, the GCC runtime, ALSA, working graphics drivers
