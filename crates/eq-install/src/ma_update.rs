@@ -616,6 +616,7 @@ struct Download<'a> {
     plan: &'a Plan,
     control: &'a Control<'a>,
     pace: Pace,
+    rate: Option<u64>,
     response: Option<reqwest::blocking::Response>,
 }
 impl Read for Download<'_> {
@@ -629,7 +630,7 @@ impl Read for Download<'_> {
             .map_err(io::Error::other)?;
         if self.response.is_none() {
             self.response = Some(
-                github::request(&self.plan.url(), self.plan.size(), true)
+                github::request(&self.plan.url(), self.plan.size(), self.rate)
                     .map_err(io::Error::other)?,
             );
         }
@@ -698,6 +699,7 @@ fn download(plan: &Plan, control: &Control<'_>, approval: Approval) -> Result<Pa
         plan,
         control,
         pace: Pace::new(rate)?,
+        rate,
         response: None,
     };
     apply(approval, &root()?, plan, control, data, now)

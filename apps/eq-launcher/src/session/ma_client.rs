@@ -930,12 +930,22 @@ mod tests {
         ensure!(ma_update::current(&control)?.is_none());
         let mut session = Session::default();
         session.downloads.ma = ma_update::refresh_availability(&control)?;
+        // The availability check already cached the signed index. Accepting
+        // the risk must precede any installation or client download.
+        ensure!(session.downloads.ma && store.join("stable.json").is_file());
+        let entries = || -> std::io::Result<std::collections::BTreeSet<_>> {
+            fs::read_dir(&store)?
+                .map(|e| e.map(|entry| entry.file_name()))
+                .collect()
+        };
+        let before = entries()?;
         let ctx = egui::Context::default();
         crate::view::theme(&ctx);
         frame(&mut session, &ctx, vec![]);
         let out = frame(&mut session, &ctx, vec![]);
         frame(&mut session, &ctx, click(&out, "MA Client"));
-        ensure!(session.ma_dialog.is_none() && !store.exists());
+        ensure!(session.selection.is_some() && session.ma_dialog.is_none());
+        ensure!(entries()? == before && ma_update::current(&control)?.is_none());
         accept_risk(&mut session, &ctx);
         let deadline = Instant::now() + Duration::from_secs(300);
         while let Some(dialog) = &session.ma_dialog {

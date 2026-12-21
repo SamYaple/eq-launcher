@@ -219,8 +219,10 @@ Project 1999 opens the interactive login screen by default. Choose
 ### Install maps for MA Client
 
 Install Brewall’s or Good’s maps under **Zones & packs**. Each pack goes
-in its own `maps/packs/<id>/` folder. MA Client handles selection and drawing
-order. Verification and repair leave your own labels in `maps/player/` alone.
+in its own `maps/packs/<id>/` folder. MA Client 0.1.1 requires command-line
+selection. When running the client directly, use `--map-pack brewalls` or
+`--map-pack goods`. Repeat the option in drawing order to use both.
+Verification and repair leave your own labels in `maps/player/` alone.
 
 ### P99 Login Proxy
 
@@ -343,8 +345,10 @@ Google Drive. Only the listed graphics files are installed.
 ### MA Client
 
 Install graphics under **Zones & packs**. Each pack goes in its own
-`graphics/packs/<id>/` folder. A compatible MA Client discovers the installed
-packs and manages their selection and order. UI skins stay in `uifiles/`.
+`graphics/packs/<id>/` folder. Play starts MA Client with the graphics in
+your EQ folder. Installing a pack alone does not activate it in MA Client
+0.1.1. When starting MA directly, use `--graphics-pack <id>` for each
+pack. The last matching pack wins. UI skins stay in `uifiles/`.
 
 ### Titanium Client
 

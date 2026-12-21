@@ -18,8 +18,9 @@ executables selected there stay outside managed updates.
 
 Test an installation that includes both [maps](../README.md#install-maps-for-ma-client)
 and [graphics](../README.md#switching-graphics-packs). The launcher installs
-each pack under `maps/packs/<id>/` or `graphics/packs/<id>/`. MA Client
-discovers the files there and manages its own selection and order.
+each pack under `maps/packs/<id>/` or `graphics/packs/<id>/` and passes
+no pack flags. MA Client 0.1.1 requires explicit `--map-pack` and
+`--graphics-pack` arguments to test pack ordering outside the launcher.
 
 Launch from the same EQ folder after a Titanium switch and after editing a
 texture. Neither case should require a catalog refresh, graphics scan, saved
@@ -147,9 +148,8 @@ cargo test --locked -p eq-launcher live_ma_client_switch_and_startup -- --ignore
 
 ## Renewal and rotation
 
-Index version 1 points to the retired Windows-only release. Replace it with
-a verified two-platform release before enabling managed installations.
-Renew the new index one week before each expiry. Increment
+Index version 2 offers MA Client 0.1.1 for Windows and Linux.
+Renew the active index one week before each expiry. Increment
 `version` for a renewal even when `release` stays the same. Keep the same
 executable hash and length for an existing release. Publish changed bytes
 under a newer release number. For key rotation, ship the new public key

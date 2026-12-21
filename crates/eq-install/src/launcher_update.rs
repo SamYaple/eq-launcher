@@ -15,7 +15,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 mod handoff;
@@ -249,12 +249,7 @@ impl Offer {
         });
         let rate = transfers::load(&crate::transfer_settings_path()?)?.bytes_per_second();
         let url = format!("{REPO}/v{}/{}", self.release, self.package.name);
-        let response = github::request_with_timeout(
-            &url,
-            self.size(),
-            true,
-            Duration::from_secs(120 + self.size() / rate.unwrap_or(256 * 1024)),
-        )?;
+        let response = github::request(&url, self.size(), rate)?;
         receive(response, &archive, &self.package, rate, control)?;
         let staging = dir.path().join("prepared");
         fs::create_dir(&staging)?;

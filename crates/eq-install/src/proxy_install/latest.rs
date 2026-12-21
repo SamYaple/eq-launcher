@@ -477,13 +477,9 @@ pub fn managed(
         rate,
         control,
         || {
-            let response = crate::github::request_with_timeout(
-                &package.url,
-                package.size,
-                true,
-                std::time::Duration::from_secs(120 + package.size / rate.unwrap_or(256 * 1024)),
-            )
-            .context("Could not download the signed proxy release. It may not be published yet.")?;
+            let response = crate::github::request(&package.url, package.size, rate).context(
+                "Could not download the signed proxy release. It may not be published yet.",
+            )?;
             Ok((package.size, response))
         },
     )
