@@ -1,35 +1,18 @@
-## EQ Launcher TAG_HERE
+### Maps and Graphics
 
-Use a spare game folder and media you are authorized to install. No game, game client, login proxy or account data is bundled.
+* Install maps and graphics in **Zones & packs**. Select and reorder them in **MA Client**. We removed both selectors from Play.
+* **MA Client** starts with the graphics in your EQ folder, including any changes you made yourself or applied with **Titanium Client**. The launcher no longer checks every texture and backup before starting MA.
+* Titanium still uses one graphics pack at a time. Keep the original backups if you want to switch back without downloading them again.
 
-| Download | Getting started |
-| --- | --- |
-| Windows x64 ZIP | Extract the ZIP and open the Authenticode-signed `eq-launcher.exe`. |
-| Linux x64 AppImage | On Ubuntu 22.04 or a compatible system, mark the AppImage executable and run it. If FUSE is unavailable, try `--appimage-extract-and-run`. |
-| macOS universal DMG | For Intel and Apple silicon. Mount the image and copy EQ Launcher to Applications. Signed with Developer ID and notarized by Apple. The DMG includes its notarization ticket. |
+### File Repair
 
-### What to try
+* **Verify files** still reports changes. You can keep your edits with **Allow selected** or **Allow all**. You don’t have to repair them to play.
+* **Include damaged files** now covers edited graphics packs when a verified replacement is available. Review the files marked **Replace** before you approve the repair. The launcher backs up the files it replaces.
 
-- Install Titanium from local ISOs, mounted discs or Internet Archive. Review the destination, selected content and free space before downloading.
-- Verify an existing installation. Check the proposed changes and cancel once before approving a repair. Unlisted files are left alone.
-- Install EQ Classic HD and Highres 4X HD. Switch Titanium to one pack, try the other, then clear the selection to restore the originals.
-- Install map and graphics packs in **Zones & packs**. With a compatible MA Client, check that it discovers them in the same EQ folder.
-- Check that the launcher returns to Play after a restart. Review the optional seeding choice during setup. Seeding is initially checked and shares verified files over public BitTorrent.
+### Installation
 
-### Compatibility
+* Choose an existing EQ folder or install Titanium from Internet Archive, local ISOs or CDs. If the five ISOs are together, select any one of them. Seeding is checked by default. Uncheck it during setup if you don’t want to share verified files over BitTorrent.
+* **Windows** users can extract the ZIP and run `eq-launcher.exe`. On **Linux**, make the AppImage executable. On **macOS**, open the signed and notarized DMG and drag **EQ Launcher** into Applications. Titanium requires Wine on Linux and macOS.
+* MA Client 0.1.0 predates pack discovery. Use **More → Refresh downloads** to check which builds are available for your system. Third-party clients can put your characters and accounts at risk.
 
-- Titanium runs directly on Windows. Linux and macOS require a compatible Wine installation. Real game launches under Wine and physical CD drives still need testing.
-- MA Client and P99 Login Proxy downloads depend on the signed package list for your system. Use **More → Refresh downloads** to check the current list.
-- MA Client 0.1.0 predates pack discovery. Use a matching build for these tests. Third-party clients carry risks to characters and accounts.
-- MA Client uses your installed graphics underneath any selected packs. Keep your original backups to restore Titanium textures later.
-- First use needs HTTPS for signed metadata. Install optional packs over HTTPS and review any torrent repairs before applying them.
-
-### Check the download
-
-Compare the package to `SHA256SUMS`. You can also verify provenance with `gh attestation verify <download> --repo eq-p99-tools/eq-launcher`.
-
-Compare the GitHub Actions source commit with `SOURCE_COMMIT`. Follow the [verification instructions](https://github.com/eq-p99-tools/eq-launcher/blob/COMMIT_HERE/.github/RELEASE.md) to check the tag and pinned shared workflow.
-
-[Source](https://github.com/eq-p99-tools/eq-launcher/tree/COMMIT_HERE) · [Build](https://github.com/eq-p99-tools/eq-launcher/actions/runs/BUILD_HERE) · [Tests](https://github.com/eq-p99-tools/eq-launcher/actions/runs/TEST_HERE)
-
-Report the operating system, step, expected result and observed result. Please remove identifying paths and account information. Do not attach game files or proxy settings.
+[Source](https://github.com/eq-p99-tools/eq-launcher/tree/COMMIT_HERE) · [Build and provenance](https://github.com/eq-p99-tools/eq-launcher/actions/runs/BUILD_HERE) · [Tests](https://github.com/eq-p99-tools/eq-launcher/actions/runs/TEST_HERE) · [Verify your download](https://github.com/eq-p99-tools/eq-launcher/blob/COMMIT_HERE/.github/RELEASE.md) · [Full changelog](https://github.com/eq-p99-tools/eq-launcher/compare/v0.1.0-rc.5...TAG_HERE)
