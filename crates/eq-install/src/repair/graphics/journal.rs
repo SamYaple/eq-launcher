@@ -19,7 +19,7 @@ pub(super) struct Journal {
     pub(super) files: Vec<Switch>,
 }
 
-fn internal(path: &str) -> Entry {
+pub(super) fn internal(path: &str) -> Entry {
     Entry {
         path: path.into(),
         component: String::new(),
@@ -119,6 +119,50 @@ pub fn pending(target: &Path) -> Result<Vec<String>> {
         .flat_map(|journal| journal.files)
         .map(|switch| switch.stock.path)
         .collect())
+}
+
+/// Serialize a user's launches with the creation of the very first switch
+/// lock. Creating the in-game cache on a normal launch would incorrectly
+/// mark an independent installation as managed. Key by directory identity
+/// so that different spellings of the same folder share the gate.
+pub(crate) fn startup_lock(root: &Path) -> Result<File> {
+    let (_, _, directory) = crate::preferences::identity(root)?;
+    let parent = crate::config_dir()?.join("graphics-locks");
+    startup_lock_in(&parent, &directory)
+}
+
+fn startup_lock_in(parent: &Path, directory: &str) -> Result<File> {
+    let mut dirs = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dirs.mode(0o700);
+    }
+    dirs.recursive(true).create(parent)?;
+    let root = Root::open(parent)?;
+    let entry = internal(&format!("{directory}.lock"));
+    size(&root, &entry)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.path.join(entry.path))?;
+    file.try_lock()
+        .context("Another launch or graphics switch is starting. Try again.")?;
+    Ok(file)
+}
+
+#[cfg(test)]
+#[test]
+fn first_switch_and_first_launch_cannot_both_pass_the_gate() -> Result<()> {
+    let base = tempfile::tempdir()?;
+    let gate = startup_lock_in(base.path(), "first")?;
+    assert!(startup_lock_in(base.path(), "first").is_err());
+    drop(startup_lock_in(base.path(), "other")?);
+    drop(gate);
+    drop(startup_lock_in(base.path(), "first")?);
+    Ok(())
 }
 
 /// Hold the shared lock through spawn. A concurrent switch must also check

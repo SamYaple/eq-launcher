@@ -161,7 +161,13 @@ fn children_survive_launcher_exit() -> Result<()> {
     )?;
 
     let mut command = Command::new(env::current_exe()?);
-    command.env_clear().env(FIXTURE, &root);
+    // Isolate the per-installation launch lock from the developer's profile.
+    command
+        .env_clear()
+        .env(FIXTURE, &root)
+        .env("LOCALAPPDATA", &root)
+        .env("XDG_CONFIG_HOME", &root)
+        .env("HOME", &root);
     #[cfg(windows)]
     if let Some(system) = env::var_os("SystemRoot") {
         command.env("SystemRoot", system);

@@ -21,8 +21,16 @@ pub enum Request {
     ApplyTorrent(Box<crate::torrents::Preview>),
     PreviewPacks(crate::torrents::Bundle),
     ApplyPacks(Box<crate::https_packs::Preview>),
-    PreviewGraphics(Vec<TextureChange>),
+    PreviewGraphics(GraphicsChoice),
     ApplyGraphics(graphics::Plan),
+}
+
+pub enum GraphicsChoice {
+    Signed {
+        profile: String,
+        extras: Vec<String>,
+    },
+    Local(Vec<TextureChange>),
 }
 
 /// Which downloads the independently signed lists currently offer on this host.
@@ -62,6 +70,7 @@ impl Request {
         selection: Selection,
         control: &Control<'_>,
         include_damaged: bool,
+        approved: Option<&crate::torrents::Bundle>,
     ) -> Result<(Outcome, Option<Selection>)> {
         let graphics_changed = matches!(&self, Self::ApplyGraphics(_));
         let added = match self {
@@ -72,8 +81,23 @@ impl Request {
                 return Ok((Outcome::Torrent(Box::new(preview)), None));
             }
             Self::ApplyTorrent(preview) => preview.apply(control)?,
-            Self::PreviewGraphics(files) => {
-                let plan = graphics::preview(&root, None, &files, control)?;
+            Self::PreviewGraphics(choice) => {
+                let plan = match choice {
+                    GraphicsChoice::Signed { profile, extras } => {
+                        let Some(crate::torrents::Bundle::Signed(data)) = approved else {
+                            anyhow::bail!("Refresh downloads before changing graphics.");
+                        };
+                        anyhow::ensure!(
+                            eq_install::manifest::resolve(data.manifest(), &profile, &extras)?
+                                == selection,
+                            "The graphics selection changed. Review it again."
+                        );
+                        graphics::preview_signed(&root, None, data, &profile, &extras, control)?
+                    }
+                    GraphicsChoice::Local(files) => {
+                        graphics::preview(&root, None, &files, control)?
+                    }
+                };
                 return Ok((Outcome::Graphics(plan), None));
             }
             Self::ApplyGraphics(plan) => graphics::apply(&plan, control)?,
@@ -161,11 +185,16 @@ impl Job {
             _ => None,
         };
         Self::spawn(label, download_bytes, move |control| {
-            if let Some(bundle) = approved {
+            if let Some(bundle) = &approved {
                 bundle.recheck(control)?;
             }
-            let (outcome, expected) =
-                request.run(root.clone(), selection, control, include_damaged)?;
+            let (outcome, expected) = request.run(
+                root.clone(),
+                selection,
+                control,
+                include_damaged,
+                approved.as_ref(),
+            )?;
             let unfinished = repair::pending_with_control(&root, control)?;
             Ok((outcome, unfinished, expected))
         })

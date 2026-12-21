@@ -5,7 +5,10 @@
 use anyhow::Result;
 use eq_install::{
     Control, hash_file, ma_store, ma_update,
-    play::{NativeMode, launch, preview_native, preview_native_with_maps},
+    play::{
+        NativeMode, launch, launch_with_control, preview_native, preview_native_with_maps,
+        preview_native_with_packs,
+    },
 };
 use std::{
     env, fs,
@@ -58,7 +61,11 @@ fn offline_launch_running_guard_failed_upgrade_and_explicit_rollback() -> Result
         fn main() {
             let args: Vec<_> = env::args_os().skip(1).collect();
             if args.len() != 3 {
-                assert_eq!(&args[3..], ["--map-pack", "goods", "--map-pack", "brewalls"]);
+                assert_eq!(&args[3..7], ["--map-pack", "goods", "--map-pack", "brewalls"]);
+                if args.len() > 7 {
+                    assert_eq!(&args[7..], ["--graphics-pack", "highres-4x-hd", "--graphics-pack", "eq-classic-hd"]);
+                    fs::write("graphics-order", b"highres-4x-hd,eq-classic-hd").unwrap();
+                }
                 fs::write("ordered", b"goods,brewalls").unwrap();
             }
             #[cfg(target_os="linux")]
@@ -152,6 +159,51 @@ fn offline_launch_running_guard_failed_upgrade_and_explicit_rollback() -> Result
     fs::write(missing, "goods")?;
     assert!(launch(&with_maps(&first)?)?.wait()?.success());
     assert_eq!(fs::read(game.join("ordered"))?, b"goods,brewalls");
+    wait_until_idle()?;
+    let textures = ["highres-4x-hd".into(), "eq-classic-hd".into()];
+    let with_both =
+        || preview_native_with_packs(&game, &first, NativeMode::Offline, &selected, &textures);
+    assert!(with_both().is_err());
+    for id in &textures {
+        let folder = game.join("graphics/packs").join(id);
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("example.s3d"), id)?;
+    }
+    let removed = with_both()?;
+    let path = game.join("graphics/packs/eq-classic-hd");
+    fs::rename(&path, game.join("unused"))?;
+    assert!(launch(&removed).is_err());
+    fs::rename(game.join("unused"), &path)?;
+    let cancelled = with_both()?;
+    assert!(!cancelled.verifies_graphics());
+    let cancel = AtomicBool::new(true);
+    assert!(
+        launch_with_control(
+            &cancelled,
+            &Control {
+                cancel: &cancel,
+                progress: &|_, _| {}
+            }
+        )
+        .is_err()
+    );
+    assert!(!game.join("graphics-order").exists());
+    assert!(launch(&with_both()?)?.wait()?.success());
+    assert_eq!(
+        fs::read(game.join("graphics-order"))?,
+        b"highres-4x-hd,eq-classic-hd"
+    );
+    wait_until_idle()?;
+    // A switch that starts between preview and spawn cannot silently
+    // downgrade the launch to an unverified, independent installation.
+    let before_switch = with_both()?;
+    fs::create_dir(game.join(".eq-launcher-graphics"))?;
+    fs::remove_file(game.join("started"))?;
+    assert!(launch(&before_switch).is_err());
+    let shared = preview_native(&game, &first, NativeMode::Offline)?;
+    assert!(shared.verifies_graphics());
+    assert!(launch(&shared).is_err());
+    assert!(!game.join("started").exists());
     assert_eq!(fs::read(original)?, b"original stays intact");
     Ok(())
 }

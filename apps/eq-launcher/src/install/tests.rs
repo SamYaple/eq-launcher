@@ -423,6 +423,7 @@ fn compact_install_shows_the_whole_review_button_for_each_medium() -> Result<()>
     let isos = (1..=5)
         .map(|n| temp.path().join(format!("{n}.iso")))
         .collect();
+    let mut media_y = None;
     for media in [Media::Archive, Media::Isos(isos), Media::Cds(None)] {
         let mut wizard = Wizard::with_preferences(Ok(temp.path().join("transfers.json")));
         wizard.set_availability(true, None);
@@ -431,6 +432,12 @@ fn compact_install_shows_the_whole_review_button_for_each_medium() -> Result<()>
         render_compact(&mut app, &ctx, vec![]);
         let out = render_compact(&mut app, &ctx, vec![]);
         crate::tests::assert_button_visible(&out, crate::DEFAULT_SIZE, "Review installation");
+        let y = button(&out, "Local ISOs").y;
+        assert_eq!(
+            *media_y.get_or_insert(y),
+            y,
+            "Media moved when switching source"
+        );
     }
     Ok(())
 }

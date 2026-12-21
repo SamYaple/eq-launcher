@@ -15,6 +15,7 @@ mod maps;
 mod remembered;
 #[cfg(test)]
 mod tests;
+mod verified_launch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -44,6 +45,9 @@ pub struct Session {
     map_options: Vec<maps::Pack>,
     map_packs: Vec<String>,
     installed_maps: Option<Vec<String>>,
+    graphics_options: Vec<maps::Pack>,
+    graphics_packs: Vec<String>,
+    installed_graphics: Option<Vec<String>>,
     client_file: Option<PathBuf>,
     restoring: Option<remembered::Load>,
     managed_client: bool,
@@ -57,6 +61,7 @@ pub struct Session {
     launch_after_proxy: bool,
     proxy_child: Option<Child>,
     game: Option<Child>,
+    verifying: Option<verified_launch::Pending>,
     message: Option<String>,
 }
 
@@ -108,7 +113,8 @@ impl Session {
     }
 
     pub(super) fn can_refresh_inventory(&self) -> bool {
-        !self.updating
+        self.verifying.is_none()
+            && !self.updating
             && self.ma_dialog.is_none()
             && self.selection.is_none()
             && self.managed.is_none()
@@ -117,6 +123,7 @@ impl Session {
     fn select_client(&mut self, path: PathBuf) {
         self.native = Some(path);
         self.installed_maps = None;
+        self.installed_graphics = None;
         self.offline = false;
         self.message = None;
     }
@@ -150,10 +157,12 @@ impl Session {
                 root: root.to_owned(),
                 downloads: self.downloads,
                 map_options: std::mem::take(&mut self.map_options),
+                graphics_options: std::mem::take(&mut self.graphics_options),
                 ..Default::default()
             };
         }
         self.installed_maps = None;
+        self.installed_graphics = None;
         self.updating = false;
         self.visible = true;
     }
@@ -187,7 +196,14 @@ impl Session {
                 play::NativeMode::P99
             };
             self.check_map_selection()?;
-            play::preview_native_with_maps(&self.root, client, mode, &self.map_packs)
+            self.check_graphics_selection()?;
+            play::preview_native_with_packs(
+                &self.root,
+                client,
+                mode,
+                &self.map_packs,
+                &self.graphics_packs,
+            )
         } else {
             play::preview(&self.root, None)
         }
@@ -209,9 +225,18 @@ impl Session {
     fn start_game(&mut self) -> Result<()> {
         let plan = self.preview_game()?;
         eq_install::titanium::profile::check_launch(plan.root(), plan.native_mode(), self.use_sso)?;
-        self.game = Some(play::launch(&plan)?);
-        self.message = Some("Game started. You can leave the launcher open.".into());
+        if plan.verifies_graphics() {
+            self.message = None;
+            self.verifying = Some(verified_launch::Pending::start(plan)?);
+        } else {
+            self.started(play::launch(&plan)?);
+        }
         Ok(())
+    }
+
+    fn started(&mut self, child: Child) {
+        self.game = Some(child);
+        self.message = Some("Game started. You can leave the launcher open.".into());
     }
 
     fn begin_proxy(&mut self, launch: bool) -> Result<()> {
@@ -245,6 +270,17 @@ impl Session {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self
+            .verifying
+            .as_ref()
+            .and_then(|pending| pending.poll(ctx))
+        {
+            self.verifying = None;
+            match result {
+                Ok(child) => self.started(child),
+                Err(error) => self.message = Some(format!("{error:#}")),
+            }
+        }
         if let Some(result) = self.managed.as_ref().and_then(Job::poll) {
             self.finish_proxy(result);
         }
@@ -321,6 +357,7 @@ impl Session {
                 } else if self.managed_client {
                     self.native = Some(path);
                     self.installed_maps = None;
+                    self.installed_graphics = None;
                 } else {
                     return;
                 }
@@ -349,6 +386,7 @@ impl Session {
                 if choice(ui, self.native.is_none(), TITANIUM_CLIENT).clicked() {
                     self.native = None;
                     self.installed_maps = None;
+                    self.installed_graphics = None;
                     self.remember(Choice::Original);
                     self.offline = false;
                 }
@@ -380,7 +418,7 @@ impl Session {
                     }
                 })
             });
-            self.map_ui(ui);
+            self.packs_ui(ui);
         }
     }
 
@@ -451,6 +489,7 @@ impl Session {
             }
         }
         let enabled = !self.active()
+            && self.verifying.is_none()
             && self.ma_dialog.is_none()
             && self.selection.is_none()
             && self.managed.is_none();
@@ -535,15 +574,19 @@ impl Session {
         }
         if action == Action::Seeding || (can_navigate && action != Action::Stay) {
             self.installed_maps = None;
+            self.installed_graphics = None;
             return action;
         }
         ui.add_enabled_ui(enabled, |ui| {
             form_card(ui, |ui| self.client_ui(ui));
             form_card(ui, |ui| self.proxy_ui(ui));
-            if !self.active() {
+            if !self.active() && self.verifying.is_none() {
                 self.launch_ui(ui);
             }
         });
+        if let Some(pending) = &self.verifying {
+            pending.draw(ui);
+        }
         if let Some(task) = &self.managed {
             task.draw(ui);
         }

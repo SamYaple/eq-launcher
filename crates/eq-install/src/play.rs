@@ -3,7 +3,9 @@
 //! guards against changes after preview. The installation and executable
 //! directories must remain trusted during the final check and launch.
 mod active;
+mod graphics;
 mod maps;
+pub use graphics::{installed_graphics_pack, validate_graphics_pack_ids};
 pub use maps::{installed_map_pack, validate_map_pack_ids};
 pub mod choice;
 pub use active::{check_idle, check_ma_idle, check_ma_store_idle};
@@ -177,12 +179,29 @@ pub struct Plan {
     wine_game: Option<FileSnapshot>,
     args: Vec<OsString>,
     map_packs: Vec<String>,
+    graphics_packs: Vec<String>,
+    shared_graphics: bool,
     used: Arc<AtomicBool>,
     native: Option<NativeMode>,
     store: Option<PathBuf>,
 }
 
 impl Plan {
+    fn check_directory(&self) -> Result<()> {
+        existing_directory(self.root())?;
+        ensure!(
+            *self.directory == Handle::from_path(self.root())?,
+            "EQ directory changed since preview"
+        );
+        Ok(())
+    }
+
+    /// Shared installations require a full verification of the active
+    /// archives and their stock backups before an MA launch.
+    pub fn verifies_graphics(&self) -> bool {
+        self.shared_graphics
+    }
+
     pub fn native_mode(&self) -> Option<NativeMode> {
         self.native
     }
@@ -254,6 +273,17 @@ pub fn preview_native_with_maps(
     mode: NativeMode,
     map_packs: &[String],
 ) -> Result<Plan> {
+    preview_native_with_packs(root, executable, mode, map_packs, &[])
+}
+
+/// MA draws maps in order and prefers the last eligible graphics pack.
+pub fn preview_native_with_packs(
+    root: &Path,
+    executable: &Path,
+    mode: NativeMode,
+    map_packs: &[String],
+    graphics_packs: &[String],
+) -> Result<Plan> {
     let mut plan = preview(root, Some(executable))?;
     match mode {
         NativeMode::Proxy(addr) => ensure!(
@@ -270,6 +300,12 @@ pub fn preview_native_with_maps(
         plan.args.push(id.into());
     }
     plan.map_packs = map_packs.to_vec();
+    graphics::check(&plan.root, graphics_packs)?;
+    for id in graphics_packs {
+        plan.args.push("--graphics-pack".into());
+        plan.args.push(id.into());
+    }
+    plan.graphics_packs = graphics_packs.to_vec();
     Ok(plan)
 }
 
@@ -340,6 +376,7 @@ fn prepare(
         store.as_deref().map(|dir| (dir, root.as_path())),
     )
     .context("Check the client executable")?;
+    let shared_graphics = native.is_some() && crate::repair::graphics::managed(&root)?;
     Ok(Plan {
         root,
         directory,
@@ -347,6 +384,8 @@ fn prepare(
         wine_game,
         args,
         map_packs: Vec::new(),
+        graphics_packs: Vec::new(),
+        shared_graphics,
         used: Arc::new(AtomicBool::new(false)),
         native: native.map(|_| NativeMode::default()),
         store,
@@ -356,6 +395,19 @@ fn prepare(
 /// Consume the confirmation before verification so even a failed launch
 /// requires a fresh preview. Pass arguments directly, never through a shell.
 pub fn launch(plan: &Plan) -> Result<Child> {
+    launch_with_control(
+        plan,
+        &Control {
+            cancel: &AtomicBool::new(false),
+            progress: &|_, _| {},
+        },
+    )
+}
+
+/// Keep the verification lock through process creation. The native reader
+/// rechecks both digests and takes its own lock before reading any archive.
+pub fn launch_with_control(plan: &Plan, control: &Control<'_>) -> Result<Child> {
+    use crate::repair::graphics as stock;
     ensure!(
         !plan.used.swap(true, Ordering::Relaxed),
         "Launch already attempted"
@@ -366,19 +418,48 @@ pub fn launch(plan: &Plan) -> Result<Child> {
     }
     let managed = plan.store.as_deref().filter(|_| plan.program.managed);
     let _store_lock = managed.map(ma_store::lock).transpose()?;
+    plan.check_directory()?;
+    let mut command = plan.command();
+    // The on-disk switch lock does not exist on an independent root. Protect
+    // the first launch against another launcher beginning the first switch.
+    let _startup = if plan.shared_graphics {
+        None
+    } else {
+        Some(stock::startup_lock(plan.root())?)
+    };
+    let _graphics = if plan.shared_graphics {
+        let data = crate::trust::data::cached(control)
+            .context("Refresh downloads to verify the original graphics for MA Client.")?;
+        let profile = stock::installed_profile(plan.root(), &data, control)?;
+        let (guard, digest) = stock::verified_guard(plan.root(), &data, &profile, control)?
+            .context("Graphics changed. Review the Titanium graphics selection again.")?;
+        command
+            .arg("--graphics-profile")
+            .arg(profile)
+            .arg("--graphics-manifest-sha256")
+            .arg(crate::trust::sha256(data.manifest()))
+            .arg("--graphics-active-sha256")
+            .arg(digest);
+        Some(guard)
+    } else {
+        let guard = stock::launch_guard(plan.root())?;
+        ensure!(
+            plan.native.is_none() || !stock::managed(plan.root())?,
+            "Graphics changed. Review the Titanium graphics selection again."
+        );
+        guard
+    };
+    maps::check(plan.root(), &plan.map_packs)?;
+    graphics::check(plan.root(), &plan.graphics_packs)?;
+    // The graphics scan can run for seconds. Revalidate the exact selected
+    // executable and game directory after it, while still holding both locks.
     plan.program
         .recheck(true, plan.store.as_deref().map(|dir| (dir, plan.root())))
         .context("Check the executable and preview again")?;
-    existing_directory(plan.root())?;
-    ensure!(
-        *plan.directory == Handle::from_path(plan.root())?,
-        "EQ directory changed since preview"
-    );
-    let _graphics = crate::repair::graphics::launch_guard(plan.root())?;
-    maps::check(plan.root(), &plan.map_packs)?;
+    plan.check_directory()?;
     check_idle(plan.root())?;
-    let child = plan
-        .command()
+    ensure!(!control.cancel.load(Ordering::Relaxed), "Launch cancelled");
+    let child = command
         .spawn()
         .context("Could not start the selected client")?;
     if let Some(store) = managed {

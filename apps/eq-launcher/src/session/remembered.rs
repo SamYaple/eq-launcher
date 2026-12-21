@@ -1,4 +1,4 @@
-//! Restore the executable choice and map order. Checking a local file or current
+//! Restore the executable choice and pack orders. Checking a local file or current
 //! managed release can take time, so keep it off the UI thread.
 use super::{Choice, Session};
 use anyhow::{Context, Result, ensure};
@@ -6,7 +6,7 @@ use eframe::egui;
 use eq_install::{Control, ma_update, play::choice};
 use std::{path::PathBuf, sync::atomic::AtomicBool, thread, time::Duration};
 
-pub(super) type Load = thread::JoinHandle<Result<(Choice, Option<PathBuf>, Vec<String>)>>;
+pub(super) type Load = thread::JoinHandle<Result<(Choice, Option<PathBuf>, choice::PackOrders)>>;
 
 impl Session {
     pub(crate) fn restore_client(&mut self, file: PathBuf) {
@@ -21,8 +21,8 @@ impl Session {
         let task = thread::Builder::new()
             .name("eq-client-preference".into())
             .spawn(move || {
-                let (selected, maps) =
-                    choice::load_with_maps(&file, &root)?.unwrap_or((Choice::Original, Vec::new()));
+                let (selected, packs) = choice::load_with_packs(&file, &root)?
+                    .unwrap_or((Choice::Original, choice::PackOrders::default()));
                 let path = match &selected {
                     Choice::Original => None,
                     Choice::Manual(path) => Some(path.clone()),
@@ -35,7 +35,7 @@ impl Session {
                         .1,
                     ),
                 };
-                Ok((selected, path, maps))
+                Ok((selected, path, packs))
             });
         match task {
             Ok(task) => self.restoring = Some(task),
@@ -59,8 +59,9 @@ impl Session {
             .join()
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Verification stopped")));
         match result {
-            Ok((choice, path, maps)) => {
-                self.map_packs = maps;
+            Ok((choice, path, packs)) => {
+                self.map_packs = packs.maps;
+                self.graphics_packs = packs.graphics;
                 self.managed_client = choice == Choice::Managed;
                 self.manual_saved = matches!(choice, Choice::Manual(_));
                 self.native = path;
@@ -83,9 +84,10 @@ impl Session {
         let Some(file) = &self.client_file else {
             return;
         };
-        match choice::save_and_restore_maps(file, &self.root, &selected) {
-            Ok(maps) => {
-                self.map_packs = maps;
+        match choice::save_and_restore_packs(file, &self.root, &selected) {
+            Ok(packs) => {
+                self.map_packs = packs.maps;
+                self.graphics_packs = packs.graphics;
                 self.manual_saved = matches!(selected, Choice::Manual(_));
             }
             Err(e) => self.message = Some(format!("Client selected for this session only. {e:#}")),
@@ -124,6 +126,7 @@ mod tests {
         choice::save(&prefs, &root, &Choice::Managed)?;
         let order = vec!["zulu".to_owned(), "alpha".to_owned()];
         choice::save_maps(&prefs, &root, &order)?;
+        choice::save_graphics(&prefs, &root, &["classic".into()])?;
 
         // The missing managed executable prevented restoring the choice.
         let mut session = Session::default();
@@ -133,6 +136,7 @@ mod tests {
         session.select_client(root.join("eq-client"));
         session.remember(Choice::Managed);
         assert_eq!(session.map_packs, order);
+        assert_eq!(session.graphics_packs, ["classic"]);
         assert!(!session.active());
         Ok(())
     }
@@ -161,6 +165,7 @@ mod tests {
         app.check_remembered_client()?;
         let order = vec!["zulu".to_owned(), "alpha".to_owned()];
         choice::save_maps(&file, &game, &order)?;
+        choice::save_graphics(&file, &game, &["highres".into(), "classic".into()])?;
         let mut next = Session::default();
         next.resume(&game);
         next.restore_client(file);
@@ -177,6 +182,7 @@ mod tests {
         }
         assert!(same_path(&exe, next.native.as_ref().unwrap()));
         assert_eq!(next.map_packs, order);
+        assert_eq!(next.graphics_packs, ["highres", "classic"]);
         assert!(!next.active() && !next.use_sso && !next.offline);
         next.check_remembered_client()?;
         std::fs::write(&exe, b"changed")?;

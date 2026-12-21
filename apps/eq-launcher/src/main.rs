@@ -642,8 +642,17 @@ impl Launcher {
 
     fn preview_graphics(&mut self) {
         let extras = self.catalog.extras.iter().cloned().collect::<Vec<_>>();
+        if self.catalog.name == torrents::NAME
+            && matches!(self.bundle, Some(torrents::Bundle::Signed(_)))
+        {
+            self.start(Request::PreviewGraphics(job::GraphicsChoice::Signed {
+                profile: self.catalog.profile.clone(),
+                extras,
+            }));
+            return;
+        }
         match manifest::texture_changes(&self.catalog.bytes, &self.catalog.profile, &extras) {
-            Ok(files) => self.start(Request::PreviewGraphics(files)),
+            Ok(files) => self.start(Request::PreviewGraphics(job::GraphicsChoice::Local(files))),
             Err(e) => {
                 self.output = None;
                 self.confirming = false;
@@ -954,7 +963,11 @@ impl Launcher {
                 Some(Outcome::GraphicsApplied(result, count)) => {
                     ui.colored_label(
                         MINT,
-                        format!("Updated {count} textures. Original files are backed up."),
+                        if *count == 0 {
+                            "Verified the installed graphics and saved the selection.".to_owned()
+                        } else {
+                            format!("Updated {count} textures. Original files are backed up.")
+                        },
                     );
                     if let Some(review) = &mut self.review {
                         review.draw(ui, result, 0);
@@ -1390,6 +1403,10 @@ impl Launcher {
                 let previous = ui.data(|d| d.get_temp::<f32>(layout_id));
                 let gap = ui.spacing().item_spacing.y;
                 let layout = |body: f32| {
+                    // Reserve the full collapsed media chooser (including a
+                    // drive row) so the banner and buttons stay put when the
+                    // player switches sources at the default window size.
+                    let body = if page.1 { body.max(500.) } else { body };
                     let room = height - body - gap;
                     let scenic = room >= brand::SCENIC_HEIGHT + 12.;
                     let inset = ((room - brand::height(scenic)) / 2.).clamp(6., 64.) as i8;

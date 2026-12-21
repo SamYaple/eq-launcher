@@ -220,7 +220,8 @@ Project 1999 opens the interactive login screen by default. Choose
 
 Install Brewall’s or Good’s maps under **Zones & packs**. Select **MA Client**
 on the Play screen, expand **Map packs** and check the
-installed packs you want to use. **Move up** changes the drawing order.
+installed packs you want to use. **Swap order** reverses two packs.
+With more than two, **Move up** changes their drawing order.
 The launcher remembers it for this EQ folder, including when you switch
 to Titanium and back. Clear the choices to use standard maps.
 
@@ -348,9 +349,22 @@ Installing one leaves the active interface unchanged. The signed list
 provides the EQ Classic HD ZIP and individual Highres 4X HD assets from
 Google Drive. Only the listed graphics files are installed.
 
-The MA Client profile accepts multiple graphics packs under
-`graphics/packs/<pack-id>/`. Native activation and live reload require
-support in the client. The Titanium Client uses one pack at a time.
+### MA Client
+
+Install packs under **Zones & packs**. On Play, choose **MA Client** and
+expand **Graphics packs**. Check the installed packs you want to use.
+**Swap order** reverses two packs. The last pack has priority for textures
+both supply. Clear both to use the original graphics. The launcher remembers
+your choices separately from maps and the Titanium selection for this folder.
+
+The launcher passes your selection at startup. Use a matching MA Client
+build that supports graphics packs. The original 0.1.0 build predates these
+options. Changing the selection in Play takes effect at the next launch.
+
+### Titanium Client
+
+Titanium uses one pack at a time. Both clients use the same downloaded
+files under `graphics/packs/<pack-id>/`.
 
 1. Verify the installation before the first switch. In **Zones & packs**,
    choose **Titanium graphics** for a stock installation or **Titanium +
@@ -376,6 +390,21 @@ Preserve any later edits separately before recovering the approved files.
 Server replacements remain in place during graphics changes and restoration.
 The signed graphics profile checks the active textures separately from the
 original installation inventory.
+
+### Sharing one installation
+
+After a Titanium graphics switch, MA Client needs the original archives
+even when you have no MA packs selected. The launcher verifies the server
+profile, active files and backups against the signed file list before
+starting MA Client. You can cancel this check. Keep the hidden
+`.eq-launcher-graphics` directory with the game.
+
+If asked to confirm the graphics after a file list change, open **Files &
+packs**, select the matching Titanium profile and your current Titanium pack,
+then preview and review the change. Leave the pack unchecked for stock.
+If all textures already match, confirmation updates the saved record
+without replacing them. Missing or changed originals need to be resolved
+before MA Client can use that installation.
 
 ## Reviewing local overrides
 

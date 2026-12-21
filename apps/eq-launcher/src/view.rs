@@ -368,8 +368,13 @@ pub fn texture_list(ui: &mut Ui, plan: &graphics::Plan) {
 
 pub fn confirm_graphics(ctx: &egui::Context, plan: &graphics::Plan) -> Option<bool> {
     confirmation(ctx, "Apply graphics change", |ui| {
-        ui.heading("Replace the active textures?");
-        ui.label("Close the game first. The launcher will verify and save the originals before copying textures into place.");
+        if plan.replaces_textures() {
+            ui.heading("Replace the active textures?");
+            ui.label("Close the game first. The launcher will verify and save the originals before copying textures into place.");
+        } else {
+            ui.heading("Confirm the installed graphics?");
+            ui.label("Close the game first. The launcher will verify the files and save the current selection. Your textures will stay in place.");
+        }
         ui.strong("Installation");
         ui.label(display_path(&plan.target().display().to_string()));
         texture_list(ui, plan);
