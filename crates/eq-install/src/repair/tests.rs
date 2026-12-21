@@ -826,6 +826,7 @@ fn damaged_stock_preview(f: &Fixture, paths: &[&str]) -> Result<torrent::Plan> {
         &control(),
         None,
         torrent::UpdateOptions {
+            signed: None,
             previous: &[],
             include_damaged: true,
         },
@@ -911,6 +912,166 @@ fn repair_preserves_active_titanium_graphics_with_cached_original() -> Result<()
     fs::write(f.target.join("zone.s3d"), b"new")?;
     let plan = damaged_stock_preview(&f, &["zone.s3d"])?;
     assert!(plan.additions().is_empty() && plan.replacements().is_empty());
+    Ok(())
+}
+
+fn graphics_inventory(files: &[Entry]) -> Result<HashSet<String>> {
+    let catalog = serde_json::to_vec(&serde_json::json!({"schema": 1, "layers": [{
+        "id":"base", "version":"1", "torrent":"base.torrent",
+        "infohash":"1".repeat(40), "sha256":SHA_ABC, "files":files
+    }]}))?;
+    let mut changed = files.to_vec();
+    changed[0].size += 1;
+    assert!(torrent::graphics_paths(&catalog, &changed).is_err());
+    torrent::graphics_paths(&catalog, files)
+}
+
+#[test]
+fn signed_graphics_repair_requires_opt_in_and_respects_exact_allow() -> Result<()> {
+    let f = Fixture::new();
+    let config = f._tmp.path().join("allow.json");
+    let staging = f._tmp.path().join("staging");
+    let pack = "graphics/packs/bright/zone.s3d";
+    let paths = [pack, "maps/a.txt", "uifiles/custom/skin.dds"];
+    let mut selected = selection(&paths);
+    selected.files[0].kind = Kind::Skin;
+    selected.files[0].component = "bright".into();
+    selected.files[2].kind = Kind::Skin;
+    for path in paths {
+        for root in [&f.target, &f.donor] {
+            fs::create_dir_all(root.join(path).parent().unwrap())?;
+        }
+        fs::write(f.target.join(path), b"own")?;
+        fs::write(f.donor.join(path), b"abc")?;
+    }
+    let graphics = graphics_inventory(&selected.files)?;
+    let review = |selection: &Selection, damaged| {
+        torrent::preview_impl(
+            &f.target,
+            &staging,
+            selection,
+            &selected.files,
+            &control(),
+            Some(&config),
+            Replacements {
+                damaged,
+                graphics: Some(&graphics),
+                ..Replacements::default()
+            },
+        )
+    };
+    let unsigned = torrent::preview_current(
+        &f.target,
+        &staging,
+        &selected,
+        &selected.files,
+        &control(),
+        Some(&config),
+        torrent::UpdateOptions {
+            signed: None,
+            previous: &[],
+            include_damaged: true,
+        },
+    )?;
+    assert!(unsigned.additions().is_empty());
+    assert!(
+        preview_with_replacements(&f.target, &f.donor, &selected, &control(), None)?
+            .replacements()
+            .is_empty()
+    );
+    assert!(review(&selected, false)?.additions().is_empty());
+    let mut wrong = selected.clone();
+    wrong.files[0].size += 1;
+    assert!(review(&wrong, true)?.additions().is_empty());
+    let scan = crate::scan::inspect(&f.target, &selected, &control())?;
+    let finding = scan.findings.iter().find(|e| e.path == pack).unwrap();
+    assert_eq!(finding.state, State::Customized);
+    Rules::load(&config, &f.target, &selected)?.set(&[finding], true)?;
+    assert!(review(&selected, true)?.additions().is_empty());
+
+    let path = f.target.join(pack);
+    fs::write(&path, b"new")?;
+    let plan = review(&selected, true)?;
+    assert_eq!(plan.replacements(), &selected.files[..1]);
+    assert_eq!(plan.backup_bytes(), 3);
+    assert_eq!(fs::read(&path)?, b"new");
+    let stage = plan.create_stage()?;
+    fs::create_dir_all(stage.path().join(pack).parent().unwrap())?;
+    fs::write(stage.path().join(pack), b"abc")?;
+    fs::write(&path, b"own")?;
+    assert!(torrent::staged(&plan, stage.path(), &control()).is_err());
+    fs::write(&path, b"new")?;
+    let approved = torrent::staged(&plan, stage.path(), &control())?;
+    assert_eq!(apply(&approved, &control())?, 1);
+    assert_eq!(fs::read(&path)?, b"abc");
+    assert_eq!(
+        fs::read(repair_folder(&f.target).join("0.original"))?,
+        b"new"
+    );
+    for path in &paths[1..] {
+        assert_eq!(fs::read(f.target.join(path))?, b"own");
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_graphics_repair_preserves_active_variants_and_cached_stock() -> Result<()> {
+    let f = Fixture::new();
+    let zone = f.target.join("zone.s3d");
+    let saved = f.target.join(".eq-launcher-graphics/original/zone.s3d");
+    fs::create_dir_all(saved.parent().unwrap())?;
+    fs::write(&saved, b"abc")?;
+    fs::write(&zone, b"mod")?;
+    let selected = selection(&["zone.s3d"]);
+    let mut available = vec![Entry {
+        kind: Kind::Skin,
+        path: "graphics/packs/bright/zone.s3d".into(),
+        component: "bright".into(),
+        size: 3,
+        sha256: hash_file(&zone, &control())?,
+    }];
+    available.extend(selected.files.clone());
+    let graphics = graphics_inventory(&available)?;
+    fs::write(&zone, b"old")?;
+    let old_sha = hash_file(&zone, &control())?;
+    let history = HashSet::from([(available[0].path.as_str(), 3, old_sha.as_str())]);
+    let review = || {
+        torrent::preview_impl(
+            &f.target,
+            &f._tmp.path().join("staging"),
+            &selected,
+            &available,
+            &control(),
+            None,
+            Replacements {
+                damaged: true,
+                graphics: Some(&graphics),
+                packs: Some(&history),
+            },
+        )
+    };
+    assert!(review()?.additions().is_empty());
+    fs::write(&zone, b"mod")?;
+    assert!(review()?.additions().is_empty());
+    fs::write(&zone, b"damaged")?;
+    assert!(
+        damaged_stock_preview(&f, &["zone.s3d"])?
+            .additions()
+            .is_empty()
+    );
+    let plan = review()?;
+    assert_eq!(plan.replacements(), selected.files);
+    assert_eq!(fs::read(&zone)?, b"damaged");
+    let stage = plan.create_stage()?;
+    fs::write(stage.path().join("zone.s3d"), b"abc")?;
+    let approved = torrent::staged(&plan, stage.path(), &control())?;
+    assert_eq!(apply(&approved, &control())?, 1);
+    assert_eq!(fs::read(&zone)?, b"abc");
+    assert_eq!(fs::read(&saved)?, b"abc");
+    assert_eq!(
+        fs::read(repair_folder(&f.target).join("0.original"))?,
+        b"damaged"
+    );
     Ok(())
 }
 
@@ -1055,6 +1216,7 @@ fn torrent_updates_recognized_pack_files_only_after_review() -> Result<()> {
         &control(),
         None,
         torrent::UpdateOptions {
+            signed: None,
             previous: &old,
             include_damaged: false,
         },

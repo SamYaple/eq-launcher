@@ -216,20 +216,11 @@ Updates require approval. You can keep the installed version.
 Project 1999 opens the interactive login screen by default. Choose
 **Offline viewer** to start offline. The launcher never supplies credentials.
 
-### Choose maps for MA Client
+### Install maps for MA Client
 
-Install Brewall’s or Good’s maps under **Zones & packs**. Select **MA Client**
-on the Play screen, expand **Map packs** and check the
-installed packs you want to use. **Swap order** reverses two packs.
-With more than two, **Move up** changes their drawing order.
-The launcher remembers it for this EQ folder, including when you switch
-to Titanium and back. Clear the choices to use standard maps.
-
-If neither selected pack covers a zone, MA uses its standard maps.
-In pack mode the client saves your own labels under `maps/player/`.
-Verification and repair leave those edits alone.
-If a selected pack becomes unavailable, reinstall it or clear
-its checkbox before launching.
+Install Brewall’s or Good’s maps under **Zones & packs**. Each pack goes
+in its own `maps/packs/<id>/` folder. MA Client handles selection and drawing
+order. Verification and repair leave your own labels in `maps/player/` alone.
 
 ### P99 Login Proxy
 
@@ -272,11 +263,11 @@ Keep the game folder trusted and close the game before modifying files.
 4. Use **Preview repair** for torrent repairs. Inspect additions, peak
    space and unresolved issues. Repair fills missing files and offers updates
    for selected pack files that match a previously verified version. Local
-   edits and unknown pack versions are preserved. Check **Zones & packs**
+   edits to maps and UI skins are preserved. Check **Zones & packs**
    separately from the installation inventory.
    **Include damaged files** also previews replacements for eligible game
-   data with a different size or SHA-256. This can include intentional
-   edits. Review the list before approving. Allowed differences are skipped.
+   data and signed graphics pack files with a different size or SHA-256.
+   This can include intentional edits. Review the list before approving. Allowed differences are skipped.
    Setup backs up originals before replacing them.
 5. Expand **Files to install** to inspect paths and replacements.
    **Cancel** or Escape closes the preview without writing.
@@ -351,15 +342,9 @@ Google Drive. Only the listed graphics files are installed.
 
 ### MA Client
 
-Install packs under **Zones & packs**. On Play, choose **MA Client** and
-expand **Graphics packs**. Check the installed packs you want to use.
-**Swap order** reverses two packs. The last pack has priority for textures
-both supply. Clear both to use the original graphics. The launcher remembers
-your choices separately from maps and the Titanium selection for this folder.
-
-The launcher passes your selection at startup. Use a matching MA Client
-build that supports graphics packs. The original 0.1.0 build predates these
-options. Changing the selection in Play takes effect at the next launch.
+Install graphics under **Zones & packs**. Each pack goes in its own
+`graphics/packs/<id>/` folder. A compatible MA Client discovers the installed
+packs and manages their selection and order. UI skins stay in `uifiles/`.
 
 ### Titanium Client
 
@@ -379,7 +364,7 @@ files under `graphics/packs/<pack-id>/`.
    files in the same directories used by the MA Client and copies verified
    textures into place. Keep both directories for offline switching.
 
-The launcher stops on unknown edits, damaged backups or missing originals.
+A Titanium switch stops on unknown edits, damaged backups or missing originals.
 The launcher records the switch before replacing any active files and
 uses verified local backups to undo changes on cancellation or error.
 If a switch is interrupted, game launch pauses. In **Files & packs** choose
@@ -393,18 +378,14 @@ original installation inventory.
 
 ### Sharing one installation
 
-After a Titanium graphics switch, MA Client needs the original archives
-even when you have no MA packs selected. The launcher verifies the server
-profile, active files and backups against the signed file list before
-starting MA Client. You can cancel this check. Keep the hidden
-`.eq-launcher-graphics` directory with the game.
+MA Client uses the graphics in your EQ folder, including any Titanium
+pack or personal edits. Selected MA packs take priority at launch.
+Keep `.eq-launcher-graphics/original/` if you want to restore the original
+Titanium files later.
 
-If asked to confirm the graphics after a file list change, open **Files &
-packs**, select the matching Titanium profile and your current Titanium pack,
-then preview and review the change. Leave the pack unchecked for stock.
-If all textures already match, confirmation updates the saved record
-without replacing them. Missing or changed originals need to be resolved
-before MA Client can use that installation.
+**Launch EQ** does not check texture hashes. To review changes, use
+**Verify files** for the installation or select the packs in **Zones & packs**.
+You can keep your edits, allow specific differences or review a repair.
 
 ## Reviewing local overrides
 

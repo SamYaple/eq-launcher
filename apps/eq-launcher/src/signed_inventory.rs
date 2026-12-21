@@ -56,7 +56,6 @@ impl Launcher {
             // A verified offline fallback is a successful refresh. On a hard
             // failure a previously loaded DLL pin must no longer be offered.
             self.update_p99(None);
-            self.session.set_pack_options(None);
             self.bundle = None;
             if matches!(self.catalog.name.as_str(), torrents::NAME | DEMO_NAME) {
                 self.catalog = super::Catalog::unavailable();
@@ -82,7 +81,6 @@ impl Launcher {
             (Some(Bundle::Signed(old)), Bundle::Signed(new)) => old.version() != new.version(),
             _ => true,
         };
-        self.session.set_pack_options(Some(&next));
         if changed
             || first
                 && (self.catalog.name == DEMO_NAME || self.catalog.profiles.is_empty())

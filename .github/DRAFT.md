@@ -13,15 +13,15 @@ Use a spare game folder and media you are authorized to install. No game, game c
 - Install Titanium from local ISOs, mounted discs or Internet Archive. Review the destination, selected content and free space before downloading.
 - Verify an existing installation. Check the proposed changes and cancel once before approving a repair. Unlisted files are left alone.
 - Install EQ Classic HD and Highres 4X HD. Switch Titanium to one pack, try the other, then clear the selection to restore the originals.
-- With a matching MA Client build, try both graphics pack orders on Play. The last pack has priority. Check that restarting the launcher remembers your map and graphics choices separately.
+- Install map and graphics packs in **Zones & packs**. With a compatible MA Client, check that it discovers them in the same EQ folder.
 - Check that the launcher returns to Play after a restart. Review the optional seeding choice during setup. Seeding is initially checked and shares verified files over public BitTorrent.
 
 ### Compatibility
 
 - Titanium runs directly on Windows. Linux and macOS require a compatible Wine installation. Real game launches under Wine and physical CD drives still need testing.
 - MA Client and P99 Login Proxy downloads depend on the signed package list for your system. Use **More → Refresh downloads** to check the current list.
-- MA Client 0.1.0 predates the pack controls. Use a matching build for these tests. Third-party clients carry risks to characters and accounts.
-- On a shared installation, keep the original graphics backups in place. MA Client checks them even when its graphics selection is empty.
+- MA Client 0.1.0 predates pack discovery. Use a matching build for these tests. Third-party clients carry risks to characters and accounts.
+- MA Client uses your installed graphics underneath any selected packs. Keep your original backups to restore Titanium textures later.
 - First use needs HTTPS for signed metadata. Install optional packs over HTTPS and review any torrent repairs before applying them.
 
 ### Check the download

@@ -168,23 +168,16 @@ fn download_summary(
         .on_hover_text(path);
     }
     let modified = plan.replacements();
-    let pack =
-        |f: &eq_install::Entry| matches!(f.kind, eq_install::Kind::Map | eq_install::Kind::Skin);
     if !modified.is_empty() {
-        let updates = modified.iter().filter(|f| pack(f)).count();
-        let damaged = modified.len() - updates;
-        let mut details = Vec::new();
-        if updates > 0 {
-            details.push(format!("Pack updates {updates}"));
-        }
-        if damaged > 0 {
-            details.push(format!("Damaged files {damaged}"));
-        }
-        details.push(format!(
-            "Back up originals ({})",
-            capacity(plan.backup_bytes())
-        ));
-        ui.colored_label(GOLD, details.join("  ·  "));
+        let count = modified.len();
+        let noun = if count == 1 { "file" } else { "files" };
+        ui.colored_label(
+            GOLD,
+            format!(
+                "Back up and replace {count} existing {noun}  ·  {} to back up",
+                capacity(plan.backup_bytes())
+            ),
+        );
     }
     ui.collapsing("Files to install", |ui| {
         let replacing: std::collections::HashSet<_> = modified.iter().map(|f| &f.path).collect();
@@ -195,8 +188,7 @@ fn download_summary(
             .show_rows(ui, 20., files.len(), |ui, rows| {
                 for file in &files[rows] {
                     let text = if replacing.contains(&file.path) {
-                        let action = if pack(file) { "Update" } else { "Replace" };
-                        format!("{action}  ·  {}", file.path)
+                        format!("Replace  ·  {}", file.path)
                     } else {
                         file.path.clone()
                     };
@@ -368,13 +360,8 @@ pub fn texture_list(ui: &mut Ui, plan: &graphics::Plan) {
 
 pub fn confirm_graphics(ctx: &egui::Context, plan: &graphics::Plan) -> Option<bool> {
     confirmation(ctx, "Apply graphics change", |ui| {
-        if plan.replaces_textures() {
-            ui.heading("Replace the active textures?");
-            ui.label("Close the game first. The launcher will verify and save the originals before copying textures into place.");
-        } else {
-            ui.heading("Confirm the installed graphics?");
-            ui.label("Close the game first. The launcher will verify the files and save the current selection. Your textures will stay in place.");
-        }
+        ui.heading("Apply these graphics changes?");
+        ui.label("Close the game first. The launcher will verify and save the originals before replacing any textures.");
         ui.strong("Installation");
         ui.label(display_path(&plan.target().display().to_string()));
         texture_list(ui, plan);

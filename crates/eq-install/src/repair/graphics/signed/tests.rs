@@ -1,0 +1,166 @@
+use super::*;
+use crate::trust::sha256;
+use serde_json::json;
+
+const STOCK: &str = "titanium-graphics";
+const SERVER: &str = "p99-v62-graphics";
+
+fn control() -> Control<'static> {
+    static STOP: AtomicBool = AtomicBool::new(false);
+    Control {
+        cancel: &STOP,
+        progress: &|_, _| {},
+    }
+}
+
+fn fixture() -> Result<Vec<u8>> {
+    let file = |path: &str, owner: &str, bytes: &[u8]| {
+        json!({
+            "path":path,"component":owner,"kind":"required","size":bytes.len(),"sha256":sha256(bytes)
+        })
+    };
+    let mut files = vec![
+        file("a.s3d", "graphics-stock", b"aaa"),
+        file("z.s3d", "graphics-stock", b"zzz"),
+        file("a.s3d", "legacy-bright", b"bbb"),
+        file("z.s3d", "legacy-dark", b"ddd"),
+    ];
+    for path in PROTECTED {
+        files.push(file(path, "graphics-stock", b"old"));
+        files.push(file(path, "p99-v62", b"new"));
+    }
+    let replacement = |id: &str| {
+        json!({
+            "id":id,"graphics":true,"requires":["graphics-stock"],"overrides":["graphics-stock"]
+        })
+    };
+    Ok(serde_json::to_vec(&json!({
+        "schema":1,"revision":"test","generation":"titanium",
+        "profiles":[
+            {"id":STOCK,"server":"eqemu","executable":"original","components":["graphics-stock"],"optional":["legacy-bright","legacy-dark"]},
+            {"id":SERVER,"server":"p99","executable":"original","components":["graphics-stock","p99-v62"],"optional":["legacy-bright","legacy-dark"]}
+        ],
+        "components":[{"id":"graphics-stock"},{"id":"p99-v62"},replacement("legacy-bright"),replacement("legacy-dark")],
+        "files":files
+    }))?)
+}
+
+fn setup(profile: &str) -> Result<(tempfile::TempDir, Root, Vec<u8>)> {
+    let directory = tempfile::tempdir()?;
+    let root = Root::open(directory.path())?;
+    for name in PROTECTED {
+        fs::write(
+            root.path.join(name),
+            if profile == SERVER { b"new" } else { b"old" },
+        )?;
+    }
+    fs::write(root.path.join("a.s3d"), b"aaa")?;
+    fs::write(root.path.join("z.s3d"), b"zzz")?;
+    fs::create_dir_all(root.path.join("graphics/packs/bright"))?;
+    fs::write(root.path.join("graphics/packs/bright/a.s3d"), b"bbb")?;
+    Ok((directory, root, fixture()?))
+}
+
+#[test]
+fn both_profiles_switch_and_restore_without_metadata_repairs() -> Result<()> {
+    for profile in [STOCK, SERVER] {
+        let (_dir, root, manifest) = setup(profile)?;
+        let preview = |extras: &[String]| {
+            preview_profile(&root.path, None, &manifest, profile, extras, &control())
+        };
+        let cache = root.path.join(CACHE);
+        let (stock, _) = preview(&[])?;
+        assert!(stock.changes().is_empty());
+        assert!(!cache.exists());
+
+        let bright = ["legacy-bright".to_string()];
+        let (plan, archives) = preview(&bright)?;
+        assert_eq!(plan.changes().len(), 1);
+        assert_eq!(archives.len(), 5);
+        assert!(!cache.exists());
+        assert_eq!(apply(&plan, &control())?, 1);
+        verify_files(&root, &archives, 0, &control())?;
+        assert_eq!(fs::read(root.path.join("a.s3d"))?, b"bbb");
+        assert_eq!(fs::read(cache.join("original/a.s3d"))?, b"aaa");
+        assert_eq!(fs::read_dir(&cache)?.count(), 2);
+        fs::remove_file(cache.join("switch.lock"))?;
+        let (unchanged, _) = preview(&bright)?;
+        assert!(unchanged.changes().is_empty());
+        assert!(unchanged.budgets().is_empty());
+        assert_eq!(apply(&unchanged, &control())?, 0);
+        assert_eq!(fs::read_dir(&cache)?.count(), 1);
+
+        let (restore, archives) = preview(&[])?;
+        assert_eq!(apply(&restore, &control())?, 1);
+        verify_files(&root, &archives, 0, &control())?;
+        assert_eq!(fs::read(root.path.join("a.s3d"))?, b"aaa");
+        assert_eq!(detect(&root, &manifest, &control())?, profile);
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_wrong_profile_or_mixed_server_archives() -> Result<()> {
+    let (_dir, root, manifest) = setup(SERVER)?;
+    let preview = |profile| preview_profile(&root.path, None, &manifest, profile, &[], &control());
+    assert!(preview(STOCK).is_err());
+    let (_, archives) = preview(SERVER)?;
+    fs::create_dir(root.path.join(CACHE))?;
+    fs::write(root.path.join(PROTECTED[2]), b"old")?;
+    assert!(preview(SERVER).is_err());
+    assert!(preview(STOCK).is_err());
+    assert!(verify_files(&root, &archives, 0, &control()).is_err());
+    Ok(())
+}
+
+#[test]
+fn existing_replacement_requires_verified_original_for_switching() -> Result<()> {
+    let (_dir, root, manifest) = setup(SERVER)?;
+    let preview = || {
+        preview_profile(
+            &root.path,
+            None,
+            &manifest,
+            SERVER,
+            &["legacy-bright".into()],
+            &control(),
+        )
+    };
+    fs::write(root.path.join("a.s3d"), b"bbb")?;
+    assert!(preview().is_err());
+    let backup = root.path.join(CACHE).join("original/a.s3d");
+    fs::create_dir_all(backup.parent().unwrap())?;
+    fs::write(&backup, b"xxx")?;
+    assert!(preview().is_err());
+    fs::write(&backup, b"aaa")?;
+    assert!(preview()?.0.changes().is_empty());
+    fs::hard_link(&backup, root.path.join("alias"))?;
+    assert!(preview().is_err());
+    Ok(())
+}
+
+#[test]
+fn launch_and_switch_locks_exclude_each_other() -> Result<()> {
+    let (_dir, root, _) = setup(STOCK)?;
+    fs::create_dir(root.path.join(CACHE))?;
+    let switch = File::create(root.path.join(CACHE).join("switch.lock"))?;
+    let guard = launch_guard(&root.path)?.unwrap();
+    let busy = journal::lock_for_switch(&switch).unwrap_err();
+    assert!(busy.to_string().contains("Close the game"));
+    drop(guard);
+    journal::lock_for_switch(&switch)?;
+    assert!(launch_guard(&root.path).is_err());
+    Ok(())
+}
+
+#[test]
+fn switch_preview_rejects_unsafe_cache_directory() -> Result<()> {
+    let (_dir, root, manifest) = setup(STOCK)?;
+    let preview = || preview_profile(&root.path, None, &manifest, STOCK, &[], &control());
+    fs::write(root.path.join(CACHE), b"x")?;
+    assert!(preview().is_err());
+    fs::remove_file(root.path.join(CACHE))?;
+    fs::create_dir(root.path.join(CACHE.to_ascii_uppercase()))?;
+    assert!(preview().is_err());
+    Ok(())
+}

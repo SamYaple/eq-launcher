@@ -30,6 +30,7 @@ pub struct Plan {
     parent: PathBuf,
     approved: Selection,
     replacements: Vec<Entry>,
+    graphics: HashSet<String>,
     before: HashMap<String, Fingerprint>,
     backup_bytes: u64,
     bytes: u64,
@@ -401,7 +402,7 @@ pub fn preview_with_replacements(
         config,
         Replacements {
             damaged: true,
-            packs: None,
+            ..Replacements::default()
         },
     )
 }
@@ -418,6 +419,13 @@ pub fn preview_current(
     config: Option<&Path>,
     options: UpdateOptions<'_>,
 ) -> Result<Plan> {
+    let graphics = match options.signed {
+        Some(release) if options.include_damaged => {
+            release.recheck(control)?;
+            Some(graphics_paths(release.catalog(), available)?)
+        }
+        _ => None,
+    };
     let packs = options
         .previous
         .iter()
@@ -434,16 +442,47 @@ pub fn preview_current(
         Replacements {
             damaged: options.include_damaged,
             packs: Some(&packs),
+            graphics: graphics.as_ref(),
         },
     )
 }
 
 pub struct UpdateOptions<'a> {
+    /// Required to replace unknown edits to graphics. A previous pack
+    /// fingerprint or caller-supplied inventory cannot grant this permission.
+    pub signed: Option<&'a crate::trust::data::Release>,
     pub previous: &'a [Entry],
     pub include_damaged: bool,
 }
 
-fn preview_impl(
+/// Only native graphics packs and their top-level stock counterparts can
+/// opt into this repair. The regular plan still checks every selected size,
+/// digest and kind against the same catalog before requesting any bytes.
+pub(super) fn graphics_paths(signed: &[u8], available: &[Entry]) -> Result<HashSet<String>> {
+    ensure!(
+        catalog::parse(signed)?.available() == available,
+        "Repair inventory differs from the signed catalog"
+    );
+    let mut paths = HashSet::new();
+    for file in available {
+        if file.kind == Kind::Skin
+            && let Some((id, relative)) = file
+                .path
+                .strip_prefix("graphics/packs/")
+                .and_then(|p| p.split_once('/'))
+            && id == file.component
+            && crate::packs::validate_pack_id(id).is_ok()
+        {
+            paths.insert(file.path.clone());
+            if !relative.contains('/') {
+                paths.insert(relative.to_owned());
+            }
+        }
+    }
+    Ok(paths)
+}
+
+pub(super) fn preview_impl(
     target: &Path,
     staging_parent: &Path,
     selected: &Selection,
@@ -465,23 +504,18 @@ fn preview_impl(
         .iter()
         .map(|file| (file.path.as_str(), file))
         .collect();
-    // Also recognize an active, catalogued variant on an existing installation
-    // that predates local backups. Never mistake a skin for damaged stock.
+    // Recognize active variants even on installations predating backups.
+    // When signed repair can replace managed textures, also protect previous
+    // signed versions that may still be active on the root.
+    let history = replace.packs.filter(|_| replace.graphics.is_some());
     let textures: HashSet<_> = available
         .iter()
-        .filter_map(|entry| {
-            if entry.kind != Kind::Skin || !eligible(entry) {
-                return None;
-            }
-            let (_, relative) = entry
-                .path
-                .strip_prefix("graphics/packs/")?
-                .split_once('/')?;
-            Some((
-                relative.to_ascii_lowercase(),
-                entry.size,
-                entry.sha256.as_str(),
-            ))
+        .filter(|entry| entry.kind == Kind::Skin && eligible(entry))
+        .map(|entry| (entry.path.as_str(), entry.size, entry.sha256.as_str()))
+        .chain(history.into_iter().flatten().copied())
+        .filter_map(|(path, size, sha)| {
+            let (_, relative) = path.strip_prefix("graphics/packs/")?.split_once('/')?;
+            Some((relative.to_ascii_lowercase(), size, sha))
         })
         .collect();
     let target = Root::open(target).context("Cannot open installation")?;
@@ -493,6 +527,7 @@ fn preview_impl(
     let rules = load_rules(config, &target.path, selected, replace.enabled())?;
     let server = crate::titanium::profile::ServerFiles::load(&target.path)?;
     let mut replacements = Vec::new();
+    let mut graphics = HashSet::new();
     let mut before = HashMap::new();
     let mut backup_bytes = 0u64;
     let excluded: HashSet<_> = selected
@@ -542,6 +577,12 @@ fn preview_impl(
             Action::Add => {
                 bytes = bytes.checked_add(file.size).context("plan size overflow")?;
                 if let Some(original) = previous {
+                    if replace
+                        .graphics
+                        .is_some_and(|paths| paths.contains(&file.path))
+                    {
+                        graphics.insert(file.path.clone());
+                    }
                     backup_bytes = backup_bytes
                         .checked_add(original.size)
                         .context("backup size overflow")?;
@@ -574,6 +615,7 @@ fn preview_impl(
         bytes,
         before,
         replacements,
+        graphics,
         backup_bytes,
         unresolved,
         budgets: Vec::new(),
@@ -619,6 +661,7 @@ pub fn staged(plan: &Plan, staged_root: &Path, control: &Control<'_>) -> Result<
         Replacements {
             damaged: !plan.before.is_empty(),
             packs: Some(&approved),
+            graphics: Some(&plan.graphics),
         },
     )?;
     // A same-length edit, or an addition becoming a replacement, changes

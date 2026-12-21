@@ -13,12 +13,12 @@ use std::{
 };
 use tempfile::TempPath;
 
-mod active;
 mod journal;
-pub use active::{installed_profile, managed, preview_signed, verified_guard};
+mod signed;
 use journal::Journal;
 pub use journal::pending;
 pub(crate) use journal::{launch_guard, startup_lock};
+pub use signed::preview_signed;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
@@ -64,19 +64,11 @@ pub struct Plan {
     changes: Vec<String>,
     prior: Option<Journal>,
     retained: Vec<Entry>,
-    handoff: Option<Box<active::Publication>>,
+    selection: Option<Box<signed::Selection>>,
     budgets: Vec<space::VolumeBudget>,
 }
 
 impl Plan {
-    pub fn replaces_textures(&self) -> bool {
-        !self.switches.is_empty()
-    }
-
-    pub fn needs_record_write(&self) -> bool {
-        self.handoff.as_ref().is_some_and(|p| p.needs_write())
-    }
-
     pub fn changes(&self) -> &[String] {
         &self.changes
     }
@@ -111,11 +103,6 @@ impl Plan {
             allocation(0),
             allocation(Journal::new(self).encode()?.len() as u64),
         ]);
-        if let Some(record) = &self.handoff
-            && record.needs_write()
-        {
-            costs.scratch.push(allocation(record.bytes()));
-        }
         for item in self.cache.values() {
             if include_cache && !matches!(item.source, Source::Cached) {
                 costs.backups.push(allocation(item.file.size));
@@ -354,7 +341,7 @@ pub fn preview(
     let mut plan = Plan {
         target,
         prior: None,
-        handoff: None,
+        selection: None,
         retained: Vec::new(),
         donor: None,
         cache: BTreeMap::new(),
@@ -530,9 +517,9 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
     journal::lock_for_switch(&lock)?;
     drop(startup);
     Journal::check(target, plan.prior.as_ref())?;
-    active::check_preview(plan, control)?;
-    if let Some(record) = &plan.handoff {
-        record.preflight(target, control)?;
+    signed::single_link(&target.path.join(CACHE).join("switch.lock"))?;
+    if let Some(selection) = &plan.selection {
+        selection.preflight(target, control)?;
     }
     let server = crate::titanium::profile::ServerFiles::load(&target.path)?;
     ensure!(
@@ -549,9 +536,8 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
     }
     check_cancel(control)?;
     if plan.switches.is_empty() {
-        if let Some(record) = &plan.handoff {
-            record.verify(plan, control)?;
-            record.publish(plan, plan.prior.as_ref(), control)?;
+        if let Some(selection) = &plan.selection {
+            selection.verify(plan, control)?;
         }
         if let Some(prior) = &plan.prior {
             prior.clear(target)?;
@@ -573,15 +559,15 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
             publish(plan, next, &switch.before, &switch.after, control)?;
             committed.push(switch);
             sync_parent(target, &switch.after)?;
-            let rows = plan.handoff.as_ref().map_or(0, |p| p.row_count());
-            (control.progress)(committed.len(), plan.switches.len() + rows);
+            let archives = plan.selection.as_ref().map_or(0, |s| s.archive_count());
+            (control.progress)(committed.len(), plan.switches.len() + archives);
             check_cancel(control)?;
         }
         for item in plan.cache.values() {
             verify(target, &item.file, control)?;
         }
-        if let Some(active) = &plan.handoff {
-            active.verify(plan, control)?;
+        if let Some(selection) = &plan.selection {
+            selection.verify(plan, control)?;
         } else {
             for switch in &plan.switches {
                 verify(target, &switch.after, control)?;
@@ -624,11 +610,6 @@ pub fn apply(plan: &Plan, control: &Control<'_>) -> Result<usize> {
             record.clear(target)?;
         }
         return Err(error);
-    }
-    // A failed handoff after the texture writes must keep the journal.
-    // A fresh reviewed recovery can finish publication or restore stock.
-    if let Some(active) = &plan.handoff {
-        active.publish(plan, Some(&record), control)?;
     }
     record.clear(target)?;
     Ok(committed.len())

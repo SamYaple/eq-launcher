@@ -322,8 +322,8 @@ enum Action {
     Skip(&'static str),
 }
 
-// A custom map, skin, settings file or executable is never a replacement
-// candidate, even under a misclassified local manifest.
+// Local manifests never authorize replacing custom maps, skins, settings
+// or executables. Signed graphics repairs are handled separately.
 fn replaceable(entry: &Entry) -> bool {
     let path = entry.path.to_ascii_lowercase();
     entry.kind == Kind::Required
@@ -402,6 +402,9 @@ type PackVersions<'a> = HashSet<(&'a str, u64, &'a str)>;
 struct Replacements<'a> {
     damaged: bool,
     packs: Option<&'a PackVersions<'a>>,
+    // Only current signed torrent graphics and their corresponding stock
+    // filenames. Ordinary donor repair never supplies this permission.
+    graphics: Option<&'a HashSet<String>>,
 }
 
 impl Replacements<'_> {
@@ -473,10 +476,15 @@ fn target_candidate(
             && replace.packs.is_some_and(|known| {
                 known.contains(&(entry.path.as_str(), actual.size, actual.sha256.as_str()))
             });
-        if replace.damaged && replaceable(entry) && graphics::has_original(target, entry) {
+        let damaged = replace.damaged && replaceable(entry);
+        let graphic = replace.damaged
+            && replace
+                .graphics
+                .is_some_and(|paths| paths.contains(&entry.path));
+        if damaged && !graphic && graphics::has_original(target, entry) {
             return skip("managed texture preserved, use the graphics controls");
         }
-        if update || (replace.damaged && replaceable(entry)) {
+        if update || damaged || (graphic && entry.kind == Kind::Skin) {
             return (Action::Add, Some(actual));
         }
         return skip(reason);
@@ -561,7 +569,7 @@ pub fn preview_with_replacements(
         config,
         Replacements {
             damaged: true,
-            packs: None,
+            ..Replacements::default()
         },
     )
 }

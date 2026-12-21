@@ -183,6 +183,10 @@ impl Bundle {
             )?
             .as_deref(),
             torrent::UpdateOptions {
+                signed: match self {
+                    Self::Signed(data) => Some(data),
+                    Self::Builtin { .. } => None,
+                },
                 previous: &previous,
                 include_damaged,
             },

@@ -826,7 +826,7 @@ impl Launcher {
                         ui.colored_label(MUTED, "File list unavailable. Retry to enable repairs.");
                     } else {
                         changed |= ui.checkbox(&mut self.include_damaged, "Include damaged files")
-                            .on_hover_text("Preview replacements for modified game data. Review them before approving. Originals are backed up.")
+                            .on_hover_text("Preview replacements for changed game and pack files. Review them before approving. The launcher backs up your files first.")
                             .changed();
                     }
                 });
@@ -964,7 +964,7 @@ impl Launcher {
                     ui.colored_label(
                         MINT,
                         if *count == 0 {
-                            "Verified the installed graphics and saved the selection.".to_owned()
+                            "Finished the interrupted graphics change.".to_owned()
                         } else {
                             format!("Updated {count} textures. Original files are backed up.")
                         },

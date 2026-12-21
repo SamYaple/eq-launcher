@@ -741,6 +741,13 @@ fn keyboard_verifies_and_previews_repairs_with_one_folder() -> Result<()> {
             })
         };
         assert!(shows("Download and repair") && shows("Files to install"));
+        assert_eq!(
+            out.shapes.iter().any(|s| matches!(
+                &s.shape,
+                egui::Shape::Text(t) if t.galley.text().starts_with("Back up and replace 1 existing file")
+            )),
+            recovery
+        );
         assert!(!shows("Review repair") && !shows("Torrent peers"));
         assert!(!app.confirming && app.job.is_none());
         frame(&mut app, &ctx, Some(Key::Escape));

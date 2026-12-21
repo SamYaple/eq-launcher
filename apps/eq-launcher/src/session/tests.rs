@@ -55,6 +55,38 @@ fn proxy_choice_preserves_play_layout_and_has_no_setup_dialog() {
 }
 
 #[test]
+fn ma_play_shows_start_modes_and_leaves_pack_selection_to_the_client() {
+    let ctx = egui::Context::default();
+    theme(&ctx);
+    let mut session = Session::default();
+    session.downloads.ma = true;
+    session.select_client("MA Client/eq-client".into());
+    for managed in [true, false] {
+        session.managed_client = managed;
+        let size = crate::DEFAULT_SIZE;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            assert_eq!(
+                session.draw(ui, "Not checked", true, None, None),
+                Action::Stay
+            );
+        });
+        out.textures_delta.clear();
+        let shows = |label: &str| {
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
+        };
+        assert!(shows("Project 1999") && shows("Offline viewer"));
+        assert!(!shows("Map packs") && !shows("Graphics packs"));
+        crate::tests::assert_button_visible(&out, size, "Launch EQ");
+    }
+}
+
+#[test]
 fn missing_downloads_preserve_saved_choices_without_launching_them() {
     let mut session = Session::default();
     let saved = PathBuf::from("saved-client.exe");

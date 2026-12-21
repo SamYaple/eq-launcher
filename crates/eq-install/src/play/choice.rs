@@ -1,4 +1,4 @@
-//! Remember a client choice and ordered map and graphics pack IDs only. Never store launch arguments, account data,
+//! Remember only a client choice. Never store launch arguments, account data,
 //! proxy details or the offline switch. A restored choice still requires
 //! ordinary preview, managed-release validation and explicit launch.
 use super::{FileSnapshot, check_path};
@@ -26,16 +26,11 @@ struct Saved {
     directory: String,
     choice: Choice,
     sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // Accept these two RC fields on read only. The client manages its own packs.
+    #[serde(default, skip_serializing)]
     map_packs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing)]
     graphics_packs: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PackOrders {
-    pub maps: Vec<String>,
-    pub graphics: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Eq, PartialEq)]
@@ -106,8 +101,6 @@ impl Preference for Settings {
                 hash(&entry.location) && hash(&entry.directory) && seen.insert(&entry.location),
                 "Invalid or duplicate installation"
             );
-            super::validate_map_pack_ids(&entry.map_packs)?;
-            super::validate_graphics_pack_ids(&entry.graphics_packs)?;
             match (&entry.choice, &entry.sha256) {
                 (Choice::Manual(path), Some(digest)) if hash(digest) => manual(path)?,
                 (Choice::Original | Choice::Managed, None) => {}
@@ -119,10 +112,6 @@ impl Preference for Settings {
 }
 
 pub fn load(settings_path: &Path, root: &Path) -> Result<Option<Choice>> {
-    Ok(load_with_packs(settings_path, root)?.map(|(client, _)| client))
-}
-
-pub fn load_with_packs(settings_path: &Path, root: &Path) -> Result<Option<(Choice, PackOrders)>> {
     let (folder, location, directory) = identity(root)?;
     let entry = read_settings::<Settings>(settings_path, &folder)?.and_then(|settings| {
         settings
@@ -139,73 +128,18 @@ pub fn load_with_packs(settings_path: &Path, root: &Path) -> Result<Option<(Choi
         );
     }
     folder.check()?;
-    Ok(Some((
-        entry.choice,
-        PackOrders {
-            maps: entry.map_packs,
-            graphics: entry.graphics_packs,
-        },
-    )))
-}
-
-pub fn save_maps(settings_path: &Path, root: &Path, ids: &[String]) -> Result<()> {
-    super::validate_map_pack_ids(ids)?;
-    update_order(settings_path, root, |entry| entry.map_packs = ids.to_vec())
-}
-
-pub fn save_graphics(settings_path: &Path, root: &Path, ids: &[String]) -> Result<()> {
-    super::validate_graphics_pack_ids(ids)?;
-    update_order(settings_path, root, |entry| {
-        entry.graphics_packs = ids.to_vec()
-    })
-}
-
-/// Changing pack order must neither re-pin a manual executable nor change the client.
-fn update_order(settings_path: &Path, root: &Path, update: impl FnOnce(&mut Saved)) -> Result<()> {
-    let (folder, location, directory) = identity(root)?;
-    let mut settings = read_settings::<Settings>(settings_path, &folder)?
-        .ok_or_else(|| anyhow::anyhow!("Select the game client again before saving packs."))?;
-    let entry = settings
-        .choices
-        .iter_mut()
-        .find(|s| s.location == location && s.directory == directory)
-        .ok_or_else(|| {
-            anyhow::anyhow!("This game folder changed. Select the game client again.")
-        })?;
-    update(entry);
-    folder.check()?;
-    preferences::save(settings_path, &settings)?;
-    folder.check()
+    Ok(Some(entry.choice))
 }
 
 pub fn save(settings_path: &Path, root: &Path, choice: &Choice) -> Result<()> {
-    save_and_restore_packs(settings_path, root, choice).map(|_| ())
-}
-
-/// Return this installation's saved order even if a missing client prevented
-/// restoring the selection at startup. Reuse the settings read for this save.
-pub fn save_and_restore_packs(
-    settings_path: &Path,
-    root: &Path,
-    choice: &Choice,
-) -> Result<PackOrders> {
     let (folder, location, directory) = identity(root)?;
     let mut settings = read_settings::<Settings>(settings_path, &folder)?.unwrap_or(Settings {
         version: 1,
         choices: vec![],
     });
-    let orders = settings
-        .choices
-        .iter()
-        .find(|s| s.location == location && s.directory == directory)
-        .map(|entry| PackOrders {
-            maps: entry.map_packs.clone(),
-            graphics: entry.graphics_packs.clone(),
-        })
-        .unwrap_or_default();
     let mut entry = Saved {
-        map_packs: orders.maps.clone(),
-        graphics_packs: orders.graphics.clone(),
+        map_packs: Vec::new(),
+        graphics_packs: Vec::new(),
         location,
         directory,
         choice: choice.clone(),
@@ -226,8 +160,7 @@ pub fn save_and_restore_packs(
     settings.choices.push(entry);
     folder.check()?;
     preferences::save(settings_path, &settings)?;
-    folder.check()?;
-    Ok(orders)
+    folder.check()
 }
 
 #[cfg(test)]
@@ -261,49 +194,25 @@ mod tests {
     }
 
     #[test]
-    fn pack_orders_survive_client_switches_but_not_a_replaced_folder() -> Result<()> {
+    fn old_pack_fields_are_discarded_and_unknown_fields_still_fail() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let prefs = temp.path().join("settings/clients.json");
-        let a = temp.path().join("A");
-        let b = temp.path().join("B");
-        fs::create_dir(&a)?;
-        fs::create_dir(&b)?;
-        save(&prefs, &a, &Choice::Managed)?;
-        save(&prefs, &b, &Choice::Managed)?;
-        let order = vec!["zulu".to_owned(), "alpha".to_owned()];
-        let graphics = vec!["classic".to_owned(), "highres".to_owned()];
-        save_graphics(&prefs, &a, &graphics)?;
-        save_maps(&prefs, &a, &order)?;
-        save(&prefs, &a, &Choice::Original)?;
-        save(&prefs, &a, &Choice::Managed)?;
-        for invalid in [
-            vec!["../player".into()],
-            vec!["alpha".into(), "alpha".into()],
-        ] {
-            assert!(save_maps(&prefs, &a, &invalid).is_err());
-            assert!(save_graphics(&prefs, &a, &invalid).is_err());
-        }
-        assert_eq!(
-            load_with_packs(&prefs, &a)?,
-            Some((
-                Choice::Managed,
-                PackOrders {
-                    maps: order,
-                    graphics
-                }
-            ))
-        );
-        assert_eq!(
-            load_with_packs(&prefs, &b)?,
-            Some((Choice::Managed, PackOrders::default()))
-        );
-        fs::rename(&a, temp.path().join("old"))?;
-        fs::create_dir(&a)?;
-        save(&prefs, &a, &Choice::Managed)?;
-        assert_eq!(
-            load_with_packs(&prefs, &a)?,
-            Some((Choice::Managed, PackOrders::default()))
-        );
+        let prefs = temp.path().join("choices.json");
+        let game = temp.path().join("game");
+        fs::create_dir(&game)?;
+        save(&prefs, &game, &Choice::Managed)?;
+        let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&prefs)?)?;
+        old["choices"][0]["map_packs"] = serde_json::json!(["maps"]);
+        old["choices"][0]["graphics_packs"] = serde_json::json!(["classic"]);
+        fs::write(&prefs, serde_json::to_vec(&old)?)?;
+        assert_eq!(load(&prefs, &game)?, Some(Choice::Managed));
+        save(&prefs, &game, &Choice::Original)?;
+        let current: serde_json::Value = serde_json::from_slice(&fs::read(&prefs)?)?;
+        assert!(current["choices"][0].get("map_packs").is_none());
+        assert!(current["choices"][0].get("graphics_packs").is_none());
+        old["choices"][0]["args"] = serde_json::json!(["--online"]);
+        fs::write(&prefs, serde_json::to_vec(&old)?)?;
+        assert!(load(&prefs, &game).is_err());
+        assert!(save(&prefs, &game, &Choice::Managed).is_err());
         Ok(())
     }
 
@@ -337,7 +246,6 @@ mod tests {
             Some(Choice::Manual(exe.canonicalize()?))
         );
         fs::write(&exe, b"substitute")?;
-        save_graphics(&prefs, &game, &["classic".into()])?;
         assert!(load(&prefs, &game).is_err());
         fs::remove_file(exe)?;
         assert!(load(&prefs, &game).is_err());
