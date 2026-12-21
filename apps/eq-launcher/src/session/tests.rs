@@ -60,6 +60,7 @@ fn ma_play_shows_start_modes_and_leaves_pack_selection_to_the_client() {
     theme(&ctx);
     let mut session = Session::default();
     session.downloads.ma = true;
+    session.root = "EverQuest".into();
     session.select_client("MA Client/eq-client".into());
     for managed in [true, false] {
         session.managed_client = managed;
@@ -80,6 +81,7 @@ fn ma_play_shows_start_modes_and_leaves_pack_selection_to_the_client() {
                 .iter()
                 .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
         };
+        assert!(shows("EverQuest") && !shows("MA Client/eq-client"));
         assert!(shows("Project 1999") && shows("Offline viewer"));
         assert!(!shows("Map packs") && !shows("Graphics packs"));
         crate::tests::assert_button_visible(&out, size, "Launch EQ");

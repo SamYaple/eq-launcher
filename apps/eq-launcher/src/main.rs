@@ -1143,17 +1143,7 @@ impl Launcher {
                 };
                 format!("{scope}   {verified} verified  ·  {differences} {unit}")
             }
-            _ if self
-                .catalog
-                .profile_labels
-                .contains_key(&self.catalog.profile) =>
-            {
-                self.catalog.profile_labels[&self.catalog.profile].clone()
-            }
-            _ if self.catalog.name != titanium::INVENTORY => {
-                format!("{}  ·  {}", self.catalog.name, self.catalog.profile)
-            }
-            _ => "Not checked this session".into(),
+            _ => "Not yet verified".into(),
         }
     }
 

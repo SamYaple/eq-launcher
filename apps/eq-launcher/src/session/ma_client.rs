@@ -9,7 +9,7 @@ use eq_install::{
     ma_update::{self, Plan},
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -412,7 +412,7 @@ impl Dialog {
         }
     }
 
-    fn choices(&mut self, ui: &mut Ui) -> Action {
+    fn choices(&mut self, ui: &mut Ui, manual: Option<&Path>) -> Action {
         if back_link(ui, true, true) {
             return Action::Close;
         }
@@ -456,6 +456,10 @@ impl Dialog {
             ui.colored_label(GOLD, error);
         }
         ui.separator();
+        if let Some(path) = manual {
+            ui.label("Current local executable");
+            super::Session::path_line(ui, path);
+        }
         if ui.button("Choose a local executable").clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .set_title("Choose a trusted MA Client executable")
@@ -496,7 +500,7 @@ impl Dialog {
         Action::Stay
     }
 
-    pub(super) fn draw(&mut self, ctx: &egui::Context) -> Action {
+    pub(super) fn draw(&mut self, ctx: &egui::Context, manual: Option<&Path>) -> Action {
         if self.rollback {
             self.confirm(ctx);
             return Action::Stay;
@@ -524,7 +528,7 @@ impl Dialog {
             egui::ScrollArea::vertical()
                 .min_scrolled_height(available)
                 .max_height(available)
-                .show(ui, |ui| self.choices(ui))
+                .show(ui, |ui| self.choices(ui, manual))
                 .inner
         });
         // Handle dismissal before a simultaneous successful launch check.
@@ -652,6 +656,7 @@ mod tests {
     fn short_progress_view_does_not_clip_the_client_actions() {
         let mut s = Session {
             ma_dialog: Some(local_dialog()),
+            native: Some("custom-client.exe".into()),
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -671,7 +676,12 @@ mod tests {
             frame(&mut s, &ctx, vec![]);
         }
         let output = frame(&mut s, &ctx, vec![]);
-        for label in ["Use installed version", "Choose a local executable"] {
+        for label in [
+            "Use installed version",
+            "Current local executable",
+            "custom-client.exe",
+            "Choose a local executable",
+        ] {
             assert!(
                 output.shapes.iter().any(|shape| matches!(
                     &shape.shape, egui::Shape::Text(t) if t.galley.text() == label
@@ -1000,7 +1010,7 @@ mod tests {
         tx.send(Err(anyhow::anyhow!("offline"))).unwrap();
         assert!(!dialog.startup_pending(&ctx));
         assert!(!dialog.has_offer() && dialog.error.is_none() && dialog.job.is_none());
-        assert!(matches!(dialog.draw(&ctx), Action::Close));
+        assert!(matches!(dialog.draw(&ctx, None), Action::Close));
     }
 
     #[test]
@@ -1027,7 +1037,7 @@ mod tests {
             },
             |ui| {
                 if action.is_none() {
-                    action = Some(dialog.draw(ui.ctx()));
+                    action = Some(dialog.draw(ui.ctx(), None));
                 }
             },
         );

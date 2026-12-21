@@ -43,7 +43,7 @@ fn restore_play_on_restart_and_keep_it_when_another_setup_is_cancelled() -> Resu
     assert_eq!(next.session.root(), root);
     assert_eq!(next.target.as_ref(), Some(&root));
     assert_eq!(next.catalog.name, titanium::INVENTORY);
-    assert_eq!(next.health(), "Not checked this session");
+    assert_eq!(next.health(), "Not yet verified");
     render(&mut next);
     assert!(next.job.is_none() && !next.session.active() && next.review.is_none());
     next.install = Some(install::Wizard::default());
@@ -95,6 +95,27 @@ fn preference_error_does_not_block_play_or_replace_invalid_settings() -> Result<
     app.select_game(temp.path(), SelectionSource::Play)?;
     assert!(app.notice.is_some() && app.session.visible);
     assert_eq!(fs::read_to_string(file)?, "bad preferences");
+    Ok(())
+}
+
+#[test]
+fn play_health_shows_pack_scope_only_after_verification() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("game");
+    managed_folder(&root)?;
+    let mut app = Launcher::new()?;
+    app.select_game(&root, SelectionSource::Resume)?;
+    app.catalog.name = torrents::NAME.into();
+    app.catalog
+        .profile_labels
+        .insert(app.catalog.profile.clone(), torrents::NAME.into());
+    assert_eq!(app.health(), "Not yet verified");
+    app.start(Request::Scan);
+    assert!(matches!(finish(&mut app), Outcome::Scanned(_, 0)));
+    assert_eq!(
+        app.health(),
+        "Zones & packs only   1 verified  ·  1 difference"
+    );
     Ok(())
 }
 

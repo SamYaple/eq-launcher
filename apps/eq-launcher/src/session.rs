@@ -352,11 +352,6 @@ impl Session {
                     self.select_ma(ClientSelection::Managed);
                 }
             });
-            if !self.managed_client
-                && let Some(path) = &self.native
-            {
-                Self::path_line(ui, path);
-            }
         });
         if self.native.is_some() && self.downloads.ma {
             field(ui, "Start in", |ui| {
@@ -541,7 +536,8 @@ impl Session {
         if self.selection.is_some() {
             self.confirm_client(ui.ctx());
         } else if let Some(dialog) = &mut self.ma_dialog {
-            let action = dialog.draw(ui.ctx());
+            let manual = self.native.as_deref().filter(|_| !self.managed_client);
+            let action = dialog.draw(ui.ctx(), manual);
             self.client_action(action);
         }
         Action::Stay
