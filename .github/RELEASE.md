@@ -3,7 +3,9 @@
 Only a new protected version tag starts the [release workflow](workflows/release.yml).
 Merges run CI. The tag is public immediately and the release stays a draft.
 Review the [shared release workflows](https://github.com/eq-p99-tools/release-workflows)
-and pin validation, signing and drafting to the same full commit.
+and pin validation, signing and drafting to the same full commit SHA.
+CI and the pull request notes preview follow the shared `v1` tag. Tagged
+releases generate their notes using the pinned draft workflow.
 
 CI and tagged releases run on Windows and Linux by default. To restore
 macOS, set the repository Actions variable `ENABLE_MACOS` to `true`
@@ -11,8 +13,9 @@ before running CI and tagging. That makes both Mac builds, signing and
 notarization mandatory for the draft. Leave the variable unset or set it
 to `false` to omit the DMG. Keep the setting unchanged throughout the run.
 
-1. Update the workspace version, lockfile and
-   [release notes](DRAFT.md) together. Verify the signed data expiry
+1. Update the workspace version and lockfile. Review the
+   [release notes](../releasenotes/README.md) and [installation instructions](RELEASE_FOOTER.md).
+   The shared action builds the description from the tagged revision. Verify the signed data expiry
    dates and notices. Push a new protected `vX.Y.Z` or `vX.Y.Z-rc.N` tag
    matching the version on a reviewed main commit with passing CI.
 2. The workflow checks the selected revision and builds from the lockfile
