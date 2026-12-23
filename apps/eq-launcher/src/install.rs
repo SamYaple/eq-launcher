@@ -183,6 +183,10 @@ impl Drop for Worker {
     }
 }
 
+const ISO_HINT: &str =
+    "Choose one ISO to find the other four automatically, or select all five in any order.";
+const CD_HINT: &str = "Insert disc 1. You’ll be prompted to swap discs during installation.";
+
 enum Media {
     Choose,
     Archive,
@@ -372,11 +376,10 @@ impl Wizard {
                         self.message = None;
                     }
                     if choice(ui, matches!(self.media, Media::Isos(_)), "Local ISOs")
-                        .on_hover_text(
-                            "Choose one disc image to find the other four in the same folder, or select all five.",
-                        )
+                        .on_hover_text(ISO_HINT)
                         .clicked()
                         && let Some(paths) = rfd::FileDialog::new()
+                            .set_title("Choose one ISO or all five in any order")
                             .add_filter("Titanium discs", &["iso"])
                             .pick_files()
                     {
@@ -385,7 +388,7 @@ impl Wizard {
                     }
                     let discs = matches!(self.media, Media::Cds(_));
                     if choice(ui, discs, "Physical CDs")
-                        .on_hover_text("Start with disc 1. Setup will ask you to swap CDs.")
+                        .on_hover_text(CD_HINT)
                         .clicked()
                         && !discs
                     {
@@ -398,26 +401,24 @@ impl Wizard {
                         ui.colored_label(
                             MUTED,
                             format!(
-                                "Up to {}. Retry in the same folder to resume.",
+                                "Download up to {}. Interrupted downloads can be resumed.",
                                 capacity(titanium::ZIP_SIZE)
                             ),
                         )
                         .on_hover_text("Internet Archive · verified Titanium disc images");
                     }
                     Media::Isos(paths) => {
+                        ui.colored_label(MUTED, ISO_HINT);
                         ui.collapsing(format!("Selected disc images ({})", paths.len()), |ui| {
                             review_files(ui, "selected discs", paths.len(), |i| {
                                 paths[i].display().to_string()
                             });
                         });
                     }
-                    Media::Choose | Media::Cds(_) => (),
-                }
-                if !matches!(self.media, Media::Cds(_) | Media::Isos(_)) {
-                    ui.colored_label(
-                        MUTED,
-                        "For local ISOs, choose one file to find the rest in its folder.",
-                    );
+                    Media::Cds(_) => {
+                        ui.colored_label(MUTED, CD_HINT);
+                    }
+                    Media::Choose => (),
                 }
             });
             if let Media::Cds(drive) = &mut self.media
@@ -456,18 +457,12 @@ impl Wizard {
                     .changed() {
                     self.message = None;
                 }
-                ui.collapsing("Setup requirements", |ui| {
-                    ui.label("Use a matching five-disc Titanium set you’re authorized to install. For CDs, start with disc 1 and swap discs when prompted.");
-                    ui.label("Leave Project 1999 checked to play there. Clear it for the original Titanium files. You can add packs later in Files & packs.");
-                    ui.label("Titanium Client needs Windows or Wine. Offline viewing with MA Client needs no server files.");
-                    ui.colored_label(MUTED, "Quarm requires TAKP. This installer supports Titanium only.");
-                });
             });
         });
         let needed = if matches!(self.media, Media::Choose) {
             Some("Choose local ISOs or physical CDs.")
         } else if matches!(self.media, Media::Cds(None)) {
-            Some("Choose the drive with disc 1. Setup will ask for each CD.")
+            Some("Choose the drive with disc 1.")
         } else if matches!(&self.media,Media::Isos(paths) if paths.len()!=5) {
             Some("Couldn’t find a full set. Select all five ISOs together.")
         } else if self.parent.is_none() {
@@ -694,9 +689,36 @@ impl Wizard {
         ui.ctx().request_repaint();
     }
 
+    fn header(&self, ui: &mut Ui, to_play: bool) -> bool {
+        ui.horizontal(|ui| {
+            let back = back_link(ui, to_play, self.can_refresh());
+            if self.installed.is_none() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let link = menu_trigger(ui, "Setup requirements", self.can_refresh());
+                    if link.enabled() {
+                        egui::Popup::menu(&link)
+                            .layout(egui::Layout::top_down(egui::Align::Min))
+                            .align(egui::RectAlign::BOTTOM_END)
+                            .gap(5.)
+                            .show(|ui| {
+                                ui.set_width(380.);
+                                ui.strong("Titanium");
+                                ui.label("Use a matching five-disc Titanium set you’re authorized to install. Titanium Client needs Windows or Wine.");
+                                ui.separator();
+                                ui.strong("Server files");
+                                ui.label("Leave Project 1999 checked to play there. Clear it for the original Titanium files. Offline viewing with MA Client needs no server files.");
+                                ui.colored_label(MUTED, "Quarm requires TAKP. This installer supports Titanium only.");
+                            });
+                    }
+                });
+            }
+            back
+        }).inner
+    }
+
     pub fn draw(&mut self, ui: &mut Ui, to_play: bool) -> Action {
         let mut action = Action::Stay;
-        if self.worker.is_none() && back_link(ui, to_play, self.can_refresh()) {
+        if self.worker.is_none() && self.header(ui, to_play) {
             return Action::Back;
         }
         ui.heading("New Titanium installation");

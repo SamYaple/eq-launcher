@@ -65,6 +65,9 @@ files, the MA Client and the login proxy alone.
 
 ## Install Titanium from scratch
 
+Open **Setup requirements** at the top right of the setup page for help
+choosing media and server files.
+
 1. Select **New install** under **Install Titanium**. Choose **Internet Archive** for the
    [five-disc Titanium download](https://archive.org/details/EverQuestTitanium)
    or **Local ISOs** to select any one of the five matching images. Setup
@@ -117,7 +120,8 @@ review, choose **Review saved ZIP**, check the cache location, then choose
 ### Transfer limits
 
 Open **More → Transfer limits** on Play or **Transfer limits** in
-**Files & packs**. The same controls appear in **New Titanium installation**.
+**Files & packs**. **New Titanium installation** also includes the download
+speed control. Torrent connections apply to repairs.
 Enter a download speed in decimal megabytes per second or zero for unlimited,
 the default. Press Enter or finish dragging to save. Changes apply to new
 transfers for this user on this computer.
@@ -228,6 +232,14 @@ Updates require approval. You can keep the installed version.
 Project 1999 opens the interactive login screen by default. Choose
 **Offline viewer** to start offline. The launcher never supplies credentials.
 
+**Launch EQ** stays at the bottom of Play, Files & packs and scan results.
+You can launch during a scan. Finish repairs, installations and updates
+before launching. Use the arrow beside **Launch EQ** to start the other
+client once without changing your selection on Play. **Launch MA Client**
+appears only after you have accepted the warning for an installed client
+in this game folder. It opens the interactive login screen. For offline
+viewing, select MA Client and **Offline viewer** on Play.
+
 ### Install maps for MA Client
 
 Install Brewall’s or Good’s maps under **More → Files & packs**. Each pack goes
@@ -238,8 +250,8 @@ Verification and repair leave your own labels in `maps/player/` alone.
 
 ### Utilities on Play
 
-Choose **Install** beside a utility under **Play → Utilities**. Once it
-shows **Installed**, use the arrow beside **Launch EQ** to open it.
+Choose **Install** beside a utility under **Play → Utilities**. Once installed,
+use the teal **Launch** button in its row or the arrow beside **Launch EQ**.
 Installing a utility does not start it. Neither utility is required to
 play, and **Launch EQ** always starts your selected game client normally.
 
@@ -291,8 +303,11 @@ NinjaLooter lives in `NinjaLooter/NinjaLooter.exe` on Windows or
    Repair preserves ignored changes and personal edits to maps and UI skins.
 5. Check the download size and free space. Expand **Files to install** to
    see exactly what will change. **Replace** marks files that will be backed
-   up and replaced. Look under **Files that can’t be installed** for any
-   unresolved issues. The preview count on Scan results is an estimate.
+   up and replaced. **Modified files kept** lists local edits left alone.
+   **Unavailable files** explains why some repairs cannot be made.
+   Each download shows its source beside the size. Repairs use BitTorrent
+   and new pack installs use HTTPS.
+   The preview count on Scan results is an estimate.
    The final **Repair** button shows how many files you can repair.
    **Cancel** or Escape closes the preview without writing.
 6. Close the game and choose **Repair** to start. The launcher looks for
