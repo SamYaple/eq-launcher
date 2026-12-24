@@ -154,10 +154,26 @@ fn regular(path: &Path) -> Result<Option<u64>> {
     Ok(Some(meta.len()))
 }
 
+// An antivirus program can remove the file. With no previous release to restore,
+// that counts as not installed, so that the client can be installed again.
+fn installed(root: &Path) -> Result<Option<Pointer>> {
+    let pointer = state(root)?;
+    if let Some(Pointer {
+        active,
+        previous: None,
+        ..
+    }) = &pointer
+        && regular(&active.path(root))?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(pointer)
+}
+
 // For the Play confirmation label only. Never authorize launch or update
 // from metadata. The worker must still call current() to verify the bytes.
 pub(super) fn has_installation(root: &Path) -> Result<bool> {
-    let Some(pointer) = state(root)? else {
+    let Some(pointer) = installed(root)? else {
         return Ok(false);
     };
     ensure!(
@@ -265,7 +281,7 @@ pub(super) fn record_start(root: &Path) -> Result<()> {
 
 pub fn current(root: &Path, control: &Control<'_>) -> Result<Option<(Asset, PathBuf)>> {
     check_cancel(control)?;
-    let Some(pointer) = state(root)? else {
+    let Some(pointer) = installed(root)? else {
         return Ok(None);
     };
     let path = pointer.active.path(root);
@@ -433,7 +449,21 @@ mod tests {
         assert!(has_installation(root)?);
         assert!(current(root, &control()).is_err());
         fs::remove_file(exe)?;
-        assert!(has_installation(root).is_err());
+        assert!(!has_installation(root)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_client_whose_file_is_gone_can_be_installed_again() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let c = &control();
+        let item = asset("1.0.0", b"abc");
+        let path = install(root, &item, &b"abc"[..], c)?;
+        fs::remove_file(&path)?;
+        assert_eq!(current(root, c)?, None);
+        assert_eq!(install(root, &item, &b"abc"[..], c)?, path);
+        assert_eq!(current(root, c)?, Some((item, path)));
         Ok(())
     }
 
