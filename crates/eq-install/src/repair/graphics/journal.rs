@@ -126,12 +126,11 @@ pub fn pending(target: &Path) -> Result<Vec<String>> {
 /// mark an independent installation as managed. Key by directory identity
 /// so that different spellings of the same folder share the gate.
 pub(crate) fn startup_lock(root: &Path) -> Result<File> {
-    let (_, _, directory) = crate::preferences::identity(root)?;
-    let parent = crate::config_dir()?.join("graphics-locks");
-    startup_lock_in(&parent, &directory)
+    startup_lock_in(&crate::config_dir()?.join("graphics-locks"), root)
 }
 
-fn startup_lock_in(parent: &Path, directory: &str) -> Result<File> {
+fn startup_lock_in(parent: &Path, game: &Path) -> Result<File> {
+    let (volume, index) = crate::preferences::volume_and_file(game)?;
     let mut dirs = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -140,7 +139,7 @@ fn startup_lock_in(parent: &Path, directory: &str) -> Result<File> {
     }
     dirs.recursive(true).create(parent)?;
     let root = Root::open(parent)?;
-    let entry = internal(&format!("{directory}.lock"));
+    let entry = internal(&format!("{volume}-{index}.lock"));
     size(&root, &entry)?;
     let file = File::options()
         .read(true)
@@ -157,11 +156,16 @@ fn startup_lock_in(parent: &Path, directory: &str) -> Result<File> {
 #[test]
 fn first_switch_and_first_launch_cannot_both_pass_the_gate() -> Result<()> {
     let base = tempfile::tempdir()?;
-    let gate = startup_lock_in(base.path(), "first")?;
-    assert!(startup_lock_in(base.path(), "first").is_err());
-    drop(startup_lock_in(base.path(), "other")?);
+    let locks = base.path().join("locks");
+    // Made right after one another, both usually have the same birth time.
+    let [first, other] = ["first", "other"].map(|name| base.path().join(name));
+    fs::create_dir(&first)?;
+    fs::create_dir(&other)?;
+    let gate = startup_lock_in(&locks, &first)?;
+    assert!(startup_lock_in(&locks, &first).is_err());
+    drop(startup_lock_in(&locks, &other)?);
     drop(gate);
-    drop(startup_lock_in(base.path(), "first")?);
+    drop(startup_lock_in(&locks, &first)?);
     Ok(())
 }
 

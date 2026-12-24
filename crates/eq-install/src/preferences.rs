@@ -118,9 +118,35 @@ fn digest(bytes: &[u8]) -> Result<String> {
     Ok(key)
 }
 
+/// Volume and file ID. They tell directories apart however their paths are
+/// spelled, but on Unix only until the next restart: device numbers follow the
+/// order in which drives are found, and Linux numbers the files on an exFAT
+/// drive anew with every mount.
+pub(crate) fn volume_and_file(directory: &Path) -> Result<(u64, u64)> {
+    #[cfg(unix)]
+    let (volume, index) = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = directory.metadata()?;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(windows)]
+    let (volume, index) = {
+        let handle = winapi_util::Handle::from_path_any(directory)?;
+        let info = winapi_util::file::information(&handle)?;
+        (info.volume_serial_number(), info.file_index())
+    };
+    ensure!(
+        volume != 0 && index != 0,
+        "Cannot identify installation folder"
+    );
+    Ok((volume, index))
+}
+
 // The path distinguishes installations even when an old directory is moved.
-// The volume, file ID and birth time reject a replacement at the same path,
-// including reuse of an inode. Changes to files inside do not change the directory identity.
+// The birth time rejects a replacement at the same path, including reuse of an
+// inode. Changes to files inside do not change the directory identity.
+// Some drives have no birth time, for example those mounted with ntfs-3g. The
+// file ID has to do there.
 pub(crate) fn identity(path: &Path) -> Result<(Root, String, String)> {
     ensure!(
         path.is_absolute() && !path.components().any(|c| c == Component::ParentDir),
@@ -128,28 +154,19 @@ pub(crate) fn identity(path: &Path) -> Result<(Root, String, String)> {
     );
     let root = Root::open(path)?;
     let location = digest(root.path.as_os_str().as_encoded_bytes())?;
-    let meta = root.path.metadata()?;
-    let created = meta
-        .created()
-        .context("Cannot determine installation creation time")?
-        .duration_since(UNIX_EPOCH)?
-        .as_nanos();
-    #[cfg(unix)]
-    let (volume, index) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
+    let (volume, index) = volume_and_file(&root.path)?;
+    let created = root.path.metadata()?.created();
+    let created = created
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|time| time.as_nanos())
+        .filter(|time| *time != 0);
+    let directory = match created {
+        Some(created) if cfg!(windows) => format!("{volume}:{index}:{created}"),
+        Some(created) => format!("created:{created}"),
+        None => format!("file:{index}"),
     };
-    #[cfg(windows)]
-    let (volume, index) = {
-        let handle = winapi_util::Handle::from_path_any(&root.path)?;
-        let info = winapi_util::file::information(&handle)?;
-        (info.volume_serial_number(), info.file_index())
-    };
-    ensure!(
-        volume != 0 && index != 0 && created != 0,
-        "Cannot identify installation folder"
-    );
-    let directory = digest(format!("{volume}:{index}:{created}").as_bytes())?;
+    let directory = digest(directory.as_bytes())?;
     root.check()?;
     Ok((root, location, directory))
 }
