@@ -450,6 +450,54 @@ fn torrent_authorizes_only_missing_eligible_data_then_reuses_local_approval() ->
 }
 
 #[test]
+fn abandoned_stages_are_deleted_but_never_one_in_use() -> Result<()> {
+    let f = Fixture::new();
+    let parent = f.donor.join("private/staging");
+    torrent::remove_abandoned_stages(&parent)?;
+    assert!(!parent.exists());
+
+    // As after a crash, beside a resumable download and other folders.
+    let abandoned = parent.join(".eq-launcher-torrent-abc123");
+    fs::create_dir_all(abandoned.join("zones"))?;
+    fs::write(abandoned.join("zones/one.eqg"), b"abc")?;
+    let others = [".eq-launcher-resume-v1", "other"].map(|name| parent.join(name));
+    for other in &others {
+        fs::create_dir(other)?;
+    }
+    fs::write(f.target.join("own.dat"), b"own")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&f.target, parent.join(".eq-launcher-torrent-link"))?;
+
+    // Two launchers download at the same time.
+    let selected = selection(&["zones/one.eqg"]);
+    let stage = || {
+        torrent::preview(
+            &f.target,
+            &parent,
+            &selected,
+            &selected.files,
+            &control(),
+            None,
+        )?
+        .create_stage()
+    };
+    let mut stages = vec![stage()?, stage()?];
+    while let Some(stage) = stages.last() {
+        torrent::remove_abandoned_stages(&parent)?;
+        assert!(stage.path().is_dir() && abandoned.is_dir());
+        let path = stage.path().to_owned();
+        stages.pop();
+        assert!(!path.exists());
+    }
+    torrent::remove_abandoned_stages(&parent)?;
+    assert!(!abandoned.exists());
+    assert!(others.iter().all(|other| other.is_dir()));
+    assert_eq!(fs::read(f.target.join("own.dat"))?, b"own");
+    assert!(stage()?.path().is_dir());
+    Ok(())
+}
+
+#[test]
 fn torrent_invalid_catalog_and_unmatched_entries_cannot_start_staging() -> Result<()> {
     let f = Fixture::new();
     let selected = selection(&["a.dat"]);

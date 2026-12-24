@@ -432,6 +432,8 @@ pub fn combined_preview(
     options: &crate::job::PreviewOptions,
 ) -> Result<Preview> {
     bundle.recheck(control)?;
+    // Before the space check. What cannot be deleted now is tried again next time.
+    let _ = torrent::remove_abandoned_stages(staging);
     // Reconstruct and authenticate publisher choices only for named packs.
     let publisher = if selection
         .files
@@ -1477,7 +1479,11 @@ mod tests {
         );
 
         std::fs::write(game.join("classic.dat"), b"classic.dat")?;
+        // As left by a crash during an installation.
+        let abandoned = stage.join(".eq-launcher-torrent-abc123");
+        std::fs::create_dir_all(&abandoned)?;
         let only_pack = check()?;
+        assert!(!abandoned.exists());
         assert!(only_pack.torrent_files.is_empty());
         assert_eq!(only_pack.download_bytes(), 123);
         std::fs::create_dir_all(game.join("uifiles/demo-rustle"))?;

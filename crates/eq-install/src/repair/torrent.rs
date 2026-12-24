@@ -364,7 +364,7 @@ impl Plan {
     }
 
     /// Only after approval. Parent creation refuses concurrent replacements.
-    pub fn create_stage(&self) -> Result<tempfile::TempDir> {
+    pub fn create_stage(&self) -> Result<Stage> {
         self.recheck()?;
         let mut path = self.base.path.clone();
         for part in self.parent.strip_prefix(&self.base.path)?.components() {
@@ -382,16 +382,66 @@ impl Plan {
             !self.target.contains(&parent)?,
             "Cannot stage inside the game folder"
         );
+        let in_use = stages_lock(&parent.path)?;
+        in_use.lock_shared()?;
         let mut temp = tempfile::Builder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             temp.permissions(fs::Permissions::from_mode(0o700));
         }
-        Ok(temp
-            .prefix(".eq-launcher-torrent-")
-            .tempdir_in(&parent.path)?)
+        let dir = temp.prefix(STAGE).tempdir_in(&parent.path)?;
+        Ok(Stage {
+            dir,
+            _in_use: in_use,
+        })
     }
+}
+
+const STAGE: &str = ".eq-launcher-torrent-";
+
+/// A private folder for downloads. Dropping this value deletes it.
+pub struct Stage {
+    dir: tempfile::TempDir,
+    // Declared last: the folder is gone before the lock is released.
+    _in_use: fs::File,
+}
+
+impl Stage {
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// Shared by every launcher that has a [Stage] in this folder. The file lies beside the folder,
+/// so that an idle staging folder is empty.
+fn stages_lock(parent: &Path) -> std::io::Result<fs::File> {
+    fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(parent.with_added_extension("lock"))
+}
+
+/// Delete the stages of launchers that ended without doing so, as in a crash or a power
+/// failure. Nobody would use them again, and they can hold several gigabytes. Does nothing
+/// while another launcher is downloading.
+pub fn remove_abandoned_stages(parent: &Path) -> Result<()> {
+    if !parent.try_exists()? {
+        return Ok(());
+    }
+    let lock = stages_lock(parent)?;
+    match lock.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => return Ok(()),
+        locked => locked?,
+    }
+    for item in fs::read_dir(parent)? {
+        let item = item?;
+        if item.file_name().to_string_lossy().starts_with(STAGE) && item.file_type()?.is_dir() {
+            fs::remove_dir_all(item.path())?;
+        }
+    }
+    Ok(())
 }
 
 // Find the volume on which a private directory would be created. Do not
