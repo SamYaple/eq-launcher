@@ -45,7 +45,7 @@ fn executable(product: &Path) -> PathBuf {
     }
 }
 
-fn installed(runner: &Path) -> Result<PathBuf> {
+pub(super) fn installed(runner: &Path) -> Result<PathBuf> {
     #[cfg(windows)]
     let path = runner.to_owned();
     #[cfg(target_os = "macos")]
@@ -63,7 +63,7 @@ fn installed(runner: &Path) -> Result<PathBuf> {
             path.file_name()
                 .and_then(|s| s.to_str())
                 .is_some_and(|s| s.starts_with("eq-launcher") && s.ends_with(".AppImage")),
-            "Expected an installed eq-launcher AppImage"
+            "This AppImage was renamed. Rename it to eq-launcher.AppImage and start it again to update."
         );
         path
     };

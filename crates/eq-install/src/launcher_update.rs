@@ -212,6 +212,8 @@ impl Offer {
     /// Call only after approval. On success exit the GUI promptly to release
     /// the executable. A failure before the handoff drops the private stage.
     pub fn install(self, control: &Control<'_>) -> Result<()> {
+        // The handoff checks this too, but only once all is downloaded.
+        handoff::installed(&std::env::current_exe()?)?;
         let root = state()?;
         let _lock = ma_store::lock(&root)?;
         self.recheck(&root, control)?;
