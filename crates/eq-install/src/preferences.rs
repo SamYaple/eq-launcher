@@ -1,13 +1,12 @@
 //! Shared, bounded JSON preferences in a private per-user directory.
-use crate::repair::Root;
+use crate::{repair::Root, trust::sha256};
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
-use std::{fmt::Write as _, time::UNIX_EPOCH};
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 use tempfile::NamedTempFile;
 
@@ -110,14 +109,6 @@ pub(crate) fn save<T: Preference>(path: &Path, settings: &T) -> Result<()> {
     Ok(())
 }
 
-fn digest(bytes: &[u8]) -> Result<String> {
-    let mut key = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        write!(key, "{byte:02x}")?;
-    }
-    Ok(key)
-}
-
 // The path distinguishes installations even when an old directory is moved.
 // The volume, file ID and birth time reject a replacement at the same path,
 // including reuse of an inode. Changes to files inside do not change the directory identity.
@@ -127,7 +118,7 @@ pub(crate) fn identity(path: &Path) -> Result<(Root, String, String)> {
         "Choose an absolute installation path without '..'"
     );
     let root = Root::open(path)?;
-    let location = digest(root.path.as_os_str().as_encoded_bytes())?;
+    let location = sha256(root.path.as_os_str().as_encoded_bytes());
     let meta = root.path.metadata()?;
     let created = meta
         .created()
@@ -149,7 +140,7 @@ pub(crate) fn identity(path: &Path) -> Result<(Root, String, String)> {
         volume != 0 && index != 0 && created != 0,
         "Cannot identify installation folder"
     );
-    let directory = digest(format!("{volume}:{index}:{created}").as_bytes())?;
+    let directory = sha256(format!("{volume}:{index}:{created}").as_bytes());
     root.check()?;
     Ok((root, location, directory))
 }

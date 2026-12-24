@@ -9,6 +9,7 @@ use crate::{
     Control, hash_file,
     preferences::{self, Preference},
     space,
+    trust::valid_pin,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -45,12 +46,7 @@ impl Asset {
     fn version(&self) -> Result<semver::Version> {
         ensure!(self.target == host_target()?, "Wrong MA Client platform");
         ensure!(
-            (1..=512 * 1024 * 1024).contains(&self.size)
-                && self.sha256.len() == 64
-                && self
-                    .sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            (1..=512 * 1024 * 1024).contains(&self.size) && valid_pin(&self.sha256),
             "Invalid MA Client asset"
         );
         crate::trust::validate_release(&self.release, "preview")?;
