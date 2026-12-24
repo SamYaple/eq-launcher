@@ -745,6 +745,71 @@ fn donor_disconnect_mid_plan_requires_fresh_review() -> Result<()> {
 }
 
 #[test]
+fn finishing_an_interrupted_repair_closes_its_journal() -> Result<()> {
+    let f = Fixture::new();
+    let paths = ["first.dat", "second.dat", "third.dat"];
+    for path in paths {
+        fs::write(f.donor.join(path), b"abc")?;
+        fs::write(f.target.join(path), b"old")?;
+    }
+    let stop = AtomicBool::new(false);
+    let ctl = Control {
+        cancel: &stop,
+        progress: &|done, _| stop.store(done == 1, Ordering::Relaxed),
+    };
+    assert!(apply(&replacements(&f, &paths)?, &ctl).is_err());
+    assert_eq!(pending(&f.target)?, paths[1..]);
+
+    // A repair of one more file leaves the interrupted one unfinished.
+    apply(&replacements(&f, &paths[..2])?, &control())?;
+    assert_eq!(pending(&f.target)?, paths[2..]);
+    apply(&replacements(&f, &paths)?, &control())?;
+    assert!(pending(&f.target)?.is_empty());
+
+    // Later versions of its files are not the interrupted repair's business.
+    let mut update = selection(&paths);
+    update.files[1].sha256 = crate::trust::sha256(b"new");
+    fs::write(f.donor.join(paths[1]), b"new")?;
+    let plan = preview_with_replacements(&f.target, &f.donor, &update, &control(), None)?;
+    assert_eq!(apply(&plan, &control())?, 1);
+    assert!(pending(&f.target)?.is_empty());
+    fs::write(f.target.join(paths[0]), b"own")?;
+    assert!(pending(&f.target)?.is_empty());
+
+    // All originals stay, in the folder of the run that replaced them.
+    let originals = fs::read_dir(&f.target)?
+        .flat_map(|item| fs::read_dir(item.unwrap().path()).into_iter().flatten())
+        .filter(|item| item.as_ref().unwrap().path().extension() == Some("original".as_ref()))
+        .count();
+    assert_eq!(originals, 4);
+    Ok(())
+}
+
+#[test]
+fn an_update_closes_an_interrupted_repair_of_an_older_version() -> Result<()> {
+    let f = Fixture::new();
+    let paths = ["first.dat", "second.dat"];
+    for path in paths {
+        fs::write(f.donor.join(path), b"abc")?;
+        fs::write(f.target.join(path), b"old")?;
+    }
+    let stop = AtomicBool::new(false);
+    let ctl = Control {
+        cancel: &stop,
+        progress: &|_, _| stop.store(true, Ordering::Relaxed),
+    };
+    assert!(apply(&replacements(&f, &paths)?, &ctl).is_err());
+    assert_eq!(pending(&f.target)?, [paths[1]]);
+    let mut update = selection(&paths);
+    update.files[1].sha256 = crate::trust::sha256(b"new");
+    fs::write(f.donor.join(paths[1]), b"new")?;
+    let plan = preview_with_replacements(&f.target, &f.donor, &update, &control(), None)?;
+    assert_eq!(apply(&plan, &control())?, 1);
+    assert!(pending(&f.target)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn abrupt_repair_interruption_reconciles_by_verified_bytes() -> Result<()> {
     if std::env::var_os("EQ_TEST_DONOR_CRASH").is_some() {
         let root = std::env::current_dir()?;
