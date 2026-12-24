@@ -200,8 +200,21 @@ fn acknowledged(child: &mut Child, wait: Duration) -> Result<bool> {
     Ok(receive.recv_timeout(wait) == Ok(true) && child.try_wait()?.is_none())
 }
 
+/// Ends the whole process group: an AppImage that runs unpacked starts the
+/// launcher as a child of its own.
+#[cfg(unix)]
+fn kill(child: &mut Child) -> io::Result<()> {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    Ok(kill_process_group(Pid::from_child(child), Signal::KILL)?)
+}
+
+#[cfg(not(unix))]
+fn kill(child: &mut Child) -> io::Result<()> {
+    child.kill()
+}
+
 fn stop(child: &mut Child) -> Result<()> {
-    if child.try_wait()?.is_none() && child.kill().is_err() {
+    if child.try_wait()?.is_none() && kill(child).is_err() {
         ensure!(
             child.try_wait()?.is_some(),
             "Could not stop the unresponsive launcher. The prior copy is retained."
@@ -339,6 +352,11 @@ fn command(product: &Path) -> Command {
     let mut cmd = crate::independent_command(&executable(product));
     if let Some(parent) = product.parent() {
         cmd.current_dir(parent);
+    }
+    // --appimage-extract-and-run unpacks here. Without FUSE, a restart needs it too.
+    #[cfg(target_os = "linux")]
+    if env::var("APPDIR").is_ok_and(|dir| dir.contains("/appimage_extracted_")) {
+        cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
     }
     #[cfg(target_os = "linux")]
     for name in [
@@ -535,6 +553,23 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("restored"));
         assert_eq!(digest(&paths.current)?, pins.old);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_launcher_stops_its_children() -> Result<()> {
+        let mut child = crate::independent_command(Path::new("/bin/sh"))
+            .args(["-c", "sleep 60 & echo started; wait"])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut output = child.stdout.take().unwrap();
+        output.read_exact(&mut [0; 8])?;
+        stop(&mut child)?;
+        // The output ends only when no process holds it any more.
+        let (send, receive) = mpsc::channel();
+        thread::spawn(move || send.send(output.read_to_end(&mut Vec::new())));
+        assert_eq!(receive.recv_timeout(Duration::from_secs(10))??, 0);
         Ok(())
     }
 
