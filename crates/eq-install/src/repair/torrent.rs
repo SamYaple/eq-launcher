@@ -7,7 +7,9 @@
 //! the ordinary donor preview. Keep the temporary directory alive through
 //! [super::apply]. As with donors, use trusted, quiescent local directories.
 use super::{Action, Root, check_cancel, check_mounts, linked, load_rules, target_candidate};
-use crate::{Control, Entry, Fingerprint, Kind, Selection, manifest::validate_path, space};
+use crate::{
+    Control, Entry, Fingerprint, Kind, Selection, lock::Lock, manifest::validate_path, space,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{HashMap, HashSet},
@@ -49,7 +51,7 @@ fn check_maps(root: &Path, files: &[Entry]) -> Result<()> {
 pub(super) fn guard_maps<'a>(
     root: &Path,
     mut files: impl Iterator<Item = &'a Entry>,
-) -> Result<Option<(fs::File, Option<fs::File>)>> {
+) -> Result<Option<(Lock, Option<Lock>)>> {
     if !files.any(loose_map) {
         return Ok(None);
     }

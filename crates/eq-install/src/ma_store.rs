@@ -7,13 +7,14 @@
 //! Reinstalling the exact release verifies and reuses it without overwriting.
 use crate::{
     Control, hash_file,
+    lock::Lock,
     preferences::{self, Preference},
     space,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::Ordering,
@@ -145,7 +146,7 @@ fn regular(path: &Path) -> Result<Option<u64>> {
             meta.file_attributes() & 0x400 == 0,
             "Refusing a redirected MA Client file"
         );
-        winapi_util::file::information(&File::open(path)?)?.number_of_links()
+        winapi_util::file::information(&fs::File::open(path)?)?.number_of_links()
     };
     #[cfg(unix)]
     let links = std::os::unix::fs::MetadataExt::nlink(&meta);
@@ -227,7 +228,7 @@ pub fn preflight(root: &Path, asset: &Asset) -> Result<()> {
 
 // Hold a cooperative OS lock through the whole read-modify-publish cycle.
 // A lock file left after interruption is harmless: the OS releases its lock.
-pub(super) fn lock(root: &Path) -> Result<File> {
+pub(super) fn lock(root: &Path) -> Result<Lock> {
     let mut dirs = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -238,14 +239,13 @@ pub(super) fn lock(root: &Path) -> Result<File> {
     space::existing_directory(root)?;
     let path = root.join("update.lock");
     regular(&path)?;
-    let lock = OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(path)?;
-    lock.try_lock().context("Another update is in progress")?;
-    Ok(lock)
+    Lock::exclusive(file).context("Another update is in progress")
 }
 
 pub(super) fn previous(root: &Path) -> Result<Option<Asset>> {
