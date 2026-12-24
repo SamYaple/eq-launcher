@@ -280,10 +280,22 @@ pub(super) fn start(current: &Path, candidate: &Path, directory: TempDir) -> Res
 
 // One namespace operation publishes the new executable or bundle. The old
 // launcher remains available throughout, including a crash between steps.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn exchange(a: &Path, b: &Path) -> Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)?;
+    Ok(())
+}
+
+// exFAT, NFS and ntfs-3g have no RENAME_EXCHANGE. With a copy of the old file,
+// the first name still changes in one step.
+#[cfg(target_os = "linux")]
+fn exchange(a: &Path, b: &Path) -> Result<()> {
+    let copy = b.with_extension("previous");
+    fs::copy(a, &copy)?;
+    File::open(&copy)?.sync_all()?;
+    fs::rename(b, a)?;
+    fs::rename(copy, b)?;
     Ok(())
 }
 
@@ -319,7 +331,7 @@ fn activate(paths: &Layout, pins: &Pins, launch: impl FnOnce(&Path) -> Result<bo
     #[cfg(windows)]
     fs::rename(&backup, &paths.current)?;
     #[cfg(unix)]
-    exchange(&backup, &paths.current)?;
+    exchange(&paths.current, &backup)?;
     anyhow::bail!("Updated launcher failed to start. Previous launcher restored.")
 }
 
@@ -353,6 +365,23 @@ fn restart(product: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Where chmod has no effect, as on exFAT, the update folder is as open as the
+/// launcher's own. Whoever can write to that one can replace the launcher anyway.
+#[cfg(unix)]
+fn check_private(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let open = |path: &Path| {
+        path.metadata()
+            .map(|meta| meta.permissions().mode() & 0o077)
+    };
+    let parent = directory.parent().context("Missing update parent")?;
+    ensure!(
+        open(directory)? & !open(parent)? == 0,
+        "Update directory must be private"
+    );
+    Ok(())
+}
+
 fn run_helper() -> Result<()> {
     let own_exe = env::current_exe()?;
     let dir = own_exe
@@ -360,13 +389,7 @@ fn run_helper() -> Result<()> {
         .context("Missing launcher update directory")?;
     ensure!(own_exe == helper(dir), "Unexpected update helper");
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            dir.metadata()?.permissions().mode() & 0o077 == 0,
-            "Update directory must be private"
-        );
-    }
+    check_private(dir)?;
     let pins: Pins = serde_json::from_reader(io::stdin().lock().take(4096))?;
     let me = Pid::from_u32(std::process::id());
     let parent = Pid::from_u32(pins.parent);
@@ -479,6 +502,26 @@ mod tests {
         assert_eq!(digest(&paths.directory.join("previous.exe"))?, pins.old);
         #[cfg(unix)]
         assert_eq!(digest(&paths.candidate)?, pins.old);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_update_folder_is_no_more_open_than_the_launchers() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let update = root.path().join("update");
+        fs::create_dir(&update)?;
+        for (own, mode, allowed) in [
+            (0o755, 0o700, true),
+            (0o755, 0o755, true),
+            (0o755, 0o777, false),
+            (0o700, 0o755, false),
+        ] {
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(own))?;
+            fs::set_permissions(&update, fs::Permissions::from_mode(mode))?;
+            assert_eq!(check_private(&update).is_ok(), allowed, "{own:o} {mode:o}");
+        }
         Ok(())
     }
 
